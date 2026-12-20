@@ -1231,13 +1231,15 @@ mod tests {
         let address = listener.local_addr().expect("the address is read");
         let server = std::thread::spawn(move || serve_once(listener));
 
-        let body = b"async exchange body";
+        // A 64 KiB request needs a window update before the last byte can
+        // arrive. This exercises the connection driver even on fast loopback.
+        let body = vec![b'x'; MAX_REQUEST_BODY_BYTES];
         let request = Request::new(Method::POST)
             .with_header(
                 HeaderName::from_static("x-conformance-request"),
                 HeaderValue::from_static("async"),
             )
-            .with_body(body.to_vec());
+            .with_body(body.clone());
         let url = format!("https://127.0.0.1:{}/echo", address.port());
         let response = send_async(&url, Some(Path::new(CERTIFICATE_PATH)), &request)
             .await
@@ -1359,8 +1361,12 @@ mod tests {
             let mut connection = h2::server::handshake(tls)
                 .await
                 .expect("the preface completes");
-            while let Some(request) = connection.accept().await {
-                let (request, mut respond) = request.expect("a request arrives");
+            let (request, mut respond) = connection
+                .accept()
+                .await
+                .expect("the peer sends one request")
+                .expect("the request headers arrive");
+            let echo = async move {
                 let method = request.method().as_str().to_owned();
                 let header = request
                     .headers()
@@ -1385,7 +1391,12 @@ mod tests {
                     .send_response(answer, false)
                     .expect("the answer is sent");
                 send.send_data(body.into(), true).expect("the body is sent");
-            }
+            };
+            // The connection must read DATA frames and flush window updates
+            // while the echo handler waits for the rest of the request.
+            let driver = std::future::poll_fn(|cx| connection.poll_closed(cx));
+            let ((), closed) = tokio::join!(echo, driver);
+            closed.expect("the exchange completes");
         });
     }
 
