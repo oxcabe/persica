@@ -6,7 +6,7 @@ This reference specifies the pinned Rust toolchain, workspace crate publishabili
 
 The workspace uses Rust Edition 2024 with a minimum supported Rust version (MSRV) floor of `1.94`, set by `sqlx 0.9.1`, which requires Rust `1.94.0`. The pinned development compiler in [rust-toolchain.toml](../../rust-toolchain.toml) is `1.94.1` with the `minimal` profile and the `rustfmt` and `clippy` components.
 
-The Nix flake in [flake.nix](../../flake.nix) pins four inputs (`nixpkgs` on `nixpkgs-unstable`, `oxalica/rust-overlay`, `ipetkov/crane`, and `jdx/mr-boxington`) and reads [rust-toolchain.toml](../../rust-toolchain.toml) directly as the single source of truth across `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux`. Workspace crate versions in the tables below were resolved from crates.io on 21 November 2026 and verified for MSRV compatibility with `1.94.1`.
+The Nix flake in [flake.nix](../../flake.nix) pins `nixpkgs`, `oxalica/rust-overlay`, `ipetkov/crane`, and `jdx/mr-boxington`. It reads [rust-toolchain.toml](../../rust-toolchain.toml) for `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux`. [Cargo.lock](../../Cargo.lock) records the resolved crate versions.
 
 ## Workspace Crate Publishability Policy
 
@@ -21,7 +21,7 @@ This table records the approved release dependency budget across the workspace c
 
 | Crate | Version | Status | Owner | Purpose and configuration |
 | --- | --- | --- | --- | --- |
-| `serde` | `1.0.229` | Active | `carozo`, `persica-server`, `xtask` | Serialization derives for wire and administrative JSON types. Feature `derive` only. |
+| `serde` | `1.0.230` | Active | `carozo`, `persica-server`, `xtask` | Serialization derives for wire and administrative JSON types. The workspace enables `derive`. MSRV `1.71`. |
 | `serde_json` | `1.0.157` | Active | `carozo`, `persica-server`, `persica-testkit`, `xtask` | JOSE payload, JWK, audit record, and administrative JSON encoding and parsing (`default-features = false`, `std`). The `preserve_order` feature is forbidden so JSON key order never affects decisions. |
 | `base64` | `0.23.1` | Active | `carozo`, `carozo-crypto`, `persica-server`, `persica-testkit`, `xtask` | Unpadded base64url encoding and strict decoding for JOSE segments, PKCE challenges, JWK coordinates, identifiers, ACME JWS payloads, and offline key provisioning. |
 | `jiff` | `1.0.1` | Active | `carozo` | Timestamp arithmetic and RFC 3339 parsing (`default-features = false`, `std`, omitting the bundled IANA time zone database). Cross-target evaluation records three target-gated `jiff` helper crates (`jiff-static`, `portable-atomic`, and `portable-atomic-util`) in [crates/xtask/core-deps.allow](../../crates/xtask/core-deps.allow) per [ADR 0001](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md). |
@@ -71,7 +71,7 @@ The following optional feature crates are deferred budget entries and are not en
 
 ## Development Dependency Set
 
-Additional development crates support local testing and interoperability checks. None of these crates enters a release binary because `persica-testkit` sets `publish = false`.
+The workspace uses `proptest` in tests. The unpublished `persica-testkit` crate depends directly on `openidconnect`, so `xtask` also builds that client. The release dependency checks cover the server, its TLS provider, and both publishable libraries.
 
 | Crate | Version | Purpose and configuration |
 | --- | --- | --- |
@@ -120,7 +120,7 @@ Reviewers must not re-open the following rejected crates without new architectur
 
 ## Core Dependency Allowlist Gate
 
-The [crates/xtask/src/gate_deps.rs](../../crates/xtask/src/gate_deps.rs) command (`cargo xtask gate-deps`) enforces the core purity boundary, pure-Rust server supply-chain rules, and workspace publishability policy on every change and fails closed across the following seven checks:
+The [dependency gate](../../crates/xtask/src/gate_deps.rs) runs these checks in both `cargo xtask gate` and `cargo xtask release`.
 
 1. **Cross-target exact allowlist match:** Computes `cargo tree -p carozo --edges normal,build --prefix none --locked --target all --format '{p}'` and requires exact equality with [crates/xtask/core-deps.allow](../../crates/xtask/core-deps.allow). Per [ADR 0001](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md), evaluating across `--target all` produces identical results on macOS and Linux and explicitly accounts for `libc` (reached by `cpufeatures` on `aarch64-darwin`) and the target-gated `jiff` helper crates (`jiff-static`, `portable-atomic`, and `portable-atomic-util`).
 2. **Feature-expanded entropy ban:** Computes `cargo tree --all-features --edges normal,build,features --target all` for both `carozo` and `carozo-crypto` and rejects `getrandom` and `rand`. (`rand_core` is permitted because it is an interface crate with no entropy source.)
@@ -128,7 +128,8 @@ The [crates/xtask/src/gate_deps.rs](../../crates/xtask/src/gate_deps.rs) command
 4. **Technology-free port scan:** Scans every `crates/carozo/src` file declaring a `pub trait` and forbids runtime, HTTP, database, crypto library, and standard IO names.
 5. **Server zero-C, zero-assembly, and zero-regex check:** Computes `cargo tree -p persica-server --edges normal,build --prefix none --locked --target all --format '{p}'`. It rejects C or assembly build tools and bindings (`cc`, `cmake`, `bindgen`, `pkg-config`, `nasm-rs`, `autotools`, `meson`, `vcpkg`, `ring`, `aws-lc-sys`, `aws-lc-rs`, `openssl`, `openssl-sys`, `libsqlite3-sys`, `libpq-sys`, `libz-sys`, `zstd-sys`, `bzip2-sys`, `curl-sys`, `boring-sys`, and `libsodium-sys`). It also rejects regular-expression crates (`regex`, `regex-automata`, `regex-syntax`, `regex-lite`, and `fancy-regex`).
 6. **Inbound HTTP/2-only and outbound HTTP/1.1 isolation scan:** Scans every `.rs` file in `crates/persica-server/src` with a linear Rust 2024 lexer to forbid `hyper::server::conn::http1`, `server::conn::http1`, and `hyper_util::server::conn::auto` across all server sources. Confines `client::conn::http1` strictly to `crates/persica-server/src/outbound_http.rs` and confines `b"http/1.1"` strictly to `crates/persica-server/src/http2_transport.rs` and `crates/persica-server/src/outbound_http.rs`.
-7. **Workspace publishability verification:** Confirms that `carozo` and `carozo-crypto` remain publishable with complete registry metadata while `persica-tls`, `persica-server`, `persica-testkit`, and `xtask` set `publish = false`.
+7. **Workspace publishability verification:** Confirms that `carozo` and `carozo-crypto` include complete registry metadata and that the four internal crates set `publish = false`.
+8. **Advisory exceptions:** Checks normal and build dependencies across all features and targets for each workspace crate except `persica-testkit` and `xtask`. Release dependency graphs must exclude all versions of `chrono` and versions of `rsa` below `0.10.0`.
 
 ## Release Dependency Policy
 
@@ -136,8 +137,8 @@ The [deny.toml](../../deny.toml) manifest configures `cargo deny --locked check`
 
 - **Graph coverage (`[graph]`):** Evaluates `all-features = true` so optional dependencies are audited before release.
 - **Advisories (`[advisories]`):** Denies yanked crates (`yanked = "deny"`) and ignores the following documented RustSec findings that also appear in `cargo xtask release`:
-  - `RUSTSEC-2023-0071`: `rsa 0.9.10` reached only through `openidconnect 4.1.0` in unpublished `persica-testkit`, where verification uses public keys alone.
-  - `RUSTSEC-2026-0543`: `chrono` reached only through `oauth2 5.0.0` and `openidconnect 4.1.0` in unpublished `persica-testkit`; the workspace uses `jiff`.
+  - [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) covers `rsa 0.9.10`. The `openidconnect` verification client uses public keys to verify signatures.
+  - [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) covers `chrono`, which `openidconnect` and `oauth2` use. The server and protocol core use `jiff`.
 - **Licenses (`[licenses]`):** Enforces `confidence-threshold = 0.8` and `unused-allowed-license = "deny"` over verified SPDX identifiers (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-1-Clause`, `BSD-3-Clause`, `CDLA-Permissive-2.0`, `ISC`, `Unicode-3.0`, `Unlicense`, `LGPL-2.1-or-later`, and `Zlib`, covering `webpki-roots 1.0.12`, `foldhash 0.2.0`, and all `Apache-2.0` workspace crates).
 - **Bans (`[bans]`):** Denies wildcard versions (`wildcards = "deny"`) and duplicate crate versions across normal and development graphs (`multiple-versions = "deny"`, `multiple-versions-include-dev = true`). The policy permits internal unpublished path dependencies (`allow-wildcard-paths = true`) and records a fixed `skip` list of existing transitive duplicates in [deny.toml](../../deny.toml).
 - **Sources (`[sources]`):** Denies unknown registries and git sources (`unknown-registry = "deny"`, `unknown-git = "deny"`), permitting only `https://github.com/rust-lang/crates.io-index`.
