@@ -1,230 +1,132 @@
-# Authorizing MCP Clients and Enterprise Agents
+# Authorize an MCP Tool Call
 
-This guide shows operators and integrators how to configure, verify, observe, and roll back Model Context Protocol (MCP) and enterprise agent authorization in `persica`. Four capabilities work together so agents can discover endpoints dynamically, request narrow tool permissions, step up authentication for sensitive calls, and cross enterprise trust boundaries safely:
+Give a Model Context Protocol (MCP) client permission to call a specific tool. The example grants a read and requires a stronger sign-in for a simulated delete. Persica issues the tokens. The tool server checks the action and decides whether to perform it.
 
-- **Dynamic client discovery (CIMD):** Clients identify themselves by an HTTPS metadata URL instead of manual pre-registration.
-- **Tool-level permissions (RFC 9396 RAR):** Requests name structured resource and action details alongside or instead of flat scopes.
-- **Step-up authentication (RFC 9470):** High-risk tool calls challenge the client for stronger sign-in assurance (`urn:carozo:acr:2`) or fresher authentication (`max_age`).
-- **Cross-domain enterprise delegation (ID-JAG):** Two-leg assertion exchange bridging an identity provider and a separate resource authorization server.
+Choose the path you need.
 
-## Prerequisites and Security Model
+- To watch the complete flow with local credentials, [run the sample client](../../examples/mcp-agent-client/README.md).
+- To connect a client by its metadata URL, [configure the resource issuer](#accept-a-client-metadata-url).
+- To use an identity from another issuer, [delegate a read](#delegate-a-read-between-two-issuers). This path uses two registered clients and does not require URL client IDs.
 
-Before you configure MCP or enterprise agent authorization, verify that the following prerequisites exist:
+## Run the Local Checks
 
-- A running `persica` deployment configured with TLS 1.3 and HTTP/2 (`h2`) under `[server]` and `[tls]`.
-- An isolated `[admin]` TLS 1.3 and HTTP/2 listener with a mode-`0600` Bearer token verifier (`admin.token_verifier`) for querying audit records and managing clients or trusted issuers at runtime.
-- PostgreSQL 18 migrated to schema version `13` with `persica migrate --config <path>` when grants, parked step-up requirements, and `authorization_details` must persist across restarts. See [Deploying with PostgreSQL Persistence](deploy-with-postgresql.md) for migration commands.
+In a [development shell](../../CONTRIBUTING.md#development-environment) at the repository root, run the integration test. It starts temporary services on loopback.
 
-Four architectural controls govern agent and MCP authorization (see [System Architecture](../architecture/architecture.md) and [Domain Model](../architecture/domain-model.md)):
+```sh
+cargo nextest run --locked -p persica-server --test e2e_mcp_agents
+```
 
-- **Isolated CIMD resolver (`[cimd]`):** Dynamic URL-based `client_id` resolution defaults to disabled (`enabled = false`). When enabled, outbound metadata fetches enforce SSRF-pinned TLS 1.3 (`h2` by default, or opt-in `[cimd].allow_http1_fallback = true`), refuse `3xx` redirects, cap responses at 32 KiB, cache results with per-host circuit breaking, and enforce operator ceilings.
-- **Isolated ID-JAG verification:** The server rejects `oauth-id-jag+jwt` on generic federation grants and verifies ID-JAG assertions strictly with RFC 10070 single-string `aud == issuer`, exact `client_id` and `resource` binding, and mandatory single-use `jti` replay protection.
-- **Bounded RFC 9396 `authorization_details`:** Payloads enforce strict byte (`4,096`), item (`8`), depth (`4`), and extension-key (`8`) limits against per-client `authorization_details_types` and `audience`. Consent pages render HTML-escaped summaries under zero-JavaScript Content Security Policy (CSP), and downscoping requires exact extension equality.
-- **Atomic RFC 9470 step-up enforcement:** Interactive `at+jwt` access tokens always emit `auth_time`, `acr`, and `amr`. Sign-in admission enforces `required_acr` atomically, consuming the parked handle without creating a session on failure and redirecting with `error=unmet_authentication_requirements`.
+Expect one passing in-memory test and one skipped PostgreSQL test. The [suite](../../crates/persica-testkit/src/suites/mcp_agents.rs) checks metadata, consent, proof binding, stronger authentication, and delegated access. Run `cargo xtask verify-postgres` to include the database case with a disposable PostgreSQL cluster.
 
-## Enabling Client ID Metadata Documents
+## Accept a Client Metadata URL
 
-Add a `[cimd]` table to your `persica` configuration to accept HTTPS metadata document URLs as `client_id` values in interactive OAuth 2.1, PAR, and MCP authorization flows.
+Use an isolated deployment. Start with one HTTPS origin you control. The following example permits a client at `clients.example.test` to request two actions at `https://tools.example.test`. Substitute your own names throughout.
 
-### Choosing Allowlist or Public Trust Mode
+### Publish the Client Document
 
-Select `mode = "allowlist"` for enterprise deployments where only approved client metadata hosts can register dynamically, or select `mode = "public"` for open ecosystems where any globally routable TLS 1.3 HTTPS host (`h2` by default, or HTTP/1.1 when `allow_http1_fallback = true`) not listed in `denied_hosts` is permitted:
+Serve this JSON at `https://clients.example.test/reader.json` over TLS 1.3 and HTTP/2. Keep the `client_id` identical to the document URL. Use a callback owned by the application.
+
+```json
+{
+  "client_id": "https://clients.example.test/reader.json",
+  "client_name": "Tool reader",
+  "redirect_uris": ["https://reader.example.test/callback"],
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "scope": "mcp:read mcp:delete"
+}
+```
+
+This is a public client. Keep credentials out of the document. For `private_key_jwt`, publish the public keys inline in `jwks`. A remote `jwks_uri` or a shared secret causes the server to reject the document.
+
+### Set Limits on the Issuer
+
+Add the following table to the server configuration. Skip this step if you already use a [registered client](../reference/configuration.md#client-registrations). For that client, allow `mcp_tool` in `authorization_details_types` and configure the intended audience, scopes, pushed requests, and DPoP binding directly.
 
 ```toml
 [cimd]
 enabled = true
 mode = "allowlist"
-allowed_hosts = ["clients.mcp.example.test", "agents.partner.example.test"]
-denied_hosts = ["blocked.partner.example.test"]
-allowed_audiences = ["https://mcp.example.test"]
-allowed_scopes = ["openid", "mcp:read", "mcp:delete"]
+allowed_hosts = ["clients.example.test"]
+allowed_audiences = ["https://tools.example.test"]
+allowed_scopes = ["mcp:read", "mcp:delete"]
 authorization_details_types = ["mcp_tool"]
 require_par = true
 dpop_bound_access_tokens = true
-allow_public = true
-allow_private_key_jwt = true
 max_token_lifetime_seconds = 300
-# Optional custom CA bundle trusted in addition to built-in Mozilla WebPKI roots.
-# ca_bundle = "/etc/persica/cimd-ca.pem"
-allow_loopback_for_tests = false
-# Default h2-only; set true only for TLS 1.3 HTTP/1.1-only CIMD hosts.
-allow_http1_fallback = false
 ```
 
-Follow these operational rules when configuring `[cimd]`:
+The policy limits all clients resolved through [Client ID Metadata Documents](../reference/configuration.md#client-metadata-documents). Restrict who can publish to an allowed host. The server intersects the requested metadata scopes with `allowed_scopes`. The loopback exceptions in the sample configuration are for the isolated example only.
 
-- Set `allowed_hosts` to at least one hostname when `enabled = true` and `mode = "allowlist"`. Omit `allowed_hosts` when `mode = "public"`.
-- Set `allowed_audiences` and `allowed_scopes` to the maximum resource and scope ceilings permitted for dynamic CIMD clients. Dynamic metadata documents cannot declare audiences outside `allowed_audiences` or enable `client_credentials`, `token-exchange`, or `jwt-bearer`.
-- Keep `allow_loopback_for_tests = false` in production so that outbound metadata fetches reject loopback, RFC 1918, cloud metadata (`169.254.0.0/16`), and private IPv6 destinations.
-- Leave `allow_http1_fallback = false` unless a third-party TLS 1.3 CIMD host negotiates only HTTP/1.1 or omits ServerHello ALPN. Enabling fallback keeps `h2` preferred, enforces TLS 1.3, and preserves every SSRF, redirect-refusal, and 32 KiB body-cap check on single-use connections.
-- CIMD clients authenticating with `private_key_jwt` must embed bounded inline public `jwks` (`1` to `8` keys) inside the metadata document. Metadata documents containing `client_secret`, `client_secret_expires_at`, or remote `jwks_uri` fail closed with `client_metadata_rejected`.
+Restart each replica. In [discovery](../reference/http-endpoints.md#discovery-metadata-endpoints), check for `client_id_metadata_document_supported` set to `true` and `mcp_tool` in `authorization_details_types_supported`. Discovery confirms the policy. A pushed request exercises the actual fetch.
 
-Restart `persica` and verify that discovery metadata advertises `"client_id_metadata_document_supported":true`:
+## Request a Tool Permission
 
-```sh
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  https://persica.example.test/.well-known/oauth-authorization-server
-```
+1. Read the [protected resource metadata](../../examples/mcp-resource-server/README.md#inspect-the-resource-metadata) from the intended tool server. Verify the resource URL and select a trusted authorization server. Check that the issuer in discovery matches exactly.
+2. [Push an authorization request](push-authorization-requests.md) with the metadata URL as `client_id`, the registered callback, fresh state, and an S256 challenge. Send `resource=https://tools.example.test` and `scope=mcp:read`. Supply `dpop_jkt` for the key that the client will use at the token endpoint.
+3. Include this JSON array as the value of the form field `authorization_details`. Encode it once with the rest of the form.
 
-## Configuring Rich Authorization Requests and Step-Up Authentication
-
-Declare allowlisted RFC 9396 `authorization_details` type identifiers on each registered client (`[[clients]].authorization_details_types`) or on `[cimd].authorization_details_types`. Discovery publishes the sorted union under `authorization_details_types_supported` whenever at least one type is configured.
-
-```toml
-[[clients]]
-identifier = "mcp-agent-app"
-client_type = "native"
-redirect_uris = ["http://127.0.0.1:5173/callback"]
-scopes = ["openid", "mcp:read", "mcp:delete"]
-audience = ["https://mcp.example.test"]
-authorization_details_types = ["mcp_tool"]
-require_pushed_authorization_requests = true
-dpop_bound_access_tokens = true
-```
-
-Apply these protocol rules for structured tool permissions and step-up flows:
-
-- Clients can send `authorization_details` alongside `scope` or omit `scope` completely per RFC 9396 section 3.1. When a request omits `scope` while supplying valid `authorization_details`, the token response omits `"scope"` and carries `"authorization_details"` in both the JSON response and the signed `at+jwt`.
-- Every URI listed in `locations` must belong to the registered `audience` of the client (or `[cimd].allowed_audiences`). Requests naming an unlisted `type`, unauthorized `locations`, malformed JSON, duplicate keys, or broadened permissions on refresh or token exchange fail closed with `invalid_authorization_details`.
-- Resource servers requiring strong or recent authentication return HTTP `401` with `WWW-Authenticate: Bearer error="insufficient_user_authentication", acr_values="urn:carozo:acr:2", max_age=60`. The client repeats `/oauth2/par` or `/oauth2/authorize` with `acr_values=urn:carozo:acr:2` and `max_age=60`.
-- When `required_acr` is `urn:carozo:acr:2`, passkey options from `POST /oauth2/webauthn/authenticate/options` return `"user_verification":"required"`, and password sign-in requires an enrolled TOTP or recovery code. Principals who authenticate only at `urn:carozo:acr:1` fail closed with `error=unmet_authentication_requirements` and emit `step_up_unmet`.
-
-## Configuring Two-Leg ID-JAG Enterprise Federation
-
-Enterprise-Managed Authorization separates token issuance across two `persica` trust domains. In Leg 1, an Enterprise Identity Provider (IdP) issues a signed `oauth-id-jag+jwt` assertion. In Leg 2, a Resource Authorization Server (Resource AS) exchanges that assertion for a resource-bound `at+jwt` access token.
-
-### Configuring the Enterprise Identity Provider (Leg 1)
-
-On the Enterprise IdP, authorize the calling client for `urn:ietf:params:oauth:grant-type:token-exchange` and add one or more `[[clients.delegation_policy.id_jag_targets]]` blocks (up to `16` targets per client):
-
-```toml
-[[clients]]
-identifier = "mcp-agent-idp"
-client_type = "web"
-jwks_file = "/etc/persica/clients/mcp-agent-idp.jwks.json"
-redirect_uris = ["https://agent.example.test/callback"]
-scopes = ["openid", "mcp:read"]
-audience = ["https://mcp.example.test"]
-authorization_details_types = ["mcp_tool"]
-grant_types = [
-  "authorization_code",
-  "client_credentials",
-  "urn:ietf:params:oauth:grant-type:token-exchange",
+```json
+[
+  {
+    "type": "mcp_tool",
+    "locations": ["https://tools.example.test"],
+    "actions": ["read"]
+  }
 ]
-
-[clients.delegation_policy]
-allow_local_subject_tokens = true
-max_actor_depth = 2
-
-[[clients.delegation_policy.id_jag_targets]]
-target_issuer = "https://resource-as.example.test"
-allowed_resources = ["https://mcp.example.test"]
-target_client_id = "mcp-agent-rs"
-allowed_scopes = ["mcp:read"]
-max_lifetime_seconds = 120
 ```
 
-When the agent posts `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` with `requested_token_type=urn:ietf:params:oauth:token-type:id-jag`, `audience=https://resource-as.example.test`, and `resource=https://mcp.example.test`, the IdP returns HTTP `200` with `"token_type":"N_A"`, `"issued_token_type":"urn:ietf:params:oauth:token-type:id-jag"`, and a signed `oauth-id-jag+jwt` carrying `iss`, `sub`, `aud`, `resource`, `client_id`, `jti`, `iat`, `exp`, optional `scope`, optional `authorization_details`, and optional `act`.
+Expect HTTP `201`. Use the resulting `request_uri` and `client_id` at the authorization endpoint. Confirm that consent names the expected client origin, resource, and action. Check the redirect, redeem the code with the verifier, and [handle the DPoP nonce](configure-services-par-and-dpop.md#answer-the-nonce-challenge).
 
-### Configuring the Resource Authorization Server (Leg 2)
+At the tool server, [verify the access token and proof](verify-dpop-requests.md) for the actual request. Check the audience and the authorized action. A read grant cannot authorize a delete. The sample returns `403 insufficient_scope` when the action is absent.
 
-On the Resource AS, register the Enterprise IdP in `[[trusted_issuers]]` with `"id_jag"` (or `"urn:ietf:params:oauth:token-type:id-jag"`) in `allowed_grants`, and register the target client for `urn:ietf:params:oauth:grant-type:jwt-bearer`:
+## Answer a Step-Up Challenge
 
-```toml
-[[trusted_issuers]]
-id = "enterprise-idp"
-issuer_url = "https://idp.example.test"
-jwks_uri = "https://idp.example.test/oauth2/jwks"
-allowed_algorithms = ["ES256", "Ed25519"]
-accepted_audiences = ["https://resource-as.example.test"]
-allowed_grants = ["id_jag"]
-allowed_scopes = ["mcp:read"]
-subject_rules = [{ kind = "any" }]
-replay_policy = "require_unique_jti"
-max_token_age_seconds = 300
-enabled = true
+Request delete permission only when needed. Include the `delete` action and `mcp:delete` scope. The sample client asks for both actions up front so the first delete demonstrates a different refusal.
 
-[[clients]]
-identifier = "mcp-agent-rs"
-client_type = "web"
-jwks_file = "/etc/persica/clients/mcp-agent-rs.jwks.json"
-scopes = ["mcp:read"]
-audience = ["https://mcp.example.test"]
-authorization_details_types = ["mcp_tool"]
-grant_types = ["urn:ietf:params:oauth:grant-type:jwt-bearer"]
-```
+For a valid permission with insufficient authentication, the tool returns `401` with `error="insufficient_user_authentication"` in `WWW-Authenticate`. Read `acr_values` and `max_age` from that challenge.
 
-You can also provision `authorization_details_types`, `delegation_policy.id_jag_targets`, and `id_jag` trusted issuers dynamically through `POST` and `PUT /admin/v1/clients`, `POST` and `PUT /admin/v1/trusted-issuers`, unary gRPC (`persica.admin.v1.AdminService`), or `persica reconcile`.
+1. Start a new authorization request with fresh state, PKCE values, and the same required permission. The example asks for `acr_values=urn:carozo:acr:2` and `max_age=60`.
+2. Sign in with an [enrolled second factor or a passkey with user verification](configure-passkeys-and-totp.md). If the issuer returns `unmet_authentication_requirements`, stop the retry and resolve the missing factor.
+3. Exchange the new code. Retry the tool with the new token and a fresh proof. Expect `200` and the required `acr`. The resource server must also check `auth_time` against its freshness policy.
 
-## Running the Sample MCP Resource Server and Agent Client
+## Delegate a Read Between Two Issuers
 
-To exercise discovery, CIMD, PAR, DPoP, tool-level permissions, TOTP step-up, and two-leg ID-JAG locally on loopback inside `nix develop`, follow the runnable walkthrough in [Sample MCP Agent Client](../../examples/mcp-agent-client/README.md). That walkthrough starts both local `persica` servers, the embedded CIMD metadata host, the companion [Sample MCP Protected Resource Server](../../examples/mcp-resource-server/README.md), and the sample agent client in sequence.
+Use an Identity Assertion JWT Authorization Grant (ID-JAG) when an identity provider and the tool's authorization server have a trust agreement. Keep these addresses distinct in the [local example](../../examples/mcp-agent-client/README.md).
 
-## Verifying End-to-End Agent Authorization
+- The **identity provider** on `8081` issues an assertion for the authorization server on `8080`.
+- The **authorization server** on `8080` exchanges the assertion for a token addressed to the tool on `9090`.
+- The **tool** on `9090` accepts a token issued by `8080`. It never needs the identity provider's input token or the assertion.
 
-Run the automated end-to-end MCP and agent authorization test suite against the in-memory backend:
+### Configure the Trust Relationship
 
-```sh
-cargo nextest run -p persica-server --test e2e_mcp_agents --locked
-```
+Adapt the two example registrations using [reconciliation](../reference/configuration.md#declarative-reconciliation) or the [administrative API](../reference/admin-api.md). Replace all public test material. Keep a copy of the previous registrations.
 
-To also verify PostgreSQL 18 (schema version `13`) persistence across all end-to-end suites, run the PostgreSQL verification runner:
+1. On the [identity provider](../../examples/mcp-agent-client/idp.example.toml), allow token exchange for the confidential client `mcp-agent-idp`. Add the receiving issuer, tool resource, `mcp:read`, and target client `mcp-agent-rs` under `delegation_policy.id_jag_targets`. The sample limits the assertion to 120 seconds.
+2. On the [receiving server](../../examples/mcp-agent-client/resource-as.example.toml), register the provider's exact issuer and verification keys. Permit `id_jag`, restrict `subject_rules` to the intended identities, and allow `mcp:read`. The fixture accepts any subject in its test domain.
+3. Register `mcp-agent-rs` as a confidential client for the [JWT bearer grant](../reference/http-endpoints.md#jwt-bearer-grant). Allow the tool audience, read scope, and `mcp_tool` details. Read both registrations back before proceeding.
 
-```sh
-cargo xtask verify-postgres
-```
+### Exchange the Assertion
 
-On a Nix host, run the equivalent flake application:
+Authenticate as `mcp-agent-idp` to request [token exchange](../reference/http-endpoints.md#token-exchange-and-delegation). Supply the receiving issuer in `audience` and the tool URL in `resource`. Request the ID-JAG token type.
 
-```sh
-nix run .#verify-postgres
-```
+**Interoperability limit.** The example uses a local access token for the subject and a service token for the actor. Persica accepts the subject token in this flow. [Draft 06, section 4.3.3](https://www.ietf.org/archive/id/draft-ietf-oauth-identity-assertion-authz-grant-06.html#section-4.3.3) excludes an access token issued for another purpose. Check the provider's supported identity assertions before connecting it.
 
-This suite verifies interactive MCP `2026-07-28` authorization with CIMD (`none` and `private_key_jwt` inline `jwks`) and confirms refusal of `client_secret`, redirects, and private-IP SSRF targets. It also verifies two-leg ID-JAG issuance and exchange (including `jti` replay and cross-protocol refusal), RFC 9470 step-up via passkey user verification and TOTP, and RFC 9396 `authorization_details` consent rendering, empty-scope handling, and subset downscoping.
+The first response carries the assertion in `access_token` with `token_type` set to `N_A`. Authenticate as `mcp-agent-rs` at the receiving server. Submit that assertion once using the JWT bearer grant. Call the tool with the resulting access token. Expect the original subject and an `act` claim identifying the delegated actor.
 
-## Observing Agent and MCP Audit Events
+## Check the Result on Each Service
 
-Query `/admin/v1/audit` on the isolated `[admin]` listener to inspect the six agent and MCP audit event kinds:
+Use [audit queries](../reference/admin-api.md#audit-records) on the issuer that processed the request.
 
-```sh
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  -H 'authorization: Bearer <admin-token>' \
-  'https://127.0.0.1:8443/admin/v1/audit?event=client_metadata_rejected&limit=50'
-```
+- For a URL client ID, look for `client_metadata_resolved` or `client_metadata_rejected`. Check the document URL, redirect list, authentication method, and [fetch policy](../reference/configuration.md#outbound-fetches).
+- For a permission refusal, check `authorization_details_refused`, the requested action, and the client audience. For `step_up_unmet`, compare the required strength with the available factors.
+- For delegation, expect `id_jag_issued` at the provider and `id_jag_exchanged` at the receiving server. If only the first event appears, check the target client, audience, resource, and assertion expiry. Obtain a fresh assertion for another attempt.
 
-Monitor these closed `AuditEventKind` labels across `/admin/v1/audit` and Prometheus `persica_audit_events_total{event="..."}`:
+## Withdraw Access
 
-| Audit event kind | Meaning | Carried domain fields |
-| --- | --- | --- |
-| `client_metadata_resolved` | Dynamic CIMD metadata document passed policy validation | `client` (`ClientMetadataUrl`) |
-| `client_metadata_rejected` | CIMD fetch or metadata document failed validation | `reason` (`CimdRejectionReason`: `disabled`, `disallowed_origin`, `malformed_document`, `client_id_mismatch`, `forbidden_secret`, `unsupported_auth_method`, or `policy_violation`) |
-| `id_jag_issued` | Enterprise IdP issued a signed `oauth-id-jag+jwt` assertion | `client`, `target_issuer` |
-| `id_jag_exchanged` | Resource AS exchanged a verified ID-JAG for an `at+jwt` token | `grant`, `client`, `issuer` (`TrustedIssuerId`) |
-| `step_up_unmet` | Interactive request or admission failed required `acr_values` | `client`, `required_acr` (`urn:carozo:acr:1` or `urn:carozo:acr:2`) |
-| `authorization_details_refused` | Request carried malformed, disallowed, or broadening `authorization_details` | `client` |
+Remove a tool permission from the relevant registrations or dynamic policy. To disable URL clients, set `cimd.enabled = false` and restart each replica. Verify that discovery drops the capability and a fresh URL client request fails.
 
-Consult [Domain Model](../architecture/domain-model.md) and [HTTP Endpoints Reference](../reference/http-endpoints.md) for complete schemas and error responses.
+For delegation, remove the target from the source client and disable the corresponding issuer or grant on the receiving server. [Suspend the target client](../reference/admin-api.md#client-key-and-status-updates) if its existing grants must be revoked. Confirm the effective token state and account for [offline verification](../reference/http-endpoints.md#revocation-latency-contract).
 
-## Rolling Back MCP and Agent Controls
-
-Apply the narrowest reversal step to disable dynamic metadata, ID-JAG federation, or rich authorization details without interrupting standard OAuth 2.1 clients:
-
-### Disabling Client ID Metadata Documents
-
-1. Set `enabled = false` in `[cimd]` (or remove the `[cimd]` table from your configuration file).
-2. Restart `persica serve --config <path>`.
-3. Verify that `GET /readyz` returns HTTP `200 OK` and that `GET /.well-known/oauth-authorization-server` omits `client_id_metadata_document_supported`.
-4. Confirm that URL-formatted `client_id` requests fail closed with zero outbound network fetches and record `client_metadata_rejected` with `reason: "disabled"`.
-
-### Revoking ID-JAG Issuance or Resource AS Trust
-
-- **On the Enterprise IdP:** Remove the affected entry from `delegation_policy.id_jag_targets` via `PUT /admin/v1/clients/{client_id}` (or `persica.admin.v1.AdminService/PutClient` or `persica reconcile`) and update your TOML configuration. New Leg 1 requests targeting that Resource AS fail closed immediately with `invalid_target`.
-- **On the Resource AS:** Remove `"id_jag"` from `allowed_grants` or set `"enabled": false` via `PUT /admin/v1/trusted-issuers/{id}` (or `persica.admin.v1.AdminService/PutTrustedIssuer`). To revoke already-issued tokens immediately, suspend the target client via `PUT /admin/v1/clients/{client_id}/status` with `{"status":"suspended"}`.
-
-### Disabling Rich Authorization Details
-
-Remove `authorization_details_types` from the affected client via `PUT /admin/v1/clients/{client_id}` (and from `[cimd]` if enabled). Subsequent requests carrying `authorization_details` fail closed with `invalid_authorization_details`, and discovery omits `authorization_details_types_supported` once no configured client or CIMD policy lists a type.
-
-### Restoring PostgreSQL State Before Schema Version 11
-
-Rolling back PostgreSQL migration `0011` drops `client.authorization_details_types`, `parked_request.required_acr`, and `authorization_details_json` columns on `parked_request`, `"grant"`, and `grant_token`, and removes `id_jag` from `trusted_issuer.allowed_grants`. Restore from a pre-migration `pg_dump` backup created per [Backing Up and Restoring PostgreSQL State](backup-and-restore.md) before downgrading to an earlier `persica` binary.
+To reverse a mistaken policy change, restore the previous complete registrations and configuration, restart where needed, and request fresh tokens.

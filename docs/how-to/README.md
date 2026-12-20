@@ -18,7 +18,7 @@ Choose the guide that matches how a user or service gets access.
 Choose the source of the workload identity or the delegated access.
 
 - [Exchange a cloud workload identity](federate-cloud-workloads.md)
-- [Use SPIRE with mutual TLS](integrate-spire.md)
+- [Use a SPIRE certificate or JWT](integrate-spire.md)
 - [Authorize an MCP agent](authorize-mcp-agents.md)
 
 ## Deployment and Recovery

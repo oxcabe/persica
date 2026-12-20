@@ -86,7 +86,7 @@ Choose a replay policy before [applying the registration](#prepare-the-operator-
 ### Choose How to Refresh Signing Keys
 
 - With `static_jwks_file`, reconcile an updated set before the provider starts signing with a new key. Keep the old public key until its last valid assertions expire, then reconcile again.
-- For a publicly reachable provider, replace `static_jwks_file` with its verified HTTPS `jwks_uri`. Permit egress from each replica. Persica requires TLS 1.3 and, by default, HTTP/2. It refuses redirects and blocks private and loopback addresses by default. See the [federation settings](../reference/configuration.md) for a private CA or HTTP/1.1 support. Keep `allow_private_jwks_for_tests` disabled.
+- For a publicly reachable provider, replace `static_jwks_file` with its verified HTTPS `jwks_uri`. Permit egress from each replica. Persica requires TLS 1.3 and, by default, HTTP/2. It refuses redirects and blocks private and loopback addresses by default. See the [federation settings](../reference/configuration.md#federation-settings) for a private CA or HTTP/1.1 support. Keep `allow_private_jwks_for_tests` disabled.
 
 ### Request a Token as the Workload
 
@@ -250,7 +250,8 @@ Remove the temporary credentials and test files in `$run` when finished.
 In a [development shell](../../CONTRIBUTING.md#development-environment), run the memory and PostgreSQL suites. The first command skips the PostgreSQL case. The second runs it against a disposable database.
 
 ```sh
-cargo nextest run --locked -p persica-server --test workloads --test e2e_workloads --test mtls_live_reload
+cargo nextest run --locked -p persica-server \
+  --test workloads --test e2e_workloads --test mtls_live_reload
 cargo xtask verify-postgres
 ```
 

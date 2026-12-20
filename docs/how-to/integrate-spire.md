@@ -19,7 +19,8 @@ kind: ClusterSPIFFEID
 metadata:
   name: ledger-reader
 spec:
-  spiffeIDTemplate: "spiffe://prod.example.test/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  spiffeIDTemplate: >-
+    spiffe://prod.example.test/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}
   jwtTtl: 5m
   namespaceSelector:
     matchLabels:
@@ -38,10 +39,9 @@ Run the [SPIRE Agent CLI](https://spiffe.io/docs/latest/deploying/spire_agent/) 
 ```mermaid
 flowchart TD
     A[SPIRE Agent] -->|X.509-SVID| W[Workload]
-    W -->|Client certificate| P[Persica mutual TLS listener]
-    B[Trust domain CA bundle] --> P
-    P -->|Certificate-bound token| W
-    W -->|Same certificate and token| R[Ledger API]
+    W -->|Client certificate| P[Persica checks identity]
+    P -->|Certificate-bound token| C[Workload]
+    C -->|Same certificate and token| R[Ledger API]
 ```
 
 Persica verifies the certificate against the bundle for its SPIFFE trust domain. The ledger must match the certificate to the token binding.
@@ -148,10 +148,9 @@ If a reload fails, Persica keeps the previous trust anchors. Check for an empty,
 ```mermaid
 flowchart TD
     A[SPIRE Agent] -->|JWT-SVID for Persica| W[Workload]
-    W -->|Signed assertion| P[Persica token endpoint]
-    K[SPIRE OIDC provider] -->|Public signing keys| P
-    P -->|Bearer token for ledger| W
-    W -->|Access token| R[Ledger API]
+    W -->|Signed assertion| P[Persica checks the JWT]
+    P -->|Bearer token for the ledger| C[Workload]
+    C -->|Access token| R[Ledger API]
 ```
 
 The input JWT names Persica as its audience. The access token names the ledger API.
