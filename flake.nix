@@ -231,6 +231,7 @@
             '';
             config = {
               Entrypoint = [ "${persica}/bin/persica" ];
+              Env = [ "PATH=/bin" ];
               Cmd = [ "--help" ];
               ExposedPorts = {
                 "8080/tcp" = { };
