@@ -1,109 +1,69 @@
 # Integrate SPIRE Workload Identities
 
-This guide shows operators and platform integrators how to pair SPIRE workload attestation with `persica` OAuth 2.1 token brokering. Follow these procedures to authenticate workloads with X.509-SVIDs over live-reloading mutual TLS or with JWT-SVIDs through the SPIRE `oidc-discovery-provider`. Both paths enforce audience narrowing, delegation-only token exchange, per-workload quotas, and instant suspension inside `persica`.
+Use an existing SPIRE deployment to authenticate a workload to Persica. Choose one credential path.
 
-## Architecture and Prerequisites
+- [Use an X.509-SVID](#use-an-x509-svid) when the workload can present its certificate directly to Persica and to the protected API.
+- [Use a JWT-SVID](#use-a-jwt-svid) when the workload can obtain a signed assertion for the Persica audience. This route issues a bearer token.
 
-SPIRE and `persica` divide responsibility cleanly across two layers. Layer 1 (`SPIRE`) performs host, node, and kubelet attestation and mints short-lived SPIFFE Verifiable Identity Documents (SVIDs). Layer 2 (`persica`) acts strictly as an OAuth 2.1 token broker and cryptographic verifier rather than a host or node attester.
+SPIRE attests the workload. Persica checks its identity and issues an OAuth access token for the ledger API. Neither route requires a SPIRE private key or Workload API socket on the Persica server.
 
-```mermaid
-flowchart LR
-    subgraph Layer1["Layer 1: SPIRE Attestation and SVID Minting"]
-        SpireServer["spire-server"]
-        SpireAgent["spire-agent (Node and Kubelet Attestation)"]
-        OidcProvider["oidc-discovery-provider (TLS 1.3 JWKS)"]
-        SpiffeHelper["spiffe-helper Native Sidecar (emptyDir PEM Bundle)"]
-        SpireServer -->|"Trust bundle and SVID signing"| SpireAgent
-        SpireServer -->|"JWT-SVID public keys"| OidcProvider
-        SpireAgent -->|"Workload API socket"| SpiffeHelper
-    end
+## Identify the Workload
 
-    subgraph Layer2["Layer 2: persica OAuth 2.1 Token Broker"]
-        MtlsListener["persica [mtls] (TLS 1.3 mTLS h2)"]
-        PublicListener["persica [server] (TLS 1.3 h2)"]
-        PolicyEngine["RFC 8707, RFC 8693, Quotas, Suspension"]
-        MtlsListener --> PolicyEngine
-        PublicListener --> PolicyEngine
-    end
+The examples use the SPIFFE ID `spiffe://prod.example.test/ns/ledger/sa/reader`. Substitute your own trust domain and workload identity. Use an isolated deployment and [prepare the operator and workload environments](federate-cloud-workloads.md#prepare-the-operator-and-workload-environments). The operator applies registrations with `persica reconcile`. The workload uses `$issuer`, `$ca`, and a private `$run` directory.
 
-    Workload["Attested Workload Pod"]
-    Resource["Protected Resource Server"]
-
-    SpireAgent -->|"X.509-SVID or JWT-SVID"| Workload
-    SpiffeHelper -->|"Read-only /etc/persica/mtls/ bundle"| MtlsListener
-    PublicListener -->|"SSRF-pinned outbound JWKS fetch"| OidcProvider
-    Workload -->|"Path A: X.509-SVID mTLS"| MtlsListener
-    Workload -->|"Path B: JWT-SVID jwt-bearer or token-exchange"| PublicListener
-    PolicyEngine -->|"Audience-narrowed at+jwt (cnf.x5t#S256)"| Resource
-```
-
-Before you configure SPIRE integration, verify that the following prerequisites exist:
-
-- A Kubernetes 1.29 or later cluster running SPIRE (`spire-server`, `spire-agent`, `spiffe-csi-driver`, and `spire-controller-manager`) for one trust domain such as `prod.example.test`.
-- A running `persica` deployment configured with TLS 1.3 and HTTP/2 under `[server]` and `[tls]`, an isolated `[admin]` listener with `admin.token_verifier`, and PostgreSQL 18 when operating multiple replicas. See [Deploying on Kubernetes at Cloud Scale](deploy-on-kubernetes.md) and [Federating Cloud Workloads and Governing Non-Human Identities](federate-cloud-workloads.md) for base deployment instructions.
-
-Choose Path A for in-cluster workloads that can present X.509-SVIDs directly to `[mtls]` and benefit from certificate-bound access tokens (`cnf.x5t#S256`). Choose Path B when workloads traverse L7 gateways that terminate client certificates or when external services already hold SPIRE JWT-SVIDs.
-
-## Path A: X.509-SVID Mutual TLS Federation
-
-This path is recommended for cluster workloads. Each attested pod presents its X.509-SVID directly to the dedicated `[mtls]` listener, and `persica` rotates the SPIFFE trust-domain CA bundle automatically without restarting.
-
-### Assign SPIFFE Identities with ClusterSPIFFEID Resources
-
-Create two `ClusterSPIFFEID` resources so that `spire-controller-manager` issues X.509-SVIDs both to application workloads and to the `persica` pod sidecar that exports the trust-domain CA bundle:
+On Kubernetes with SPIRE Controller Manager, adapt this [ClusterSPIFFEID](https://github.com/spiffe/spire-controller-manager/blob/main/docs/clusterspiffeid-crd.md) to the intended pods. Use the existing registration if it already assigns this ID.
 
 ```yaml
 apiVersion: spire.spiffe.io/v1alpha1
 kind: ClusterSPIFFEID
 metadata:
-  name: ledger-workloads
+  name: ledger-reader
 spec:
   spiffeIDTemplate: "spiffe://prod.example.test/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  jwtTtl: 5m
   namespaceSelector:
     matchLabels:
       kubernetes.io/metadata.name: ledger
   podSelector:
     matchLabels:
-      app.kubernetes.io/part-of: ledger
----
-apiVersion: spire.spiffe.io/v1alpha1
-kind: ClusterSPIFFEID
-metadata:
-  name: persica-bundle-reader
-spec:
-  spiffeIDTemplate: "spiffe://prod.example.test/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
-  namespaceSelector:
-    matchLabels:
-      kubernetes.io/metadata.name: persica-system
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: persica
-      app.kubernetes.io/component: server
+      app.kubernetes.io/name: ledger-reader
 ```
 
-### Export the SPIFFE Trust Bundle Through a Native Sidecar
+Confirm the selected pods use ServiceAccount `reader`. Restrict permission to run pods under that account and to change the selectors. Check the controller status for selected pods and registration failures.
 
-Configure `spiffe-helper` in a `ConfigMap` so that it reads the SPIRE Workload API socket and writes the PEM trust bundle atomically into a shared memory-backed `emptyDir` volume:
+Run the [SPIRE Agent CLI](https://spiffe.io/docs/latest/deploying/spire_agent/) as the attested workload. Set `socket` to the mounted Workload API socket path. The examples use one-time fetches for evaluation. An application must handle [SVID renewal](https://spiffe.io/docs/latest/deploying/svids/).
 
-```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: persica-spiffe-helper-config
-  namespace: persica-system
-data:
-  helper.conf: |
-    agent_address = "/spiffe-workload-api/spire-agent.sock"
-    cert_dir = "/etc/persica/mtls"
-    svid_file_name = "sidecar-svid.pem"
-    svid_key_file_name = "sidecar-svid.key"
-    svid_bundle_file_name = "spiffe-prod-bundle.pem"
-    cert_file_mode = 0440
-    key_file_mode = 0400
-    daemon_mode = true
+## Use an X.509-SVID
+
+```mermaid
+flowchart TD
+    A[SPIRE Agent] -->|X.509-SVID| W[Workload]
+    W -->|Client certificate| P[Persica mutual TLS listener]
+    B[Trust domain CA bundle] --> P
+    P -->|Certificate-bound token| W
+    W -->|Same certificate and token| R[Ledger API]
 ```
 
-Patch the `persica` deployment in `deploy/kubernetes/base/deployment.yaml` to run `spiffe-helper` as a Kubernetes 1.29 native sidecar (`initContainers` with `restartPolicy: Always`). Mount the `spiffe-csi-driver` socket strictly inside `spiffe-helper`, and mount the shared `mtls-bundles` volume read-only at `/etc/persica/mtls` on `persica`:
+Persica verifies the certificate against the bundle for its SPIFFE trust domain. The ledger must match the certificate to the token binding.
+
+### Install the Public Trust Bundle
+
+On the SPIRE operator host, export the [server bundle](https://spiffe.io/docs/latest/deploying/spire_server/#spire-server-bundle-show) from the authoritative server for `prod.example.test`. Set `server_socket` to its administrative socket.
+
+```sh
+spire-server bundle show -socketPath "$server_socket" -format pem > prod.pem
+```
+
+Verify the trust domain and CA fingerprints against the SPIRE operator records. Deliver only the public CA bundle through an authenticated channel. Restrict write access to the bundle and its configuration. Anyone who can replace it can change which certificates Persica trusts.
+
+For the [Kubernetes deployment](deploy-on-kubernetes.md), render a ConfigMap from the verified file.
+
+```sh
+kubectl -n persica-system create configmap persica-spiffe-ca \
+  --from-file=prod.pem --dry-run=client -o yaml > persica-spiffe-ca.yaml
+```
+
+Add `persica-spiffe-ca.yaml` to `resources` in the private Kustomization. Save the Deployment patch as `spiffe-ca-mount.yaml` and add `- path: spiffe-ca-mount.yaml` under `patches`. Mount the [ConfigMap directory](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically) so bundle updates reach running pods. A `subPath` mount misses updates.
 
 ```yaml
 apiVersion: apps/v1
@@ -114,291 +74,169 @@ metadata:
 spec:
   template:
     spec:
-      initContainers:
-        - name: spiffe-helper
-          image: ghcr.io/spiffe/spiffe-helper:0.10.1
-          imagePullPolicy: IfNotPresent
-          args:
-            - -config
-            - /etc/spiffe-helper/helper.conf
-          restartPolicy: Always
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-                - ALL
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
-          volumeMounts:
-            - name: spiffe-helper-config
-              mountPath: /etc/spiffe-helper
-              readOnly: true
-            - name: spiffe-workload-api
-              mountPath: /spiffe-workload-api
-              readOnly: true
-            - name: mtls-bundles
-              mountPath: /etc/persica/mtls
       containers:
         - name: persica
-          ports:
-            - name: mtls-https
-              containerPort: 8444
-              protocol: TCP
           volumeMounts:
-            - name: mtls-bundles
-              mountPath: /etc/persica/mtls
+            - name: spiffe-ca
+              mountPath: /etc/persica-spiffe
               readOnly: true
       volumes:
-        - name: spiffe-helper-config
+        - name: spiffe-ca
           configMap:
-            name: persica-spiffe-helper-config
-            defaultMode: 0444
-        - name: spiffe-workload-api
-          csi:
-            driver: csi.spiffe.io
-            readOnly: true
-        - name: mtls-bundles
-          emptyDir:
-            medium: Memory
+            name: persica-spiffe-ca
 ```
 
-Because `spiffe-helper` runs as a native sidecar with the same UID and GID (`65532`) as `persica`, it populates `/etc/persica/mtls/spiffe-prod-bundle.pem` before `persica` starts and keeps refreshing that file atomically during runtime. Keeping the `spiffe-workload-api` CSI mount off the `persica` container prevents `persica` from holding direct Workload API privileges.
+### Route Certificate Traffic
 
-### Configure Mutual TLS and Live Trust-Bundle Reload
-
-Add `[mtls]` and `[mtls.spiffe_trust_bundles]` to your `persica.toml` configuration file:
+Add the listener to `persica.toml`. Map each trust domain to its own bundle. Keep SPIFFE roots out of general-purpose `client_ca_certs`.
 
 ```toml
 [mtls]
 listen = "0.0.0.0:8444"
 public_url = "https://mtls.persica.example.test"
-max_connections = 1024
 reload_interval_seconds = 30
 
 [mtls.spiffe_trust_bundles]
-"prod.example.test" = "/etc/persica/mtls/spiffe-prod-bundle.pem"
+"prod.example.test" = "/etc/persica-spiffe/prod.pem"
 ```
 
-Live trust-bundle rotation works across every `[tls]` mode (`files`, `internal`, and `acme`) without restarting `persica` through an atomic acceptor swap:
+Route `mtls.persica.example.test:443` to TCP port `8444` with TLS passthrough. In Kubernetes, add a separate Service selecting the server pods and permit the workload traffic in the [network policies](../../deploy/kubernetes/base/networkpolicy.yaml). The example Services and policies omit this port. Ensure that the server certificate covers the mutual TLS hostname.
 
-- **Automatic file-fingerprint polling (`mtls.reload_interval_seconds`):** Polls watched bundle paths every `1` to `86400` seconds using modification time, byte length, and Unix device and inode metadata so that atomic `rename()` updates from `spiffe-helper` trigger an atomic acceptor swap automatically.
-- **On-demand administrative reload (`POST /admin/v1/tls/reload` or gRPC `ReloadTlsCertificate`):** Validates every configured CA bundle (up to `1 MiB` per file) and commits replacement trust anchors atomically alongside `[tls]` reloads. In `tls.mode = "acme"`, the endpoint reloads `[mtls]` trust bundles without disturbing ACME-managed leaf renewal.
-- **Configuration reload (`SIGHUP`):** Re-reads `[mtls]` from disk so that operators can add or remove SPIFFE trust domains, update CA paths, or toggle `allow_self_signed` without restarting. Changing `mtls.listen`, `mtls.public_url`, `mtls.max_connections`, or `mtls.reload_interval_seconds`, or adding or removing the `[mtls]` table itself, still requires a process restart.
-
-Any corrupt, empty, or oversized bundle fails closed before commit, preserves prior trust anchors, and increments `persica_mtls_trust_bundle_reloads_total{outcome="failed"}`.
-
-### Register X.509-SVID Workload Clients via Reconcile
-
-Declare each workload client in a declarative reconciliation file binding `tls_client_auth_san_uri` to the workload SPIFFE ID and enabling `tls_client_certificate_bound_access_tokens`:
+Apply the shared resources, including the trust bundle, before rolling out the Deployment. Check readiness and the `mtls_endpoint_aliases` in discovery. Save this client in `workload.toml` and [apply the registration](federate-cloud-workloads.md#prepare-the-operator-and-workload-environments).
 
 ```toml
 [[clients]]
-identifier = "ledger-spiffe-workload"
+identifier = "ledger-spiffe"
 client_type = "web"
 grant_types = ["client_credentials"]
-scopes = ["ledger:read", "ledger:write"]
+scopes = ["ledger:read"]
 audience = ["https://ledger.example.test"]
-tls_client_auth_san_uri = "spiffe://prod.example.test/ns/ledger/sa/writer"
+tls_client_auth_san_uri = "spiffe://prod.example.test/ns/ledger/sa/reader"
 tls_client_certificate_bound_access_tokens = true
-owner_contact = "ledger-platform@example.test"
-max_token_lifetime_seconds = 300
-tokens_per_minute = 120
+max_token_lifetime_seconds = 180
+tokens_per_minute = 30
 ```
 
-Apply the desired state through the isolated `[admin]` listener with zero direct database access:
+### Test the Workload Certificate
+
+[Fetch the SVID files](https://github.com/spiffe/spire/blob/main/cmd/spire-agent/cli/api/fetch_x509.go) into the private directory on the workload. If the agent returns multiple identities, choose the matching certificate and key index.
 
 ```sh
-persica reconcile \
-  --file /etc/persica/reconcile/spire-workloads.toml \
-  --admin-url https://127.0.0.1:8443 \
-  --admin-token-file /run/secrets/admin/admin-token.raw \
-  --ca-bundle /etc/persica/tls/ca.pem
+spire-agent api fetch x509 -socketPath "$socket" -write "$run"
+cert="$run/svid.0.pem"
+key="$run/svid.0.key"
+openssl x509 -in "$cert" -noout -ext subjectAltName -dates
 ```
 
-### Verify X.509-SVID Authentication and Live Bundle Rotation
-
-1. Request a certificate-bound access token from `mtls_endpoint_aliases.token_endpoint` using the workload X.509-SVID certificate and private key:
+Confirm that the leaf has exactly one SPIFFE URI and that it matches `tls_client_auth_san_uri`. Set the client and endpoint below, then [verify certificate binding](federate-cloud-workloads.md#verify-certificate-binding) with the same files.
 
 ```sh
-TOKEN_JSON=$(curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  --cert /var/run/spiffe/svid.pem \
-  --key /var/run/spiffe/svid.key \
-  -H 'content-type: application/x-www-form-urlencoded' \
-  --data-urlencode 'grant_type=client_credentials' \
-  --data-urlencode 'client_id=ledger-spiffe-workload' \
-  --data-urlencode 'scope=ledger:read' \
-  --data-urlencode 'resource=https://ledger.example.test' \
-  https://mtls.persica.example.test/oauth2/token)
-ACCESS_TOKEN=$(printf '%s' "${TOKEN_JSON}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+client=ledger-spiffe
+mtls=https://mtls.persica.example.test
 ```
 
-2. Introspect that access token over `[mtls]` and confirm that the response includes `"active":true` and `"cnf":{"x5t#S256":"..."}`:
+### Rotate the Trust Bundle
+
+1. Obtain and verify an overlap bundle with the old and new CA certificates. Retain the previous verified bundle for recovery. Replace the bundle at the same path or update the ConfigMap.
+2. Wait for projection and the polling interval on each replica. Check [reload counters](../reference/observability.md#prometheus-metrics) for `persica_mtls_trust_bundle_reloads_total{outcome="succeeded"}` and [audit](../reference/admin-api.md#audit-records) for `mtls_trust_bundles_reloaded`. Test fresh connections with the old SVID and a test SVID from the new chain before switching issuance.
+3. After the last old leaf expires, distribute the verified new-only bundle and repeat the checks. Existing connections retain their previous handshake trust. Test with new connections.
+
+If a reload fails, Persica keeps the previous trust anchors. Check for an empty, malformed, or oversized PEM file. Restore a verified bundle that covers the active chains and repeat the checks. A [manual TLS reload](../reference/admin-api.md#tls-certificates) can also change the server certificate.
+
+## Use a JWT-SVID
+
+```mermaid
+flowchart TD
+    A[SPIRE Agent] -->|JWT-SVID for Persica| W[Workload]
+    W -->|Signed assertion| P[Persica token endpoint]
+    K[SPIRE OIDC provider] -->|Public signing keys| P
+    P -->|Bearer token for ledger| W
+    W -->|Access token| R[Ledger API]
+```
+
+The input JWT names Persica as its audience. The access token names the ledger API.
+
+### Establish the JWT Issuer
+
+Configure the [SPIRE Server](https://spiffe.io/docs/latest/deploying/spire_server/) with an HTTPS `jwt_issuer`. In this example, the server uses `https://oidc.spiffe.example.test`. Confirm the value with the SPIRE operator before registering it. Changing a shared issuer can affect other relying parties.
+
+Use the [SPIRE OIDC Discovery Provider](https://github.com/spiffe/spire/blob/main/support/oidc-discovery-provider/README.md) to publish the JWT signing keys. From the operator host, check the configured provider and its advertised `jwks_uri`. Set `provider_ca` to the CA certificate for that endpoint.
 
 ```sh
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  --cert /var/run/spiffe/svid.pem \
-  --key /var/run/spiffe/svid.key \
-  -H 'content-type: application/x-www-form-urlencoded' \
-  --data-urlencode 'client_id=ledger-spiffe-workload' \
-  --data-urlencode "token=${ACCESS_TOKEN}" \
-  https://mtls.persica.example.test/oauth2/introspect
+provider=https://oidc.spiffe.example.test
+curl -fsS --cacert "$provider_ca" "$provider/.well-known/openid-configuration" \
+  | jq '{issuer, jwks_uri}'
 ```
 
-3. Verify live bundle rotation by triggering an administrative reload (or waiting for SPIRE CA rotation to update `/etc/persica/mtls/spiffe-prod-bundle.pem`), then inspect Prometheus metrics and the audit log:
+After verifying both values, fetch the key set from the approved endpoint. This example uses `/keys`. A static copy lets Persica verify JWTs without an outbound route to a private cluster address.
 
 ```sh
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  -H 'authorization: Bearer <admin-token>' \
-  -X POST \
-  https://127.0.0.1:8443/admin/v1/tls/reload
-
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  -H 'authorization: Bearer <admin-token>' \
-  https://127.0.0.1:8443/metrics | grep persica_mtls_trust_bundle_reloads_total
-
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  -H 'authorization: Bearer <admin-token>' \
-  'https://127.0.0.1:8443/admin/v1/audit?event=mtls_trust_bundles_reloaded&limit=10'
+curl -fsS --cacert "$provider_ca" "$provider/keys" > spire.jwks.json
+jq '.keys[] | {kid, alg, kty}' spire.jwks.json
 ```
 
-Verify that `persica_mtls_trust_bundle_reloads_total{outcome="succeeded"}` increments and that `/admin/v1/audit` records `mtls_trust_bundles_reloaded`. Live trust-bundle reloads do not drop established HTTP/2 connections. Existing connections retain their handshake trust generation until the leaf `notAfter` expires, the 60-second idle timeout elapses, or the 1,800-second maximum connection lifetime ends. New handshakes and TLS 1.3 session resumptions immediately enforce the replacement trust anchors. To revoke a compromised workload immediately across open connections and issued tokens, suspend the client as shown in [Incident Response and Rollback](#incident-response-and-rollback).
+Install the verified file on the reconciliation host. Follow the [key refresh procedure](federate-cloud-workloads.md#choose-how-to-refresh-signing-keys) when the signing keys change.
 
-## Path B: JWT-SVID Federation via SPIRE OIDC Discovery Provider
+### Register the JWT Identity
 
-Use this path when workloads authenticate with short-lived SPIRE JWT-SVIDs over `[server]` instead of presenting X.509-SVIDs directly on `[mtls]`.
-
-### Configure the SPIRE Server and OIDC Discovery Provider
-
-Set `jwt_issuer` inside `spire-server` `server.conf` so that every minted JWT-SVID carries an exact `https://` `iss` URL matching the public OIDC discovery endpoint:
-
-```hcl
-server {
-  trust_domain = "prod.example.test"
-  jwt_issuer = "https://oidc.spiffe.example.test"
-}
-```
-
-Deploy the SPIRE `oidc-discovery-provider` serving RFC 7517 `use: "sig"` public keys at `https://oidc.spiffe.example.test/keys` over TLS 1.3 and HTTP/2. Account for two outbound transport constraints in `persica`:
-
-- **Private or air-gapped networks:** Outbound JWKS fetching (`outbound_http`) resolves DNS once and blocks loopback, RFC 1918, link-local, cloud metadata, and private IPv6 destinations in production. When `oidc-discovery-provider` resolves only to a private cluster IP address, export its `/keys` JSON document to a local file and configure `static_jwks_file` instead of `jwks_uri`.
-- **HTTP/1.1-only TLS 1.3 gateways:** Outbound JWKS fetching requires ALPN `h2` by default. If a public TLS 1.3 ingress fronting `oidc-discovery-provider` negotiates only HTTP/1.1, set `[federation].allow_http1_fallback = true`.
-
-### Register the SPIRE Trusted Issuer and Secretless Workload Clients
-
-Add a `[[trusted_issuers]]` policy and matching `[[clients]]` entries to `persica.toml` (or apply them dynamically through `PUT /admin/v1/trusted-issuers/{id}` and `persica reconcile`):
+In `workload.toml`, bind both the issuer and the client to the exact SPIFFE ID. The example assumes `RS256` and a five-minute JWT-SVID. Match `allowed_algorithms` to the actual signing algorithm, for example `ES256` for a P-256 signer.
 
 ```toml
 [[trusted_issuers]]
-id = "spire-prod-jwt"
+id = "spire-ledger"
 issuer_url = "https://oidc.spiffe.example.test"
-jwks_uri = "https://oidc.spiffe.example.test/keys"
-# Use static_jwks_file instead of jwks_uri in private RFC 1918 or air-gapped clusters:
-# static_jwks_file = "/etc/persica/issuers/spire-prod.jwks.json"
-allowed_algorithms = ["ES256", "RS256"]
-accepted_audiences = ["https://persica.example.test"]
-allowed_grants = [
-  "urn:ietf:params:oauth:grant-type:jwt-bearer",
-  "urn:ietf:params:oauth:grant-type:token-exchange",
-]
+static_jwks_file = "/etc/persica/issuers/spire.jwks.json"
+allowed_algorithms = ["RS256"]
+allowed_grants = ["jwt_bearer"]
 allowed_scopes = ["ledger:read"]
+subject_rules = [{ kind = "exact", value = "spiffe://prod.example.test/ns/ledger/sa/reader" }]
 replay_policy = "single_use_token_digest"
 max_token_age_seconds = 300
-enabled = true
-
-[[trusted_issuers.subject_rules]]
-kind = "prefix"
-value = "spiffe://prod.example.test/ns/ledger/sa/"
 
 [[clients]]
-identifier = "ledger-jwt-workload"
+identifier = "ledger-svid"
 client_type = "web"
 grant_types = ["urn:ietf:params:oauth:grant-type:jwt-bearer"]
 scopes = ["ledger:read"]
 audience = ["https://ledger.example.test"]
-federated_issuer_id = "spire-prod-jwt"
-owner_contact = "ledger-platform@example.test"
-max_token_lifetime_seconds = 300
-tokens_per_minute = 120
-
-[clients.federated_subject_match]
-kind = "exact"
-value = "spiffe://prod.example.test/ns/ledger/sa/reader"
+federated_issuer_id = "spire-ledger"
+federated_subject_match = { kind = "exact", value = "spiffe://prod.example.test/ns/ledger/sa/reader" }
+max_token_lifetime_seconds = 180
+tokens_per_minute = 30
 ```
 
-Always set `replay_policy = "single_use_token_digest"` for SPIRE JWT-SVIDs. Because SPIRE omits the `jti` claim on JWT-SVIDs by default, `single_use_token_digest` stores the domain-separated SHA-256 digest of each compact JWT until expiry and blocks replay even when `jti` is absent.
+[Reconcile both entries](federate-cloud-workloads.md#prepare-the-operator-and-workload-environments). Confirm that the summary counts one trusted issuer and one client.
 
-### Verify JWT-SVID Bearer and Token Exchange Flows
+### Exchange the JWT-SVID
 
-Fetch a JWT-SVID from the SPIRE Workload API with audience `https://persica.example.test` (storing the compact token in `SPIRE_JWT_SVID`), then test both grant flows:
-
-1. Exchange the JWT-SVID directly through RFC 7523 section 2.1 `jwt-bearer` with RFC 8707 `resource` narrowing:
+From the workload, [fetch a JWT-SVID](https://spiffe.io/docs/latest/deploying/spire_agent/#spire-agent-api-fetch-jwt) for the Persica issuer. Extract the [compact JWT from the JSON response](https://developer.hashicorp.com/vault/docs/auth/spiffe/spire-auth-vault) without displaying the token.
 
 ```sh
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  -H 'content-type: application/x-www-form-urlencoded' \
+identity=spiffe://prod.example.test/ns/ledger/sa/reader
+spire-agent api fetch jwt -socketPath "$socket" -spiffeID "$identity" \
+  -audience "$issuer" -output json \
+  | jq -ej '.[0].svids[0].svid | select(type == "string" and length > 0)' \
+  > "$run/input.jwt"
+
+curl -fsS --http2 --cacert "$ca" "$issuer/oauth2/token" \
   --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
-  --data-urlencode 'client_id=ledger-jwt-workload' \
-  --data-urlencode "assertion=${SPIRE_JWT_SVID}" \
+  --data-urlencode 'client_id=ledger-svid' \
+  --data-urlencode "assertion@$run/input.jwt" \
   --data-urlencode 'scope=ledger:read' \
   --data-urlencode 'resource=https://ledger.example.test' \
-  https://persica.example.test/oauth2/token
+  --output "$run/token.json"
+jq '{token_type, expires_in, scope}' "$run/token.json"
 ```
 
-2. From a confidential delegation gateway whose `delegation_policy.allowed_subject_issuers` includes `"spire-prod-jwt"`, exchange the JWT-SVID through RFC 8693 `token-exchange`:
+Expect a bearer token for `ledger:read` valid for at most 180 seconds. Each compact JWT-SVID works once. A second exchange of the same JWT returns `400 invalid_grant`. If the workload receives the same JWT again, wait for a distinct SVID.
 
-```sh
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  -H 'content-type: application/x-www-form-urlencoded' \
-  --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
-  --data-urlencode 'client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer' \
-  --data-urlencode "client_assertion=${GATEWAY_CLIENT_JWT}" \
-  --data-urlencode "subject_token=${SPIRE_JWT_SVID}" \
-  --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:jwt' \
-  --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
-  --data-urlencode 'scope=ledger:read' \
-  --data-urlencode 'resource=https://ledger.example.test' \
-  https://persica.example.test/oauth2/token
-```
+For [gateway delegation](federate-cloud-workloads.md#delegate-a-request-through-a-gateway), authorize `token_exchange` on `spire-ledger` and add that ID to the gateway policy. Supply a distinct JWT-SVID as the external subject token. Keep the gateway signing key separate from the SVID.
 
-Submitting the exact same `SPIRE_JWT_SVID` a second time fails closed with HTTP `400 Bad Request` and records `external_assertion_rejected` in `/admin/v1/audit`.
+## Withdraw or Restore Trust
 
-## Incident Response and Rollback
+First [suspend the affected clients](federate-cloud-workloads.md#diagnose-and-reverse-a-change), including gateways that rely on the same identity. Narrow the SPIRE registration to stop fresh issuance. Previously issued credentials can remain usable elsewhere until expiry.
 
-Apply the narrowest containment control first so that unaffected workloads keep running without interruption.
+- For X.509, remove the domain from `mtls.spiffe_trust_bundles` and reload the configuration on each replica with `SIGHUP`. Keep at least one valid trust source. If none remain, remove `[mtls]` and restart. Close existing connections if the old trust must end immediately.
+- For JWT, reconcile the full [issuer entry](../reference/admin-api.md#trusted-issuers) with `enabled = false`. Check for other clients that use the same issuer before disabling it.
 
-### Suspend a Compromised Workload Immediately
-
-1. Suspend the workload client through the isolated `[admin]` listener (or call gRPC `persica.admin.v1.AdminService/SetClientStatus`):
-
-```sh
-curl -fsS --http2 --cacert /etc/persica/tls/ca.pem \
-  -H 'authorization: Bearer <admin-token>' \
-  -H 'content-type: application/json' \
-  -X PUT \
-  -d '{"status":"suspended"}' \
-  https://127.0.0.1:8443/admin/v1/clients/ledger-spiffe-workload/status
-```
-
-This operation marks the client `suspended`, revokes every active grant belonging to that client atomically, emits `client_status_changed` with `revoked_grants`, and blocks every subsequent token, introspection, and UserInfo request from that client immediately.
-
-2. Delete or narrow the corresponding `ClusterSPIFFEID` resource or SPIRE registration entry so that `spire-server` stops issuing fresh SVIDs to the affected pods.
-
-### Disable a SPIFFE Trust Domain or Trusted Issuer
-
-- **Disable a Path A SPIFFE trust domain:** Remove the compromised domain entry from `[mtls.spiffe_trust_bundles]` in `persica.toml` while keeping at least one valid trust source, or remove `[mtls]` and restart. Send `SIGHUP` to `persica`, and verify that `persica_mtls_trust_bundle_reloads_total{outcome="succeeded"}` increments and `mtls_trust_bundles_reloaded` appears in `/admin/v1/audit`.
-- **Disable a Path B JWT-SVID issuer:** Update the issuer with `"enabled": false` via `PUT /admin/v1/trusted-issuers/spire-prod-jwt` to halt new exchanges while preserving policy metadata, or delete the policy with `DELETE /admin/v1/trusted-issuers/spire-prod-jwt`.
-
-### Roll Back to Static Trust-Bundle Reloads
-
-To disable automatic file polling while retaining mutual TLS authentication:
-
-1. Remove `reload_interval_seconds` from `[mtls]` in `persica.toml`.
-2. Replace the `spiffe-helper` bundle mount with a static ConfigMap or Secret bundle if you are rolling back automated bundle delivery.
-3. Restart `persica serve --config <path>`, and manage future bundle rotations explicitly via `SIGHUP` or `POST /admin/v1/tls/reload`.
-4. Verify that `GET /readyz` returns HTTP `200 OK` and that `GET /.well-known/oauth-authorization-server` advertises `mtls_endpoint_aliases`.
+Restore only verified trust material. Check each replica and obtain fresh credentials before reactivation. Remove the temporary SVIDs, private keys, and tokens after the test.
