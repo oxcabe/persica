@@ -71,6 +71,9 @@ The suite checks the identity returned by UserInfo and the lifetime of the under
 
 | Local assertion | Expected result |
 | --- | --- |
+| `web-client-callback` | The web client checks the callback URI, `state`, and `iss` before exchanging the code. |
+| `web-client-userinfo` | The web client verifies the ID token, matches the UserInfo subject, and reads the requested email address. |
+| `web-client-logout` | Sign-out expires the session cookie and returns the logout state to the registered URL. |
 | `oidcc-client-secret-basic` | Basic authentication succeeds. A secret in the form body returns `invalid_client`. |
 | `oidcc-codereuse` | A second exchange fails and the earlier access token no longer works at UserInfo. |
 | `oidcc-refresh-token` | Rotation preserves `sub` and `auth_time`. Reuse invalidates access under that grant. |

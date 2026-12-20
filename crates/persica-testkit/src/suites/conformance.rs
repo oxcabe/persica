@@ -28,10 +28,10 @@ use http::header::{
 };
 use http::{HeaderValue, Method, StatusCode};
 use openidconnect::core::{
-    CoreIdToken, CoreIdTokenVerifier, CoreJsonWebKeySet, CoreJwsSigningAlgorithm,
-    CoreProviderMetadata,
+    CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet,
+    CoreJwsSigningAlgorithm, CoreProviderMetadata,
 };
-use openidconnect::{AccessToken, AccessTokenHash, ClientId, IssuerUrl, Nonce};
+use openidconnect::{AccessToken, AccessTokenHash, ClientId, ClientSecret, IssuerUrl, Nonce};
 use serde_json::{Value, json};
 
 use crate::scan;
@@ -43,6 +43,7 @@ const PUBLIC_POST_LOGOUT: &str = "http://127.0.0.1:5173/signed-out";
 const CONF_CLIENT: &str = "sample-confidential";
 const CONF_SECRET: &str = "sample-confidential-secret-for-development";
 const CONF_REDIRECT: &str = "https://127.0.0.1:5174/callback";
+const CONF_POST_LOGOUT: &str = "https://127.0.0.1:5174/signed-out";
 const JWT_PAR_CLIENT: &str = "sample-par-client";
 const JWT_PAR_KID: &str = "sample-service-es256-1";
 const JWT_PAR_REDIRECT: &str = "https://127.0.0.1:5174/callback";
@@ -302,6 +303,29 @@ fn sign_es256_dpop(
     format!("{input}.{sig}")
 }
 
+/// Check ES256, issuer, audience, lifetime, nonce and access-token binding
+/// with the same independent implementation for both types of client.
+fn verify_signin<'a>(
+    id: &'a CoreIdToken,
+    verifier: &CoreIdTokenVerifier<'_>,
+    nonce: &str,
+    access: &str,
+) -> Result<&'a CoreIdTokenClaims, String> {
+    let claims = id
+        .claims(verifier, &Nonce::new(nonce.to_owned()))
+        .map_err(|e| format!("ID token claims verify: {e}"))?;
+    let expected_at_hash = claims.access_token_hash().ok_or("missing at_hash")?;
+    let sig_alg = id.signing_alg().map_err(|e| e.to_string())?;
+    let signing_key = id.signing_key(verifier).map_err(|e| e.to_string())?;
+    let computed_at_hash =
+        AccessTokenHash::from_token(&AccessToken::new(access.to_owned()), sig_alg, signing_key)
+            .map_err(|e| e.to_string())?;
+    if expected_at_hash != &computed_at_hash {
+        return Err("ID token access-token hash mismatch".to_owned());
+    }
+    Ok(claims)
+}
+
 fn json_array_contains(value: &Value, expected: &str) -> bool {
     value
         .as_array()
@@ -500,21 +524,10 @@ pub fn run(base_url: &str, trust_cert: &Path, client_es256_key: &Path) -> Result
     )
     .set_allowed_algs(vec![CoreJwsSigningAlgorithm::EcdsaP256Sha256]);
     let parsed_id = CoreIdToken::from_str(id_token_1).map_err(|e| format!("CoreIdToken: {e}"))?;
-    let claims = parsed_id
-        .claims(&id_verifier, &Nonce::new(nonce_1.to_owned()))
-        .map_err(|e| format!("ID token claims verify: {e}"))?;
-    let expected_at_hash = claims.access_token_hash().ok_or("missing at_hash")?;
-    let sig_alg = parsed_id.signing_alg().map_err(|e| e.to_string())?;
-    let signing_key = parsed_id
-        .signing_key(&id_verifier)
-        .map_err(|e| e.to_string())?;
-    let computed_at_hash =
-        AccessTokenHash::from_token(&AccessToken::new(access_1.to_owned()), sig_alg, signing_key)
-            .map_err(|e| e.to_string())?;
+    let claims = verify_signin(&parsed_id, &id_verifier, nonce_1, access_1)?;
     s.check(
         "oidcc-server",
         claims.subject().as_str() == DEMO_USER
-            && expected_at_hash == &computed_at_hash
             && claims.auth_time().is_some(),
         "authorization code flow verified by openidconnect 4.1.0 (ES256, nonce, at_hash, auth_time, sub)",
     )?;
@@ -668,16 +681,26 @@ pub fn run(base_url: &str, trust_cert: &Path, client_es256_key: &Path) -> Result
 
     // 12. oidcc-client-secret-basic & oidcc-codereuse
     let verifier_2 = "conformance-confidential-verifier-0123456789abcdef";
-    let (code_2, _, _) = s.complete_auth_code(&AuthCodeParams {
+    let web = AuthCodeParams {
         client_id: CONF_CLIENT,
         redirect_uri: CONF_REDIRECT,
-        scope: "openid example:read",
+        scope: "openid profile email",
         state: "conf-1",
         nonce: "conf-nonce-1",
         verifier: verifier_2,
         extra_query: "",
-        session_cookie: Some(&session_cookie),
-    })?;
+        session_cookie: None,
+    };
+    let (code_2, callback, cookies) = s.complete_auth_code(&web)?;
+    s.check(
+        "web-client-callback",
+        callback
+            .split_once('?')
+            .is_some_and(|(uri, _)| uri == web.redirect_uri)
+            && scan::parameter(&callback, "state").as_deref() == Some(web.state)
+            && scan::parameter(&callback, "iss").as_deref() == Some(s.base_url.as_str()),
+        "web callback matches the registered URI, session state, and issuer before code exchange",
+    )?;
     let secret_in_body = s.post_form(
         "/oauth2/token",
         &format!(
@@ -712,6 +735,35 @@ pub fn run(base_url: &str, trust_cert: &Path, client_es256_key: &Path) -> Result
         "confidential client authenticates with HTTP Basic and rejects client_secret in form body with 400 invalid_client",
     )?;
 
+    let web_verifier = CoreIdTokenVerifier::new_confidential_client(
+        ClientId::new(web.client_id.to_owned()),
+        ClientSecret::new(CONF_SECRET.to_owned()),
+        meta.issuer().clone(),
+        oidc_jwks,
+    )
+    .set_allowed_algs([CoreJwsSigningAlgorithm::EcdsaP256Sha256]);
+    let hint = conf_tok_json["id_token"]
+        .as_str()
+        .ok_or("missing web ID token")?;
+    let web_id = CoreIdToken::from_str(hint).map_err(|e| format!("web ID token: {e}"))?;
+    let web_claims = verify_signin(&web_id, &web_verifier, web.nonce, conf_access)?;
+    let info = s.send(
+        "/oauth2/userinfo",
+        &Request::get().with_header(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {conf_access}")).map_err(|e| e.to_string())?,
+        ),
+    )?;
+    let user = json_body(&info)?;
+    s.check(
+        "web-client-userinfo",
+        info.status() == StatusCode::OK
+            && web_claims.subject().as_str() == DEMO_USER
+            && user["sub"].as_str() == Some(web_claims.subject().as_str())
+            && user["email"] == "demo@example.test",
+        "web client verifies the ID token and matches the UserInfo subject before using email",
+    )?;
+
     let code_replay = s.post_form(
         "/oauth2/token",
         &format!(
@@ -732,6 +784,25 @@ pub fn run(base_url: &str, trust_cert: &Path, client_es256_key: &Path) -> Result
         code_replay.status() == StatusCode::BAD_REQUEST
             && ui_after_code_replay.status() == StatusCode::UNAUTHORIZED,
         "authorization code reuse returns 400 invalid_grant and revokes previously issued tokens",
+    )?;
+
+    let signed_out = s.post_form(
+        "/oauth2/session/end",
+        &format!(
+            "id_token_hint={hint}&post_logout_redirect_uri={}&state=web-logout",
+            pct_encode(CONF_POST_LOGOUT)
+        ),
+        &[(COOKIE, cookies.join("; "))],
+    )?;
+    let redirect = signed_out.header(&LOCATION).unwrap_or_default();
+    s.check(
+        "web-client-logout",
+        signed_out.status() == StatusCode::SEE_OTHER
+            && redirect.split_once('?').is_some_and(|(uri, _)| uri == CONF_POST_LOGOUT)
+            && scan::parameter(redirect, "state").as_deref() == Some("web-logout")
+            && signed_out.header_values(&SET_COOKIE)
+                .any(|c| c.starts_with("__Host-persica-session=") && c.contains("Max-Age=0")),
+        "web client receives logout state at the registered destination and the session cookie expires",
     )?;
 
     // 13. oidcc-rp-initiated-logout-invalid-post-logout-redirect-uri
