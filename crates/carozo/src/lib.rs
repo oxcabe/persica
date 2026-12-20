@@ -104,6 +104,7 @@
 //!   redeem codes and rotate refresh tokens.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(doctest, doc = include_str!("../README.md"))]
 
 mod admin;
 mod audience;

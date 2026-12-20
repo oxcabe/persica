@@ -1,10 +1,31 @@
 # carozo
 
-Embed [OAuth and OpenID Connect](https://github.com/oxcabe/persica/blob/main/docs/reference/conformance-profile.md) in a Rust authorization server. Your application runs the futures, supplies time, randomness, and storage as needed, and sends the responses. Carozo performs no I/O.
+Carozo is a Rust library for building an [OAuth and OpenID Connect](https://github.com/oxcabe/persica/blob/main/docs/reference/conformance-profile.md) authorization server. Use it to add sign-in, consent, and token issuance to a service that already has its own accounts and storage.
+
+Keep your HTTP framework, async runtime, and database. Carozo performs no I/O. Your application supplies time, randomness, and access to stored data. You can test how the same request behaves before and after a grant expires without waiting or starting a server.
+
+To run a complete identity provider, see [Persica](https://github.com/oxcabe/persica).
 
 **Use version 0.1.0 for evaluation only.** This prerelease has no production approval, independent security audit, or OpenID certification.
 
-## Run the Discovery Example
+## Check a Callback Address
+
+A calendar app registers one address for sign-in. A trailing slash changes the destination. Carozo checks the exact address before the server can send an authorization code there.
+
+```rust
+use carozo::{ClientType, RedirectError, RegisteredRedirects};
+
+fn main() -> Result<(), RedirectError> {
+    let callback = "https://calendar.example/callback";
+    let registered = RegisteredRedirects::new(ClientType::Web, &[callback])?;
+
+    assert!(registered.matches(callback).is_some());
+    assert!(registered.matches("https://calendar.example/callback/").is_none());
+    Ok(())
+}
+```
+
+## Run the Examples
 
 From the repository root in the [development shell](https://github.com/oxcabe/persica/blob/main/CONTRIBUTING.md), run the examples and open the local API reference.
 

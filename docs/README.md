@@ -13,6 +13,10 @@ Persica 0.1.0 is for evaluation only. Start with the task you want to complete.
 
 ## Browse by Topic
 
-[Tutorials](tutorials/README.md) · [How-to guides](how-to/README.md) · [Reference](reference/README.md) · [Architecture and decisions](architecture/README.md)
+Start with a [tutorial](tutorials/README.md), follow a [how-to guide](how-to/README.md), look up a setting in the [reference](reference/README.md), or explore the [architecture and design decisions](architecture/README.md).
 
-[Report a security issue](../SECURITY.md) · [Contribute a change](../CONTRIBUTING.md) · [Read the changelog](../CHANGELOG.md)
+## Project Information
+
+- [Report a security issue](../SECURITY.md)
+- [Contribute a change](../CONTRIBUTING.md)
+- [Read the changelog](../CHANGELOG.md)
