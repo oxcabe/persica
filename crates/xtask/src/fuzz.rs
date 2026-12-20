@@ -14,6 +14,9 @@ use std::process::Command;
 
 use crate::process::{run_checked_async, run_streaming_async};
 
+/// Number of cases per property in a full release run.
+pub const RELEASE_CASES: u32 = 2_000;
+
 const TESTKIT_TARGETS: &[&str] = &[
     "fuzz_client_jwks_parser",
     "fuzz_client_assertion_verifier",
@@ -49,7 +52,7 @@ const SERVER_TARGETS: &[&str] = &[
 /// Returns an error string when argument parsing fails, any target fails, or
 /// any expected fuzz target is absent from `--list`.
 pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
-    let cases = parse_cases(args)?;
+    let cases = parse_cases(args, env::var("FUZZ_CASES").ok().as_deref())?;
     let cases_str = cases.to_string();
 
     let mut tk_run = Command::new("cargo");
@@ -63,6 +66,8 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
             "--test",
             "fuzz_targets",
             "--locked",
+            "--",
+            "--include-ignored",
         ]);
     run_streaming_async(&mut tk_run, "persica-testkit fuzz_targets").await?;
 
@@ -77,6 +82,8 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
             "--test",
             "fuzz_targets",
             "--locked",
+            "--",
+            "--include-ignored",
         ]);
     run_streaming_async(&mut srv_run, "persica-server fuzz_targets").await?;
 
@@ -128,38 +135,34 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_cases(args: &[String]) -> Result<u32, String> {
-    let mut cases: Option<u32> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--cases" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or_else(|| "fuzz: --cases requires a positive integer value".to_owned())?;
-                let parsed: u32 = raw
-                    .parse()
-                    .map_err(|_| format!("fuzz: invalid --cases value '{raw}'"))?;
-                if parsed == 0 {
-                    return Err("fuzz: --cases must be greater than zero".to_owned());
-                }
-                cases = Some(parsed);
-                i += 2;
-            }
-            other => {
-                return Err(format!("fuzz: unrecognized argument '{other}'"));
-            }
-        }
+fn parse_cases(args: &[String], from_env: Option<&str>) -> Result<u32, String> {
+    let raw = match args {
+        [] => match from_env {
+            None | Some("") => return Ok(RELEASE_CASES),
+            Some(raw) => raw,
+        },
+        [flag, raw] if flag == "--cases" => raw,
+        _ => return Err("fuzz: expected --cases followed by a positive integer".to_owned()),
+    };
+    raw.parse::<u32>()
+        .ok()
+        .filter(|&value| value > 0)
+        .ok_or_else(|| "fuzz: --cases and FUZZ_CASES require a positive integer".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_counts_must_be_positive_from_either_source() {
+        assert_eq!(parse_cases(&[], None).unwrap(), RELEASE_CASES);
+        assert_eq!(parse_cases(&[], Some("5")).unwrap(), 5);
+        assert!(parse_cases(&[], Some("0")).is_err());
+        assert!(parse_cases(&["--cases".into(), "0".into()], None).is_err());
+        assert_eq!(
+            parse_cases(&["--cases".into(), "2000".into()], Some("1")).unwrap(),
+            2000
+        );
     }
-    if let Some(c) = cases {
-        return Ok(c);
-    }
-    if let Ok(raw) = env::var("FUZZ_CASES")
-        && !raw.is_empty()
-    {
-        return raw
-            .parse::<u32>()
-            .map_err(|_| format!("fuzz: invalid FUZZ_CASES value '{raw}'"));
-    }
-    Ok(2000)
 }
