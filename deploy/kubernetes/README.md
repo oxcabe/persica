@@ -1,7 +1,7 @@
-# Kubernetes Manifests
+# Kubernetes Evaluation Manifests
 
-Follow [Deploying Persica on Kubernetes](../../docs/how-to/deploy-on-kubernetes.md) to build the images, provision credentials, and apply the migration, server, and reconciliation phases in order.
+[Deploy replicas on Kubernetes](../../docs/how-to/deploy-on-kubernetes.md) to rehearse startup against PostgreSQL 18. Follow the order in the guide. Applying everything at once can start the server before migration finishes.
 
-- The [base](base/kustomization.yaml) uses built-in Kubernetes resources.
-- The [managed overlay](managed/kustomization.yaml) adds cert-manager and Prometheus Operator resources.
-- The [Secret examples](base/secrets.example.yaml) describe required file names. Neither Kustomization includes credentials.
+- Choose [base](base/kustomization.yaml) for built-in Kubernetes resources or [managed](managed/kustomization.yaml) for cert-manager and Prometheus Operator.
+- Use the [Secret templates](base/secrets.example.yaml) to identify the required names and keys. Both variants exclude the templates.
+- After changing a Secret, [refresh the credentials in each pod](../../docs/how-to/deploy-on-kubernetes.md#refresh-pod-credentials).

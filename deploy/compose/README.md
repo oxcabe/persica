@@ -1,63 +1,102 @@
-# Running Persica with Docker Compose
+# Run Persica With Docker Compose
 
-Use this stack for local evaluation. PostgreSQL 18 runs in an isolated container. Persica connects through a shared Unix socket. The public listener binds to host loopback, and the administrative listener stays inside the Persica network namespace.
+Use this stack for local evaluation with test data. Persica publishes its HTTPS listener on host loopback. The administrative listener stays on loopback inside the Persica container. PostgreSQL 18 shares a Unix socket with Persica.
 
-## Starting the Stack
+The [database setup](bootstrap.sql) uses one database owner for migration and runtime queries. To rehearse separate roles or multiple replicas, follow [Deploy With PostgreSQL](../../docs/how-to/deploy-with-postgresql.md).
 
-Run these commands from the repository root with Docker Compose 2.20 or later. Set `PERSICA_POSTGRES_PASSWORD` before the first start to replace the local test password. Use the same value on subsequent starts. Compose stores environment variables in container metadata. Do not use production credentials.
+## Choose the Issuer Before Startup
 
-The default issuer is `https://localhost:8080`. Set `PERSICA_PORT` to change the host port. For [Caddy](#adding-caddy), set `PERSICA_ISSUER` to the public origin before initialization. Persica binds the database to the issuer.
-
-If you need administrative access, capture the one-time token **before** the first `up` command. The init container disables Docker logging. A subsequent initialization leaves existing credentials unchanged and cannot recover the token. Use a private directory outside the checkout and keep the token out of command arguments.
+Use a dedicated terminal at the repository root with a local Docker Engine for Linux containers, Docker Compose 2.20 or later, `jq`, and `curl` with TLS 1.3 and HTTP/2 support. Start with the default values in the [Compose file](compose.yaml). Choose an unused project name and private directory outside the checkout.
 
 ```sh
 umask 077
-admin=$(mktemp -d)
-docker compose -f deploy/compose/compose.yaml build persica-init
-docker compose -f deploy/compose/compose.yaml run --rm --no-deps -T persica-init \
-  | jq -er .admin.token > "$admin/token"
+export COMPOSE_PROJECT_NAME=persica-eval
+export COMPOSE_FILE=deploy/compose/compose.yaml
+admin="$HOME/.persica-eval"
 ```
 
-Start the stack and verify readiness. The server waits for initialization and database migration. The health check authenticates the local TLS certificate over HTTP/2.
+Choose one route before you initialize the project.
+
+- For direct access at `https://localhost:8080`, leave port `8080` free. To use another host port, set `PERSICA_PORT` before initialization.
+- For [Caddy](#add-the-local-proxy) at `https://localhost`, also leave ports `80` and `443` free. Run `export PERSICA_ISSUER=https://localhost` now.
+
+Persica binds the database to the issuer. Changing an environment variable cannot replace that identity. The default database password is public. If you set `PERSICA_POSTGRES_PASSWORD`, use a test value and keep it for subsequent starts. Container metadata includes the password.
+
+## Save the One-Time Token
+
+**Capture the administrative token before the first `docker compose up`.** The initialization container disables Docker logging. On subsequent runs, `init --if-missing` preserves the existing files and cannot recover the token.
 
 ```sh
-docker compose -f deploy/compose/compose.yaml up --build -d --wait
-docker compose -f deploy/compose/compose.yaml cp \
-  persica:/var/lib/persica/state/tls/ca-cert.pem deploy/compose/ca-cert.pem
-curl -fsS --http2 --cacert deploy/compose/ca-cert.pem https://localhost:8080/readyz
+docker compose config --quiet
+docker compose build persica-init
+mkdir -m 700 "$admin" &&
+  docker compose run --rm --no-deps -T persica-init |
+  jq -er '.admin.token | select(type == "string" and length > 0)' > "$admin/token"
 ```
 
-For a custom issuer, set `PERSICA_PUBLIC_HOST` to its certificate hostname and use the matching host and port in the request. To stop the stack and keep PostgreSQL, signing keys, and the local certificate authority (CA), run `docker compose -f deploy/compose/compose.yaml down`. The `--volumes` option deletes this state.
+Continue only if the commands succeed and `test -s "$admin/token"` exits with status `0`. If the directory already exists, preserve its contents. For an existing stack, reuse the saved token.
 
-## Reconciling Local Clients and Principals
+## Start the Server
 
-Save the [desired state](../../docs/reference/configuration.md#declarative-reconciliation) in `$admin/state.toml`. Reference any private verifier files under `/admin` and restrict their host permissions to `0600`. For the default issuer, run the same image as your host user in the server network namespace.
+Wait for the migration to finish and the server to pass its readiness check. Copy the public certificate authority (CA) certificate to the host.
 
 ```sh
-cp deploy/compose/ca-cert.pem "$admin/ca-cert.pem"
-container=$(docker compose -f deploy/compose/compose.yaml ps -q persica)
+docker compose up -d --wait
+docker compose ps --all
+docker compose cp persica:/var/lib/persica/state/tls/ca-cert.pem "$admin/persica-ca.pem"
+```
+
+Expect `persica-init` and `persica-migrate` to exit with status `0` and both `postgres` and `persica` to report `healthy`.
+
+For direct access, check readiness at the chosen port. If you selected Caddy, continue to [the proxy setup](#add-the-local-proxy).
+
+```sh
+curl -fsS --http2 --cacert "$admin/persica-ca.pem" \
+  "https://localhost:${PERSICA_PORT:-8080}/readyz"
+```
+
+Expect `"status":"ready"` and `"ok"` for both `signing` and `store`.
+
+## Add the Local Proxy
+
+Complete this step only if you initialized the issuer as `https://localhost`. The [proxy](Caddyfile) uses the exported Persica CA to verify the upstream HTTP/2 connection. It presents its own [local HTTPS certificate](https://caddyserver.com/docs/automatic-https#local-https) to clients.
+
+```sh
+export PERSICA_CA_FILE="$admin/persica-ca.pem"
+chmod 644 "$PERSICA_CA_FILE"
+export COMPOSE_FILE=deploy/compose/compose.yaml:deploy/compose/compose.caddy.yaml
+docker compose config --quiet
+docker compose up -d --wait
+```
+
+After Caddy creates its CA, copy the public certificate and verify the proxy.
+
+```sh
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt "$admin/caddy-ca.pem"
+curl -fsS --http1.1 --cacert "$admin/caddy-ca.pem" https://localhost/readyz
+```
+
+Expect `"status":"ready"`. Keep both [Compose files](https://docs.docker.com/compose/how-tos/environment-variables/envvars/#compose_file) in `COMPOSE_FILE` for subsequent operations.
+
+## Reconcile Test Registrations
+
+Save the [desired registrations](../../docs/reference/configuration.md#declarative-reconciliation) in `$admin/state.toml`. Place any required verifier files in `$admin` at mode `0600` and use paths under `/admin` in the file. The reconciliation container joins the server network namespace and uses the Persica CA, including when Caddy is running.
+
+```sh
+container=$(docker compose ps -q persica)
 docker run --rm --network "container:$container" \
   --user "$(id -u):$(id -g)" -w / --read-only --cap-drop ALL \
   --security-opt no-new-privileges \
   --mount "type=bind,src=$admin,dst=/admin,readonly" \
   "${PERSICA_IMAGE:-persica:local}" reconcile --file /admin/state.toml \
   --admin-url https://localhost:8443 --admin-token-file /admin/token \
-  --ca-bundle /admin/ca-cert.pem
+  --ca-bundle /admin/persica-ca.pem
 ```
 
-Store the token securely before removing the temporary directory. The reconciliation container needs no database credentials or private keys.
+Check the JSON counts for created and updated entries. The command leaves unlisted registrations in place.
 
-## Adding Caddy
+## Stop or Remove the Stack
 
-For local HTTPS on port 443, initialize with `PERSICA_ISSUER=https://localhost` and export the public CA as described above. Caddy verifies Persica over HTTP/2. For a local hostname, Caddy issues its own front-end certificate. Use the Caddy root CA to test the proxy.
+Run [`docker compose down`](https://docs.docker.com/reference/cli/docker/compose/down/) to stop the stack and keep its named volumes. Preserve `$admin` and the project settings for the next start.
 
-```sh
-docker compose -f deploy/compose/compose.yaml \
-  -f deploy/compose/compose.caddy.yaml up -d --wait
-docker compose -f deploy/compose/compose.yaml \
-  -f deploy/compose/compose.caddy.yaml cp \
-  caddy:/data/caddy/pki/authorities/local/root.crt deploy/compose/caddy-ca.pem
-curl -fsS --http1.1 --cacert deploy/compose/caddy-ca.pem https://localhost/readyz
-```
-
-Caddy binds to `127.0.0.1` by default. To change the bind address or ports, set `CADDY_BIND`, `CADDY_HTTP_PORT`, and `CADDY_HTTPS_PORT`. Use both Compose files for subsequent operations on the stack.
+To discard an evaluation, first confirm the project name and inspect `docker compose config --volumes`. **Running `docker compose down --volumes` deletes the database, keys, and local CAs for this project.** After removing those volumes, delete only the matching test files in `$admin` and remove the empty directory.
