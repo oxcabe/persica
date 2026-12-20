@@ -1,99 +1,79 @@
-# Operational Failure Analysis: Store Loss, Key Loss, and Clock Skew
+# Diagnose a Failing Replica
 
-This reference specifies runtime behavior, detection signals, and recovery steps for three critical infrastructure failure modes: **store loss**, **key loss**, and **clock skew**. Executable fault-injection tests in [crates/persica-server/tests/failure_modes.rs](../../crates/persica-server/tests/failure_modes.rs) and live PostgreSQL checks in `cargo xtask verify-postgres` exercise the failure modes described here.
+Check `GET /healthz` and `GET /readyz` directly on each replica. Liveness reports that the process can respond. Readiness also checks signing and, for PostgreSQL, access to the writable primary. Remove an unready replica from traffic while you diagnose it.
 
-## Failure Mode 1: Store Loss
+| Symptom | Start here |
+| --- | --- |
+| The process exits before `listening` | [Startup checks](configuration.md) |
+| `checks.store` is `unavailable` | [Database access](#database-access) |
+| `checks.signing` is `unavailable` or the JWKS differs across replicas | [Signing keys](#signing-keys) |
+| New connections fail before an HTTP response | [TLS certificates](#tls-certificates) |
+| Valid requests expire unexpectedly on one host | [Clock skew](#clock-skew) |
+| Requests return `429` | [Lockout and rate limits](../how-to/configure-lockout-and-rate-limits.md) |
 
-Store loss covers PostgreSQL unavailability, connection pool exhaustion (`acquire_timeout_seconds`), statement timeouts (`statement_timeout_seconds`), read-only failover states, and network partition between `persica` and the database.
+## Database Access
 
-### Behavior by Endpoint
+When PostgreSQL is unreachable, a replica can return HTTP `200` on `/healthz` and `503` on `/readyz`.
 
-The table describes a complete outage. During a read-only transition, reads can still succeed. The readiness check reports the transaction mode of a pooled connection. If you change the default mode for new connections, recycle existing connections before verifying the change.
+```json
+{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}
+```
 
-| Surface | Behavior during store loss | Security and availability rationale |
+Here `signing` reflects the last local snapshot. The replica cannot confirm the current publication. Check the store first if both checks fail.
+
+### Expected Responses
+
+- The readiness check has a two-second timeout. A connection in recovery or a read-only transaction fails the check. During a read-only transition, some reads can still succeed.
+- Discovery and `/oauth2/jwks` return `503` if the replica cannot read the shared publication. Consumers with cached keys can still verify signatures offline.
+- A storage failure during authorization, token processing, factor management, registration, or audit queries can produce `503` with an empty body. Do not treat this as a user refusal. Before retrying a write, check whether it already took effect.
+- A failed audit write after a protocol decision leaves the response unchanged. Look for `failed to persist security audit trail` and an increase in `persica_audit_sink_errors_total`. Preserve structured output to help investigate gaps.
+
+### Restore Connectivity
+
+1. Check the database endpoint, runtime login, and [role grants](../how-to/deploy-with-postgresql.md#grant-runtime-access). On Kubernetes, inspect `pg-tls-sidecar` logs and confirm that the certificate names match.
+2. Check pool exhaustion, `acquire_timeout_seconds`, and `statement_timeout_seconds`. Search for `ephemeral store pruning pass failed` and recent `5xx` responses.
+3. Restore a writable primary. Existing pools can recover without a restart. If you rebuilt the database, [compare it with the original](../how-to/backup-and-restore.md#check-the-restored-state).
+4. Probe every replica again. Expect `"store":"ok"`, `"signing":"ok"`, HTTP `200`, and `persica_ready 1`. Verify an affected request before restoring traffic.
+
+## Signing Keys
+
+Compare `GET /admin/v1/keys` with `GET /oauth2/jwks` on each replica. The `persica_signing_keys_published` gauge gives a count. Equal counts can conceal different keys.
+
+- **A local reload failed.** Check the warning for `signing key reload refused on SIGHUP`. A rejected proposal leaves the previous publication active. Correct the path, permissions, or key and submit the intended change once.
+- **Another replica published a change.** A process that lacks the matching active or staged file cannot adopt the new state. Restore the exact file on that host. Retry `/readyz` and compare the public material. [Refresh any pod-local copies](../how-to/deploy-on-kubernetes.md#refresh-pod-credentials).
+- **Retirement returned `409`.** Check `retire_at_ms` and clock synchronization. The [rotation guide](../how-to/rotate-signing-keys.md#recover-from-a-failed-change) covers retention, stale writes, and recovery after promotion.
+
+### Suspected Key Compromise
+
+A matching file and successful readiness probe cannot establish exclusive control of a private key. Activate the [key compromise response plan](https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html#key-compromise-and-recovery). Isolate affected systems and coordinate with the parties that trust the key.
+
+Routine promotion keeps the old public key available for verification. Persica enforces the retirement deadline. Arrange for affected verifiers to stop trusting the compromised key, including cached copies. Replace the signing material with a fresh ID from a trusted environment. Review grants and sessions, revoke affected access, and require fresh authentication as appropriate. [Grant revocation](../how-to/revoke-and-introspect-tokens.md) cannot update an offline verifier.
+
+## TLS Certificates
+
+If the client cannot complete TLS, check the certificate chain, hostnames, trust store, validity interval, and host time. Verify HTTP/2 negotiation over TLS 1.3. An existing connection can continue after expiry, so test a new connection.
+
+For `files` mode, check that the server account can read the certificate and matching PKCS#8 private key. The key must have no group or world permissions. Both `0400` and `0600` work.
+
+- **At startup**, an expired certificate or invalid pair prevents startup.
+- **During reload**, a bad pair leaves the previous certificate in use. Look for `transport certificate reload refused on SIGHUP` or `400 invalid_tls_certificate` on `POST /admin/v1/tls/reload`. Check mutual TLS trust bundles if the response names them.
+
+[Replace or renew the certificate](../how-to/manage-keys-and-tls.md) using the configured mode. Compare `GET /admin/v1/tls` on each replica with the expected fingerprint and expiry. Monitor `persica_tls_certificate_not_after_timestamp_seconds` early enough to complete renewal and rollout.
+
+## Clock Skew
+
+Compare the issuer hosts, PostgreSQL primary, and clients with a trusted time source. Persica evaluates token and session deadlines against the application clock. The database clock also matters for shared signing transitions. Inconsistent results between replicas can indicate skew.
+
+| Affected operation | Clock ahead | Clock behind |
 | --- | --- | --- |
-| `GET /healthz` | Returns HTTP `200` (`{"status":"ok"}`) | Process liveness stays decoupled from downstream database health so orchestrators do not crash-loop healthy instances. |
-| `GET /readyz` | Returns HTTP `503` (`{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`) after the next failed probe | The probe checks transaction mode and recovery state. Each probe checks the publication revisions within the same 2-second timeout. |
-| `GET /.well-known/*` and `GET /oauth2/jwks` | Returns HTTP `503` with an empty body | The replica cannot confirm the current publication. Offline verification can continue with public keys that the verifier already cached. |
-| `POST /oauth2/par`, `GET` and `POST /oauth2/authorize`, `POST /oauth2/token`, `POST /oauth2/revoke`, `POST /oauth2/introspect`, `GET` and `POST /oauth2/userinfo`, `GET` and `POST /oauth2/session/end`, `/oauth2/totp/*`, and `/oauth2/webauthn/*` | Returns HTTP `503` with an empty body | Every storage failure returns `Fault::Unavailable` in `carozo`. No `Fault` ever degrades to `200`, `400`, or `{"active":false}`, preventing fail-open acceptance or silent bypass of revocation and lockout checks. |
-| Isolated `[admin]` entity, lockout, and audit routes | Returns HTTP `503` with an empty body | Mutating and audit query routes fail closed until PostgreSQL recovers. |
-| `AuditSink::record` write failure after a protocol decision | Protocol response proceeds unchanged; structured JSON stdout audit still emits | `diagnostics::persist_audit` logs an operational error and increments `persica_audit_sink_errors_total` so transient audit-table contention never blocks already-decided denials or grants. |
+| New JWT | Consumers can reject a future `iat`. | Less validity remains for consumers. |
+| Existing codes and parked requests | Earlier expiry | Longer acceptance window |
+| Sign-in lockout | Earlier release | Longer wait |
+| Key retirement | Verification keys can disappear too early. | Retirement can take longer. |
+| TLS certificate check | The leaf can appear expired. | A new leaf can appear premature. |
 
-### Detection Signals
+A forward jump can end existing sessions early. Extending a session after a backward jump preserves the later of its existing and proposed deadlines. A logout request can still use an expired ID token as a hint. Successful logout does not establish that the token remains usable for sign-in.
 
-Monitor the following readiness, metric, and log signals to detect store loss immediately:
+Look for clusters of `code_expired`, `refresh_token_expired`, or `userinfo_denied` events alongside host clock alerts. These events alone do not prove skew. An example warning threshold is a 500 ms host offset. This threshold is an operational choice, separate from [JWT time claim validation](https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4).
 
-- `/readyz` returns HTTP `503` and Prometheus gauge `persica_ready` reports `0`.
-- `persica_http_requests_total{status_class="5xx"}` increases across stateful routes.
-- `persica_audit_sink_errors_total` increases when `audit_event` writes fail while other ports succeed.
-- Structured JSON logs emit `"ephemeral store pruning pass failed"` on the 60-second background pruner tick and `"failed to persist security audit trail"` on sink write errors.
-
-### Recovery and Rollback
-
-Follow these steps to recover after PostgreSQL returns:
-
-1. Restore PostgreSQL connectivity or promote a writable primary database. `sqlx` connection pools reconnect automatically without restarting `persica`.
-2. Confirm that `/readyz` returns HTTP `200` (`"store":"ok"`) and `persica_ready` returns `1`.
-3. If the database was rebuilt from backup, follow [Back Up and Restore a Store](../how-to/backup-and-restore.md) and confirm that `persica migrate --config <path>` reports the current embedded schema version matching `server.issuer` before admitting traffic.
-
-## Failure Mode 2: Key Loss
-
-Key loss covers missing or corrupted signing key files, accidental deletion of a verify-only key during rollover, signing key compromise, and loss or expiration of the TLS 1.3 transport private key.
-
-### Blast Radius by Scenario
-
-| Scenario | Behavior at startup | Behavior during live operation |
-| --- | --- | --- |
-| Required local key missing, inconsistent, or accessible to other users | Startup refuses the local key. PostgreSQL requires private files for active and staged keys. | A refused local proposal preserves the last valid publication. A replica that cannot adopt a committed change returns `503` for readiness and key-dependent routes until it can load the correct files. |
-| Premature removal of a rotated signing key | PostgreSQL restores the committed ring and its original retirement deadlines. | The server refuses early retirement on `SIGHUP` or through the admin API (`409 retention_not_elapsed`). A stale configuration cannot reactivate a deactivated key. |
-| Signing private key compromised | Not detectable by file checks alone. | Operator must stage and promote a fresh `kid` immediately (see [Rotate Signing Keys](../how-to/rotate-signing-keys.md)). Because retired keys cannot be reactivated, the compromised `kid` remains permanently blocked after retirement; revoke active grants via `/oauth2/revoke` or wait for `access_token_lifetime_seconds` to expire offline tokens. |
-| TLS transport key or certificate missing, mismatched, mode `!= 0600`, or expired | Startup refuses and exits with status `1`. | Live `SIGHUP` or `POST /admin/v1/tls/reload` fails closed (`400 invalid_tls_certificate` or warning log) and keeps the previously active `CertifiedKey` serving both public and `[admin]` listeners. |
-| Active TLS certificate expires while running | Startup refuses an expired certificate immediately. | Existing HTTP/2 connections continue until `MAX_CONNECTION_LIFETIME` (1,800 seconds), while new clients reject the expired leaf certificate during TLS 1.3 handshake until an operator replaces the files and triggers `SIGHUP` or `POST /admin/v1/tls/reload`. |
-
-### Detection Signals
-
-Monitor the following gauges and structured log warnings to detect key and certificate problems:
-
-- `persica_signing_keys_published` gauge tracks the live JWKS key count; `GET /admin/v1/keys` exposes exact `status` and `retire_at_ms` deadlines.
-- `persica_tls_certificate_not_after_timestamp_seconds` enables alerting weeks before TLS expiration (for example, alert when `persica_tls_certificate_not_after_timestamp_seconds - time() < 14 * 86400`).
-- `SIGHUP` failures emit structured `WARN` JSON logs naming the refused reload (`"signing key reload refused on SIGHUP"` or `"transport certificate reload refused on SIGHUP"`).
-
-### Recovery and Rollback
-
-Follow these steps to recover from key or certificate failures:
-
-1. **Missing key during rotation.** Restore the correct mode-`0600` file on the affected replica. If the change already committed, check `/readyz` again to join the publication. If the original proposal failed, correct it and resubmit it once.
-2. **Compromised signing key:** Generate a new `P-256`, `P-384`, `Ed25519`, or `ML-DSA` PKCS#8 key (`chmod 600`), then stage and promote it immediately via `/admin/v1/keys/{stage,promote}`. Force re-authentication or revoke affected grants, and retire the compromised `kid` as soon as the emergency window permits.
-3. **Lost TLS private key:** Mint a replacement TLS certificate and mode-`0600` key pair, place both at `tls.certificate` and `tls.key`, and trigger `SIGHUP` or `POST /admin/v1/tls/reload`.
-
-## Failure Mode 3: Clock Skew
-
-Every request handler reads the system clock once (`Timestamp` in Unix milliseconds) and passes that single value into `carozo`. PostgreSQL never evaluates token expiry or session deadlines using `NOW()`; `persica` supplies every deadline explicitly so database-host clock skew cannot diverge from issuer time.
-
-### Blast Radius Across Time-Sensitive Primitives
-
-| Primitive | Forward skew on `persica` (`now` jumps ahead) | Backward skew on `persica` (`now` jumps behind) |
-| --- | --- | --- |
-| Issued JWTs (`at+jwt` and ID tokens) | Tokens minted with future `iat` and `exp`. Per RFC 7519 erratum 7720, `carozo` does not reject tokens solely for future `iat`, relying on `exp` for expiration; third-party relying parties enforcing strict `iat` leeway (typically 60 seconds) reject tokens until clocks converge. | Tokens appear to expire early at relying parties and resource servers (`exp <= rp_now`), causing `401 invalid_token` rejections until clocks synchronize. |
-| Authorization codes (`60 s`) and parked requests (`300 s`) | Codes and parked requests created before a forward jump expire prematurely (`400 invalid_grant` or sign-in restart). | Codes and parked requests remain redeemable longer by the magnitude of the backward jump. |
-| Interactive sessions (`Sessions::touch`) | Sessions expire earlier than intended, prompting fresh sign-in. | `Sessions::touch` computes `max(stored_expires_at, next_expires_at)` monotonically, so backward clock skew never shortens an active session. |
-| Sign-in lockout (`AttemptLimiter`) | Active lockout windows (`locked_until`) release earlier by the forward offset. | Active lockout windows persist longer until `now >= locked_until`; operators can clear affected names immediately via `DELETE /admin/v1/lockouts/{principal_name}`. |
-| Signing key retention (`retire_at`) | Forward jumps larger than `longest_token_lifetime` can cause premature retirement before relying parties observe token expiration. | Backward jumps block retirement past real wall time until clocks converge, which fails safe by keeping verification keys published longer. |
-| TLS 1.3 leaf certificate validity | Forward skew past `notAfter` causes `Tls::load` and `Tls::reload` to refuse the certificate fail-closed. | Backward skew before `notBefore` causes `Tls::load` and `Tls::reload` to refuse a freshly issued certificate fail-closed until `now >= notBefore`. |
-| RP-initiated logout (`id_token_hint`) | Unaffected because `VerifiedIdTokenHint` validates signature and issuer without rejecting expired ID tokens per OIDC RP-Initiated Logout 1.0. | Unaffected for the same reason. |
-
-### Detection Signals and Operational Bounds
-
-Enforce the following host clock bounds and alerts across all nodes:
-
-- Synchronize the PostgreSQL primary and every `persica` host with monotonic slewing NTP (`chrony` or `systemd-timesyncd`) and alert if host offset exceeds `500 ms`. Never step system clocks backward across active authorization windows.
-- Monitor spikes in `persica_audit_events_total{event="code_expired"}`, `persica_audit_events_total{event="refresh_token_expired"}`, and `persica_audit_events_total{event="userinfo_denied"}`, which signal time divergence between `persica` and relying parties.
-- Monitor failed `SIGHUP` or `POST /admin/v1/tls/reload` events reporting `"the leaf certificate is not valid yet"` or `"the leaf certificate has expired"`.
-
-### Clock Skew Recovery
-
-Follow these steps to recover from host clock divergence:
-
-1. Restore NTP synchronization on the affected host and verify that the offset is under `500 ms`.
-2. If backward skew trapped principals in extended lockouts, clear specific windows through `DELETE /admin/v1/lockouts/{principal_name}`.
-3. If forward skew caused clients to reject tokens with future `iat` claims, re-issue tokens once clocks converge; no database migration or signing key rotation is required.
+Drain affected replicas and restore time synchronization before resuming issuance or key changes. Recheck deadlines, affected lockouts, and certificate validity. If necessary, obtain fresh tokens and [clear individual lockouts](../how-to/configure-lockout-and-rate-limits.md).

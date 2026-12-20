@@ -25,11 +25,13 @@ Choose the source of the workload identity or the delegated access.
 
 Use an isolated environment to rehearse startup, migration, and recovery.
 
-- [Generate keys, configure HTTPS, and start with Compose](manage-keys-and-tls.md)
-- [Run Persica with PostgreSQL](deploy-with-postgresql.md)
+- [Generate credentials and configure HTTPS](manage-keys-and-tls.md)
+- [Run the Docker Compose stack](../../deploy/compose/README.md)
+- [Run two replicas with PostgreSQL](deploy-with-postgresql.md)
 - [Deploy replicas on Kubernetes](deploy-on-kubernetes.md)
 - [Back up and restore PostgreSQL](backup-and-restore.md)
-- [Verify a build or roll back a deployment](verify-and-rollback.md)
+- [Roll back a deployment](roll-back-a-deployment.md)
+- [Verify a build from source](verify-and-rollback.md)
 
 ## Administration and Monitoring
 

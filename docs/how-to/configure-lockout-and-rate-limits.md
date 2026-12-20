@@ -1,12 +1,34 @@
-# Configure Lockout Policy and Per-Peer Rate Limits
+# Diagnose and Adjust Request Limits
 
-This guide shows how to tune, observe, clear, and roll back sign-in lockout thresholds and per-peer HTTP rate limits in `persica`. Both controls are active by default and accept explicit tuning in your TOML configuration file. Clearing active lockouts or scraping metrics also requires an enabled `[admin]` listener.
+An HTTP `429` response can mean a sign-in lockout, a busy password checker, or too many requests from one network peer. Check `Retry-After` before retrying. Identify the cause before raising a limit or clearing a lockout.
 
-## Sign-In Lockout Policy
+## Identify the Limit
 
-The sign-in endpoint (`POST /oauth2/authorize`) counts failed authentication attempts per submitted principal name before looking up the account. Counting before account lookup ensures that unknown names and registered principals observe identical lockout timing and responses, preventing account enumeration.
+Use the [audit log and metrics](operate-admin-api-and-metrics.md) for the affected time and replica.
 
-Add an optional `[lockout]` table to your configuration file to override the defaults (`max_attempts = 5`, `window_seconds = 60`, and `lockout_seconds = 300`):
+For sign-in attempts, check `persica_auth_attempts_total` alongside the audit event.
+
+- `attempt_limited` with `outcome="locked"` means the submitted name is locked.
+- `credential_check_busy` with `outcome="busy"` means the password checker has no capacity.
+
+For `rate_limited`, check `persica_rate_limited_total`. The peer reached the limit on the public or administrative listener.
+
+Persica can combine repeated rate-limit events for the same peer into one audit write. Use the counter to measure refusals. If the checker is busy, reduce concurrent work before adjusting capacity.
+
+## Observe and Clear Active Lockouts
+
+Confirm the user's identity through your recovery process first. Use the sign-in name, which can differ from the principal subject. With your [administrative curl configuration](operate-admin-api-and-metrics.md#connect-to-the-administrative-listener), replace `alice` with the confirmed sign-in name.
+
+```sh
+curl -q --config admin.curl --include --request DELETE \
+  https://localhost:8443/admin/v1/lockouts/alice
+```
+
+Expect `204`, including when there was no active lockout. Check for `admin_lockout_cleared` and have the user sign in again. For a name that cannot appear in a raw REST path segment, use the `ClearLockout` method in the [administrative gRPC service](../../proto/persica/admin/v1/admin.proto).
+
+## Adjust the Sign-In Policy
+
+Persica counts attempts for the submitted name before account lookup. These example settings allow five attempts in one minute. After five unsuccessful attempts, the next attempt within the lockout period receives `429`. Attempts during lockout leave the deadline unchanged. A successful sign-in normally clears the count.
 
 ```toml
 [lockout]
@@ -15,19 +37,11 @@ window_seconds = 60
 lockout_seconds = 300
 ```
 
-Consult [Configuration Reference](../reference/configuration.md) for the permitted range and startup validation rules of every `[lockout]` field.
+PostgreSQL replicas share the attempt windows. [Restarting the process](../reference/state-and-reloads.md) preserves those rows. Apply the same policy on all replicas.
 
-While a principal name is locked out, `POST /oauth2/authorize` returns HTTP `429 Too Many Requests` with a `Retry-After` header and records an `attempt_limited` audit event. Refused attempts during an active lockout do not extend `locked_until`, and a successful sign-in clears the counter for that principal name.
+## Adjust the Peer Limits
 
-In PostgreSQL mode, lockout counters and `locked_until` deadlines persist in the `attempt_window` table across server restarts and multiple replicas sharing one database.
-
-## Per-Peer HTTP Rate Limits
-
-The server enforces a bounded fixed-window per-peer-IP rate limiter on every non-cached public route (`/oauth2/par`, `/oauth2/authorize`, `/oauth2/token`, `/oauth2/revoke`, `/oauth2/introspect`, `/oauth2/userinfo`, `/oauth2/session/end`, `/oauth2/totp/*`, and `/oauth2/webauthn/*`) and on the administrative listener (`/admin/v1/*` and `/metrics`).
-
-Cached read-only endpoints (`/healthz`, `/readyz`, `/oauth2/jwks`, `/.well-known/oauth-authorization-server`, and `/.well-known/openid-configuration`) remain exempt so that orchestrator probes and JWKS caches do not trip per-peer ceilings.
-
-Add an optional `[rate_limit]` table to override the defaults (`public_requests_per_minute = 600` and `admin_requests_per_minute = 120`):
+Count requests per accepted socket address on each process. IPv4 uses the exact address and IPv6 uses the `/64` prefix. A reverse proxy can concentrate many users into one bucket. Persica ignores `X-Forwarded-For`.
 
 ```toml
 [rate_limit]
@@ -35,33 +49,8 @@ public_requests_per_minute = 600
 admin_requests_per_minute = 120
 ```
 
-Consult [Configuration Reference](../reference/configuration.md) for permitted `[rate_limit]` bounds.
+The public limit covers protocol requests. Discovery, JWKS, health checks, and static assets are exempt. Include administrative requests, gRPC calls, and metrics scrapes when sizing the separate administrative limit. For an authenticated client's token quota, see `tokens_per_minute` in [Server Configuration](../reference/configuration.md).
 
-The rate limiter keys exclusively on the accepted socket IP address (exact `/32` for IPv4 and `/64` prefix for IPv6) and ignores untrusted forwarding headers such as `X-Forwarded-For`. It partitions tracked memory across 64 shards capped at 256 buckets per shard (`16,384` buckets total). Under distributed floods, the limiter evicts the oldest non-limited bucket in the target shard so that active abusers remain throttled. Exceeding a ceiling returns HTTP `429 Too Many Requests` with `Retry-After`, `Cache-Control: no-store`, and a `rate_limited` audit event.
+## Apply and Check the Change
 
-## Observe and Clear Active Lockouts
-
-Monitor lockout and rate-limit activity through two surfaces:
-
-1. **Audit trail:** Query `GET /admin/v1/audit?event=attempt_limited` or `GET /admin/v1/audit?event=rate_limited` on the administrative listener, or filter structured JSON output for `"event":"attempt_limited"` and `"event":"rate_limited"`.
-2. **Prometheus metrics:** Scrape `GET /metrics` on the administrative listener and alert on `persica_auth_attempts_total{outcome="locked"}` and `persica_rate_limited_total{surface="public"}`.
-
-To clear an active sign-in lockout for a principal without waiting for `lockout_seconds` to expire, send an authenticated `DELETE` request to the administrative listener:
-
-```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  -H 'authorization: Bearer <admin-token>' \
-  -X DELETE \
-  https://127.0.0.1:8443/admin/v1/lockouts/demo
-```
-
-This command clears only the attempt window for the named principal and records an `admin_lockout_cleared` audit event.
-
-## Roll Back Configuration Changes
-
-To revert custom lockout or rate-limit thresholds to the built-in defaults:
-
-1. Remove the `[lockout]` or `[rate_limit]` table from your TOML configuration file, or restore the previous values.
-2. Restart `persica serve --config <path>`.
-3. Verify that `GET /readyz` returns HTTP `200`.
-4. Clear any mistakenly locked principal through `DELETE /admin/v1/lockouts/<principal_name>`.
+Edit the relevant table once. Restart each replica, check `/readyz` directly, and compare the affected counter with normal traffic. Restore the previous values and restart if the change blocks expected requests. Clear a specific lockout only when appropriate.

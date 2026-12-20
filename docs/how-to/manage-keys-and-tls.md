@@ -1,73 +1,140 @@
-# Managing Signing Keys, Automatic HTTPS, and Credentials
+# Generate Credentials and Configure HTTPS
 
-This guide shows how to initialize a non-fixture deployment, provision signing keys and password verifiers, configure TLS 1.3 transport modes (`files`, `internal`, or `acme`), and run the local container stack. Follow these procedures before exposing any deployment to a network.
+For a private test issuer, let Persica create a signing key, an administrative credential, and a local certificate authority (CA). For a public hostname, you can [supply a certificate](#use-a-certificate-from-files) or [request one automatically](#use-automatic-certificate-management).
 
-## Scaffolding a Non-Fixture Deployment
+For multiple replicas, [initialize one issuer with PostgreSQL](deploy-with-postgresql.md). See the [Compose](../../deploy/compose/README.md) and [Kubernetes](deploy-on-kubernetes.md) guides for container deployments.
 
-Use `persica init` to create a fresh deployment directory with owner-only (`0700`) secret subdirectories, mode-`0600` keys and verifiers, and a matching `persica.toml` without touching a database or external tools:
+## Build the Local Binary
 
-```sh
-persica init \
-  --dir ./persica-data \
-  --issuer https://localhost:8080 \
-  --listen 127.0.0.1:8080 \
-  --tls internal
-```
-
-1. Save the single-display administrative bearer token printed in the JSON summary, because the server writes only its SHA-256 verifier to disk.
-2. Start the server with the generated configuration:
+Run `nix develop` from the repository root. At the new prompt, build the binary and put it on the search path for this shell.
 
 ```sh
-persica serve --config ./persica-data/persica.toml
+cargo build --locked -p persica-server
+export PATH="$PWD/target/debug:$PATH"
+persica --version
 ```
 
-3. Read the `"ca_certificate"` path from the `"listening"` JSON record and verify liveness against the exported local Root CA certificate:
+Expect `persica 0.1.0`. If another guide sent you here for the binary, return to that guide.
+
+## Start With a Local CA
+
+Leave ports `8080` and `8443` free. Create a private directory outside the checkout. Choose another name if this one already exists.
 
 ```sh
-curl -fsS --http2 --cacert ./persica-data/tls/ca-cert.pem \
-  https://localhost:8080/healthz
+mkdir -m 700 ~/persica-local
+cd ~/persica-local
+umask 077
+set -o noclobber
 ```
 
-Pass `--store postgres` to generate a `[store]` block using `store.url_env` (`PERSICA_DATABASE_URL`) alongside the generated mode-`0600` `secrets/dpop-nonce.key`. Pass `--tls acme --store postgres` to also generate a mode-`0600` `secrets/acme-storage.key`. Pass `--if-missing` in container entry points to exit `0` without modifying an existing directory.
-
-## Provisioning Signing Keys and Secrets
-
-The server loads unencrypted PKCS#8 PEM private keys from `<keys.directory>/<kid>.pem` for `keys.active` and optional `keys.verify_only`, leaving all other files in `keys.directory` untouched. Supported signing algorithms are ECDSA P-256 (`ES256`), `Ed25519` (RFC 9864), ECDSA P-384 (`ES384`), and FIPS 204 `ML-DSA` (`ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87`).
-
-Generate individual mode-`0600` keys and verifiers offline with `persica keygen` (which opens target paths with `O_CREAT | O_EXCL` and refuses to overwrite existing files):
+Initialize the issuer once. Save the raw token in `admin.token`. The server stores only a verifier and cannot recover the token later.
 
 ```sh
-persica keygen --kind signing --alg mldsa65 --kid 2026-mldsa --out ./keys/2026-mldsa.pem
-persica keygen --kind dpop --out ./secrets/dpop-nonce.key
-persica keygen --kind token --out ./secrets/admin-token.sha256
+persica init --dir issuer --issuer https://localhost:8080 --tls internal |
+  jq -er .admin.token > admin.token
 ```
 
-You can also generate PKCS#8 signing keys externally with OpenSSL 3.5+ (`openssl genpkey -algorithm ML-DSA-65 -out <path>`) and run `chmod 600 <path>`. For `ML-DSA`, the loader accepts RFC 9881 `seed` and OpenSSL 3.5+ `both` encodings, refuses seedless `expandedKey`-only keys, and signs with FIPS 204 hedged randomness.
-
-Set `keys.accept_fixture_key = false` (or omit that field) in every networked deployment. The server refuses any private key file whose mode grants group or world permissions. The single waiver (`keys.accept_fixture_key = true`) applies exclusively to the committed development fixture thumbprint `4jDhvRcwTVeYWd5Pjua_aIgr9yjSalPtQejD_11TkQM`.
-
-To rotate `admin.token_verifier` without restarting a running server, generate a replacement mode-`0600` verifier with `persica keygen --kind token --out <path>`, update the configured verifier file (or `admin.token_verifier` path), and send Unix `SIGHUP` (`kill -HUP <persica-pid>`). On success, `persica` swaps the active verifier atomically, logs `"reloaded administrative token verifier"`, and persists `admin_token_verifier_reloaded`. If the replacement file is missing, malformed, or carries shared permissions, the reload fails closed and keeps the previous verifier active.
-
-## Managing Principal Password Verifiers
-
-Each `[[principals.accounts]]` entry names a mode-`0600` `verifier` file holding one Argon2id PHC string within accepted parameter bounds. Generate verifiers offline with `persica hash-password`, which reads the password from standard input into a zeroizing buffer and never accepts a password flag on the command line:
+Check that `admin.token` is nonempty. The `noclobber` option prevents the shell from overwriting an existing token. Start the server from the same directory so that its relative paths resolve correctly.
 
 ```sh
-printf '%s\n' 'replace-with-strong-password' | \
-  persica hash-password --out ./secrets/alice.phc
+persica serve --config issuer/persica.toml
 ```
 
-To manage clients and principals declaratively against a running server without granting database access, run `persica reconcile --file <state.toml> --admin-url <https://...> --admin-token-file <token-file> [--ca-bundle <pem>] [--prune]`. See [Deploying on Kubernetes at Cloud Scale](deploy-on-kubernetes.md) for a complete declarative reconciliation workflow.
+Leave the process running when you see `listening`. In a second terminal at the repository root, enter `nix develop`. Put the binary you built on the search path for later steps and check readiness.
 
-Set `principals.accept_fixture_credential = false` (or omit that field) for every networked deployment. The committed development verifier (`fixtures/credentials/demo.phc`) is public material and applies only to local fixture runs.
+```sh
+export PATH="$PWD/target/debug:$PATH"
+cd ~/persica-local
+cp issuer/tls/ca-cert.pem .
+curl -q --cacert ca-cert.pem https://localhost:8080/readyz
+```
 
-## Configuring Transport Modes and Automatic HTTPS
+Look for `"status":"ready"`. If the check fails, [diagnose the replica](../reference/failure-analysis.md). For a proxy, require HTTP/2 over TLS 1.3 and verify the upstream certificate.
 
-The listener serves TLS 1.3 with ALPN `h2` exclusively and prefers RFC 10024 hybrid post-quantum key exchange (`X25519MLKEM768` first, `SecP384r1MLKEM1024` second, and classical fallback). Choose one of three closed `[tls]` modes.
+Persica renews the server certificate automatically. Give clients only `ca-cert.pem`. Keep `issuer/tls/ca-key.pem` private. The server leaves system and browser trust stores unchanged.
 
-### Mode 1: Operator-Managed Files (`tls.mode = "files"`)
+You can now [register a client](operate-admin-api-and-metrics.md) or test a credential change. To stop the server, press `Ctrl+C` in the first terminal. The in-memory registrations disappear. The files in `~/persica-local` remain until you remove them.
 
-Use `tls.mode = "files"` (the default when `tls.mode` is omitted) when you manage PEM files externally or consume certificates from Kubernetes `cert-manager`:
+## Generate Signing Keys and Secrets
+
+The generated deployment already has the files it needs. Choose the command for the credential you want to add. Run it from the private working directory with [`persica` on your path](#build-the-local-binary). Use fresh filenames. The `keygen` command refuses to overwrite an existing key or verifier.
+
+### Add a Signing Key
+
+Use the key ID as the filename stem in `keys.directory`.
+
+```sh
+persica keygen --kind signing --alg es256 --kid replacement \
+  --out issuer/keys/replacement.pem
+```
+
+Creating the file leaves the active signer unchanged. Follow [key rotation](rotate-signing-keys.md) to publish it.
+
+### Generate a DPoP Nonce Secret
+
+```sh
+persica keygen --kind dpop --out issuer/secrets/next-nonce.key
+```
+
+Provision the same secret on each replica of the issuer. Changing the secret can invalidate outstanding nonces. Coordinate the change and [handle a fresh challenge](configure-services-par-and-dpop.md#answer-the-nonce-challenge).
+
+### Create a Client Secret
+
+Run this command once with fresh paths. The file `web.token` contains the secret that the application needs.
+
+```sh
+umask 077
+set -o noclobber
+persica keygen --kind token --out issuer/secrets/web.sha256 |
+  jq -er .token > web.token
+```
+
+Transfer `web.token` to the client through its secret store. Keep only the verifier, `web.sha256`, on the Persica host. See [Connect a Server-Side Web Application](connect-a-web-app.md#register-the-client).
+
+### Create a Password Verifier
+
+Pipe the password from your secret manager to `persica hash-password --out alice.phc`. To inspect the format without creating a usable account, generate a random password and discard it.
+
+```sh
+openssl rand -base64 32 | persica hash-password --out alice.phc
+```
+
+Keep the verifier private. Startup and reconciliation take its file path. The [administrative listener](operate-admin-api-and-metrics.md#register-clients-and-principals) takes the verifier text.
+
+## Replace the Administrative Token
+
+Plan how to update every caller, including reconciliation and monitoring. Review [what SIGHUP changes](../reference/state-and-reloads.md#what-sighup-changes) first. A reload can also change the signing state and renew the internal TLS certificate.
+
+1. In the private working directory, generate a new verifier alongside the current one. Use fresh filenames.
+
+   ```sh
+   umask 077
+   set -o noclobber
+   persica keygen --kind token --out issuer/secrets/next-admin.sha256 |
+     jq -er .token > next-admin.token
+   ```
+
+2. Check that `next-admin.token` is nonempty. Store it securely before replacing the verifier. On the local issuer, `admin.token_verifier` points to `issuer/secrets/admin-token.sha256`.
+
+   ```sh
+   mv issuer/secrets/next-admin.sha256 issuer/secrets/admin-token.sha256
+   ```
+
+3. Send `SIGHUP` to the intended Persica process through your service manager. For a local process, use `kill -HUP PID` with its process ID. Look for `reloaded administrative token verifier` in the log. A refused reload leaves the previous token active. Correct the file and retry.
+
+4. In a copy of [`admin.curl`](operate-admin-api-and-metrics.md#connect-to-the-administrative-listener) named `next-admin.curl`, change `token@admin.token` to `token@next-admin.token`. Read the current certificate fingerprint with the new token.
+
+   ```sh
+   curl -q --config next-admin.curl https://localhost:8443/admin/v1/tls
+   ```
+
+   Expect HTTP `200` and a hexadecimal `fingerprint_sha256`. The old token must now return HTTP `401`.
+
+Install the same verifier on every replica and reload and check each process independently. Update callers to use the new token. For the local example, replace `admin.token` with `next-admin.token` so that `admin.curl` uses the new value.
+
+## Use a Certificate From Files
+
+Use `files` mode when an external service supplies certificates or a proxy terminates public TLS. Replace the existing `[tls]` table before startup. Use the actual paths on the server.
 
 ```toml
 [tls]
@@ -77,87 +144,16 @@ key = "/etc/persica/tls/tls.key"
 reload_interval_seconds = 30
 ```
 
-1. Place the PEM certificate chain (leaf first) at `tls.certificate` and the matching mode-`0600` PKCS#8 `P-256`, `P-384`, or `Ed25519` key at `tls.key`.
-2. Omit `tls.accept_fixture_key` (or set it to `false`). The fixture waiver applies exclusively to the committed development transport key thumbprint `FAYBEv_u0khnYEC7FJscaWsiUqEnLevzStDkk4EDCIg`.
-3. Rotate certificates without dropping active HTTP/2 connections in any of three ways:
-   - Set `tls.reload_interval_seconds` (`1` to `86400`) so a supervised background watcher reloads atomically whenever the certificate or key modification time changes.
-   - Send Unix `SIGHUP` (`kill -HUP <persica-pid>`).
-   - Call `POST /admin/v1/tls/reload` on the isolated `[admin]` listener.
+1. Place the PEM chain in `tls.certificate`, leaf first. Supply a matching PKCS#8 P-256, P-384, or Ed25519 private key. Use mode `0600` or read-only `0400` and make sure the server account can read it.
+2. To replace the pair, install both files and wait for the polling interval or call `POST /admin/v1/tls/reload` on each replica. A failed reload keeps the last accepted certificate.
+3. Compare the expected fingerprint and expiry with `GET /admin/v1/tls`. Verify a new connection through the actual proxy or client. For Kubernetes, [refresh pod credentials](deploy-on-kubernetes.md#refresh-pod-credentials) before checking the fingerprint.
 
-If replacement files are unreadable, carry shared permissions, do not match, or fall outside their validity window, the reload fails closed and keeps the previous valid certificate active. Verify the active leaf SHA-256 fingerprint and expiry through `GET /admin/v1/tls` and Prometheus `/metrics` (`persica_tls_certificate_not_after_timestamp_seconds` and `persica_tls_certificate_reloads_total`).
+## Use Automatic Certificate Management
 
-### Mode 2: Embedded Local PKI (`tls.mode = "internal"`)
+Use `acme` mode when the CA can reach the public listener on port `443` for [TLS-ALPN-01](https://www.rfc-editor.org/rfc/rfc8737.html#section-3). A load balancer must pass the challenge handshake through to Persica. Persica does not implement HTTP-01 or DNS-01.
 
-Use `tls.mode = "internal"` for local development, private networks, or Compose stacks where you want zero-touch HTTPS without external tools:
+1. For a new deployment, select `--tls acme` at initialization. **Review the CA and its terms before starting the server.** The generated file selects `https://acme-v02.api.letsencrypt.org/directory` and sets `accept_terms_of_service = true`. For a private CA, set `directory_url` and the trusted `ca_bundle`.
+2. Without PostgreSQL, protect the account and certificate files in `tls.storage_dir`. With `--store postgres`, initialization creates `secrets/acme-storage.key`. Provision the same storage key on all replicas. Keep a separate protected copy for [recovery](../reference/state-and-reloads.md#files-to-preserve).
+3. Confirm that the actual certificate covers the issuer hostname. Monitor expiry and verify renewal on every replica. ACME manages the leaf automatically. A file reload cannot force an ACME renewal.
 
-```toml
-[tls]
-mode = "internal"
-storage_dir = "./persica-data/tls"
-leaf_lifetime_seconds = 604800
-key_type = "p256"
-```
-
-At startup, `persica` creates `storage_dir` at mode `0700`, generates or loads a persistent local Root CA (`ca-cert.pem` and mode-`0600` `ca-key.pem`), signs a short-lived `P-256` or `P-384` leaf certificate matching `server.issuer`, and renews that leaf automatically after two thirds of its lifetime. The server never modifies host operating system or browser trust stores; pass `--cacert <storage_dir>/ca-cert.pem` to clients explicitly. Sending `SIGHUP` or calling `POST /admin/v1/tls/reload` forces an immediate leaf rotation.
-
-### Mode 3: Built-In Pure-Rust ACME (`tls.mode = "acme"`)
-
-Use `tls.mode = "acme"` for automatic public or private-CA HTTPS over port `443` with zero cleartext port-80 listener and zero HTTP/1.1 parser. The built-in ACME adapter implements RFC 8555 over HTTP/2, RFC 8737 `TLS-ALPN-01` on the public listener alone, and RFC 9773 ACME Renewal Information (ARI) with a two-thirds lifetime fallback.
-
-Single-node deployment (`[store]` omitted) persists account and certificate state in a mode-`0700` `storage_dir`:
-
-```toml
-[tls]
-mode = "acme"
-directory_url = "https://acme-v02.api.letsencrypt.org/directory"
-contact_email = "ops@example.com"
-key_type = "p256"
-storage_dir = "/var/lib/persica/acme"
-accept_terms_of_service = true
-```
-
-Multi-replica PostgreSQL deployment (`[store]` present) encrypts ACME private keys at the application layer (`AES-256-GCM` with `HKDF-SHA256` and AAD bound to `(issuer, table, key)`) using a shared mode-`0600` 32-byte base64url master key file (`tls.storage_key_file`) and coordinates renewals with atomic compare-and-swap leases:
-
-```toml
-[tls]
-mode = "acme"
-directory_url = "https://acme-v02.api.letsencrypt.org/directory"
-contact_email = "ops@example.com"
-key_type = "p256"
-storage_key_file = "/etc/persica/secrets/acme-storage.key"
-accept_terms_of_service = true
-poll_interval_seconds = 300
-```
-
-- Generate `acme-storage.key` once with `persica keygen --kind dpop --out /etc/persica/secrets/acme-storage.key` and distribute that mode-`0600` file to every replica.
-- For private ACME servers (such as `step-ca` or Pebble), set `tls.ca_bundle` to the CA PEM path; otherwise `persica` validates outbound ACME HTTPS connections against built-in `webpki-roots`.
-- The public listener handles `acme-tls/1` validation probes directly in `LazyConfigAcceptor` and closes validation streams immediately without reaching HTTP handlers. Any replica can answer probes for an order started by another replica through the encrypted `acme_challenge` table.
-- HTTP-01 and DNS-01 challenges are omitted intentionally. If you terminate TLS at an external L7 proxy or require wildcard DNS-01 certificates, use `tls.mode = "files"` with `reload_interval_seconds` or the fronting Caddy overlay.
-
-## Running the Container and Local Compose Stack
-
-The [Containerfile](../../Containerfile) builds a shell-free image that runs as UID `65532`. To build the Linux Nix image, run `nix build .#persica-oci` on `x86_64-linux` or `aarch64-linux`.
-
-For local evaluation, follow [Running Persica with Docker Compose](../../deploy/compose/README.md). Choose the public issuer and capture the one-time administration token before the first start. The stack uses an internal certificate authority and connects to PostgreSQL over a Unix socket. For multiple replicas, follow [Deploying on Kubernetes](deploy-on-kubernetes.md).
-
-## Configuring Probes and Fronting Proxies
-
-The listener requires TLS 1.3 and HTTP/2. For a container that listens on `0.0.0.0:8080` with a certificate for `issuer.example.com`, run the local probe inside the container.
-
-```sh
-persica probe --url https://issuer.example.com:8080/readyz --ca-bundle /etc/persica/ca.crt
-```
-
-The probe connects to `127.0.0.1` and verifies the certificate against the URL host. Use `/healthz` for liveness and `/readyz` to decide when to send traffic. A proxy must negotiate `h2` and verify the upstream certificate. A TCP connection alone cannot establish that the signing keys and store are ready.
-
-## Reversing Key, Certificate, or Credential Changes
-
-Rollback depends on which material changed:
-
-1. **File-mode transport certificates:** Restore the previous `tls.certificate` and mode-`0600` `tls.key` files and send `SIGHUP`, wait for `reload_interval_seconds`, or call `POST /admin/v1/tls/reload`. Confirm via `GET /admin/v1/tls` that the previous SHA-256 fingerprint is active again.
-2. **Internal or ACME TLS mode:** Switch `[tls]` back to `mode = "files"` with your verified certificate and mode-`0600` key paths and restart `persica`.
-3. **Signing keys:** Follow the staged rollback steps in [Rotating Signing Keys Without Downtime](rotate-signing-keys.md) so that the previous signing key stays published in `/oauth2/jwks` until all issued tokens expire.
-4. **Administrative token verifier:** Restore the previous mode-`0600` `admin.token_verifier` file, send Unix `SIGHUP`, and verify authentication against `GET /admin/v1/keys`.
-5. **Configuration or principal verifiers:** Restore the previous TOML configuration file and mode-`0600` verifier files, restart `persica`, and confirm that `/readyz` returns HTTP `200`.
-
-Consult [Configuration Reference](../reference/configuration.md) for the complete CLI, `[tls]` mode, and startup refusal tables.
+For supported key algorithms, file formats, and startup errors, see [Server Configuration](../reference/configuration.md).

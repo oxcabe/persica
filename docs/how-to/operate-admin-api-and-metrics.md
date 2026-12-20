@@ -4,7 +4,7 @@ Register clients and principals on a running issuer, then [confirm the client re
 
 ## Connect to the Administrative Listener
 
-Find `admin.listen` in `persica.toml`. This listener has a separate address from the public issuer. Keep it on loopback or a private management network. The examples use `https://localhost:8443`. For a test issuer, [start Persica with a local certificate authority](manage-keys-and-tls.md#scaffolding-a-non-fixture-deployment).
+Find `admin.listen` in `persica.toml`. This listener has a separate address from the public issuer. Keep it on loopback or a private management network. The examples use `https://localhost:8443`. For a test issuer, [start Persica with a local certificate authority](manage-keys-and-tls.md#start-with-a-local-ca).
 
 Use curl 8.3 or later with HTTP/2 and TLS 1.3 support. The [development shell](../../CONTRIBUTING.md#development-environment) includes curl, OpenSSL, `grpcurl`, and `promtool`. Prepare a private working directory outside the repository (mode `0700`).
 
@@ -89,7 +89,7 @@ Before deleting a registration, review the [administrative endpoints](../referen
 
 ### Create a Principal
 
-Save the [Argon2id password verifier](manage-keys-and-tls.md#managing-principal-password-verifiers) in `alice.phc` (mode `0600`). If you only need to test registration, this command generates a random password and discards it.
+Save the [Argon2id password verifier](manage-keys-and-tls.md#create-a-password-verifier) in `alice.phc` (mode `0600`). If you only need to test registration, this command generates a random password and discards it.
 
 ```sh
 openssl rand -base64 32 | persica hash-password --out alice.phc
@@ -239,4 +239,4 @@ Run `promtool check config prometheus.yml`. If the check succeeds, reload Promet
 
 Use the [metric families](../reference/http-endpoints.md#published-prometheus-metric-families) to monitor sign-in lockouts, rate limits, audit write failures, and gRPC errors.
 
-When you [rotate the administrative token](manage-keys-and-tls.md#provisioning-signing-keys-and-secrets), update Prometheus and every other caller. Removing the `[admin]` table and restarting Persica disables HTTP administration, gRPC, and metrics.
+When you [rotate the administrative token](manage-keys-and-tls.md#replace-the-administrative-token), update Prometheus and every other caller. Removing the `[admin]` table and restarting Persica disables HTTP administration, gRPC, and metrics.
