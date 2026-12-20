@@ -1,105 +1,84 @@
-# Revoke and Introspect Tokens
+# Check, Refresh, and Revoke Tokens
 
-This guide shows how to provision confidential client secret verifiers, rotate refresh tokens, revoke active grants, introspect tokens, and plan for revocation latency guarantees. All commands run against `persica` over TLS 1.3 and HTTP/2 (`h2`).
+Use [token introspection](https://www.rfc-editor.org/rfc/rfc7662.html#section-2.2) when an API needs the issuer's current decision. A valid signature alone cannot reveal a recent revocation. A verifier that checks only the signature and claims can continue to accept a revoked access token until it expires.
 
-## Revocation Latency Guarantees
+## Try the Complete Flow
 
-The server issues signed RFC 9068 `at+jwt` access tokens (`ES256`, `Ed25519`, `ES384`, or `ML-DSA`) tracked by `jti` digest in server-side grant state. This design provides a two-tier revocation latency contract:
-
-| Verification path | Observed revocation latency | Mechanism |
-| --- | --- | --- |
-| Refresh rotation (`POST /oauth2/token`) | Immediate after commit | The server checks grant revocation state inside the atomic rotation transaction before issuing replacement tokens. |
-| Token introspection (`POST /oauth2/introspect`) | Immediate after commit | The server verifies the token signature and resolves its hash against active grant state on every request. |
-| Offline JWKS verification (resource server local check) | Bounded by `access_token_lifetime_seconds` (or per-client override) | Offline verifiers do not query the authorization server and therefore accept a revoked JWT until its `exp` instant passes. |
-
-Resource servers that require immediate revocation enforcement (such as administrative actions, billing mutations, or session termination) must call `POST /oauth2/introspect`. Resource servers that verify tokens offline against `/oauth2/jwks` must keep `policy.access_token_lifetime_seconds` or per-client `access_token_lifetime_seconds` at or below their acceptable revocation window.
-
-## Provision Confidential Client Credentials
-
-Confidential clients using shared secrets authenticate with HTTP `Authorization: Basic` (RFC 6749 section 2.3.1). Never store plaintext client secrets in configuration files. Instead, generate a 256-bit secret and write its canonical mode-`0600` SHA-256 verifier file with `persica keygen`:
+To see the behavior without a running application, use the [development shell](../../CONTRIBUTING.md#development-environment) at the repository root.
 
 ```sh
-persica keygen --kind token --out /run/secrets/api-client.sha256
+cargo nextest run --locked -p persica-server --test e2e_protocols \
+  token_lifecycle_rotation_replay_revoke_introspect
 ```
 
-Save the single-display `"token"` value from the JSON output on the confidential client host. Reference the verifier file in `[[clients]]` and list any resource audiences that the client is authorized to introspect:
+Expect one passing test. The [test client](../../crates/persica-testkit/src/suites/token_lifecycle.rs) signs in against an isolated server, checks access and refresh tokens, rotates a refresh token, and verifies revocation. It also checks concurrent refreshes and replay.
 
-```toml
-[[clients]]
-identifier = "api-gateway"
-client_type = "web"
-redirect_uris = ["https://gateway.example.test/callback"]
-scopes = ["example:read"]
-audience = ["https://api.example.test"]
-secret_verifier = "/run/secrets/api-client.sha256"
-introspect_audiences = ["https://api.example.test"]
-```
+## Prepare a Test Client
 
-Do not set `accept_fixture_secret = true` outside local development. Any non-fixture verifier file with group or world permission bits causes startup refusal naming the file and `chmod 600`.
+Use the remaining steps only with a grant you can discard. Revocation affects the whole grant.
 
-## Rotate a Refresh Token
-
-Every authorization-code exchange issues a 256-bit rotating refresh token unless `clients.issue_refresh_tokens = false` is set. Present the refresh token to `POST /oauth2/token` to obtain a fresh access token (with a new `jti`) and a replacement refresh token:
+1. Use a [confidential web client](connect-a-web-app.md) with HTTP Basic authentication and refresh tokens enabled. For the web guide's registration, set `issue_refresh_tokens = true` **before** signing in. The `sample-confidential` client in [the local configuration](../../config/example.toml) already allows refresh.
+2. Keep the client and server running against the same issuer. Set `trial` to an owner-only directory outside the checkout. Have the client save the original successful token response as `initial.json` and its raw client secret as `client.secret` there, both at mode `0600`. Use fresh test credentials. Pause automatic refresh in the client.
+3. In the development shell, set the connection values to match your test issuer. The example uses the local configuration, a URL-safe secret, and curl 8.3 or later. Use `--noproxy '*'` only for this loopback test.
 
 ```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  -H 'content-type: application/x-www-form-urlencoded' \
-  --data 'grant_type=refresh_token&refresh_token=<refresh_token>&client_id=sample-app' \
-  https://127.0.0.1:8080/oauth2/token
+set -o pipefail
+umask 077
+issuer=https://127.0.0.1:8080
+ca=fixtures/tls/dev-certificate.pem
+client=sample-confidential
+persica_client() {
+  curl -fsS --noproxy '*' --http2 --cacert "$ca" \
+    --variable "secret@$trial/client.secret" \
+    --expand-user "$client:{{secret:trim}}" "$@"
+}
 ```
-
-Confidential clients send HTTP Basic credentials (`-u '<client_id>:<client_secret>'`) or a `private_key_jwt` assertion instead of `client_id` in the form body. Presenting an already-rotated refresh token revokes the entire grant immediately and returns HTTP `400` with `{"error":"invalid_grant"}`.
-
-## Revoke a Refresh or Access Token
-
-A public or confidential client revokes a refresh token or an access token at `POST /oauth2/revoke` per RFC 7009. Revoking either token invalidates the entire owning grant immediately:
-
-```sh
-curl -fsS -i --http2 --cacert fixtures/tls/dev-certificate.pem \
-  -H 'content-type: application/x-www-form-urlencoded' \
-  --data 'client_id=sample-app&token=<refresh_or_access_token>' \
-  https://127.0.0.1:8080/oauth2/revoke
-```
-
-This endpoint returns HTTP `200` with an empty body, `Cache-Control: no-store`, and `Pragma: no-cache` for valid, unknown, already-revoked, and cross-client tokens. Cross-client attempts do not revoke another client's grant and emit `revocation_client_mismatch` in the audit log.
 
 ## Introspect a Token
 
-An authenticated confidential client or protected resource queries active token state at `POST /oauth2/introspect` per RFC 7662:
+Read the access token without printing it or placing it in the command line.
 
 ```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  -u 'sample-confidential:sample-confidential-secret-for-development' \
-  -H 'content-type: application/x-www-form-urlencoded' \
-  --data 'token=<access_or_refresh_token>' \
-  https://127.0.0.1:8080/oauth2/introspect
+persica_inspect() {
+  jq -erj .access_token "$1" |
+    persica_client --data-urlencode token@- "$issuer/oauth2/introspect" |
+    jq 'if .active then {active, client_id, aud, scope, exp} else . end'
+}
+persica_inspect "$trial/initial.json"
 ```
 
-Active tokens return HTTP `200` with `active: true` and RFC 7662 metadata (`scope`, `client_id`, `exp`, `iat`, `sub`, `aud`, `iss`, plus `token_type` and `jti` for access tokens). Revoked, rotated, expired, tampered, unknown, and unauthorized tokens all return `{"active":false}`.
+Expect `"active":true`. Check the client, audience, scopes, and expiry for the operation. Only the client that received the token or a confidential caller authorized for a matching `introspect_audiences` entry can see active metadata. If the result is `{"active":false}`, deny access. Check the [introspection response rules](../reference/http-endpoints.md#token-introspection-endpoint) before diagnosing the cause.
 
-Failed HTTP `Authorization` authentication returns HTTP `401` with `{"error":"invalid_client"}` and `WWW-Authenticate: Basic realm="persica"`. Unauthenticated requests, public clients, and failed `private_key_jwt` assertions without an `Authorization` header return HTTP `400` with `{"error":"invalid_client"}`.
+## Rotate a Refresh Token
 
-## Observe Lifecycle Audit Events
-
-Inspect the structured JSON output of `persica` or query `GET /admin/v1/audit` to verify lifecycle transitions:
-
-- `refresh_token_rotated` and `token_issued`: Normal refresh rotation.
-- `refresh_token_replayed` followed by `grant_revoked` (`reason = "refresh_token_replayed"`): Replay detection and automatic grant revocation.
-- `code_replayed` followed by `grant_revoked` (`reason = "code_replayed"`): Authorization-code replay revocation.
-- `token_revoked` followed by `grant_revoked` (`reason = "client_revocation"`): Client-initiated revocation.
-- `revocation_client_mismatch`: Cross-client revocation attempt blocked without mutating the target grant.
-- `token_introspected`: Confidential introspection decision recording `active` and `caller`.
-
-## Verify and Roll Back Changes
-
-Run the workspace verification gate from the repository root to execute the automated token-lifecycle, refresh-rotation, revocation, and introspection test suites:
+Exchange the original refresh token once. Save the new response separately and check its access token.
 
 ```sh
-cargo xtask gate
+jq -erj .refresh_token "$trial/initial.json" |
+  persica_client --data grant_type=refresh_token --data-urlencode refresh_token@- \
+    "$issuer/oauth2/token" > "$trial/replacement.json"
+persica_inspect "$trial/replacement.json"
 ```
 
-To roll back a confidential client secret or disable refresh tokens for an affected client:
+Expect `"active":true` again. In an application, serialize refreshes for a grant and replace the saved refresh token after success. **Reusing a rotated refresh token revokes the grant.** If the outcome is uncertain, start a fresh sign-in instead of retrying the old token.
 
-1. Replace the mode-`0600` verifier file with the previous SHA-256 verifier, or set `issue_refresh_tokens = false` on the `[[clients]]` entry to stop new refresh families immediately.
-2. Send `SIGTERM` to `persica` and restart the process so that it reloads the updated configuration and verifier files.
-3. Verify readiness at `GET /readyz` and confirm discovery metadata at `GET /.well-known/oauth-authorization-server` over TLS 1.3 and HTTP/2.
+## Revoke the Grant
+
+Submit the replacement refresh token. You can also revoke the grant with its access token.
+
+```sh
+jq -erj .refresh_token "$trial/replacement.json" |
+  persica_client --data-urlencode token@- --write-out '%{http_code}\n' \
+    "$issuer/oauth2/revoke"
+persica_inspect "$trial/replacement.json"
+```
+
+[Revocation](https://www.rfc-editor.org/rfc/rfc7009.html#section-2.2) returns HTTP `200` even for an unknown token. The check that matters here is the change from `"active":true` to `"active":false` for the replacement access token. The issuer also refuses further refreshes for this grant.
+
+Inspect the [audit records](operate-admin-api-and-metrics.md) for `refresh_token_rotated`, `token_revoked`, and `grant_revoked`. Delete the local copies of test tokens and secrets after the exercise. Sign in again to obtain a new grant.
+
+## Change a Client Policy
+
+To stop issuing refresh tokens on new sign-ins, remove the refresh grant from the client policy or set `issue_refresh_tokens = false`. Check the stored registration and test a new exchange. Revoke any existing grant that must end.
+
+For PostgreSQL, apply policy and secret verifier changes through the [administrative API](operate-admin-api-and-metrics.md#register-clients-and-principals) or [reconciliation](../reference/configuration.md#declarative-reconciliation). A restart leaves existing registrations in place.
