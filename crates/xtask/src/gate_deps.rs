@@ -1,8 +1,9 @@
 //! Fail-closed dependency purity, port neutrality, HTTP/1.1 isolation, and
 //! workspace publishability gate (`cargo xtask gate-deps`).
 //!
-//! This module implements all seven static architectural checks without
-//! external regular-expression engines or shell pipelines:
+//! This module implements eight checks without external regular expression
+//! engines or shell pipelines.
+//!
 //! 1. Exact transitive dependency set equality of `carozo` against
 //!    `crates/xtask/core-deps.allow`.
 //! 2. Zero entropy crates (`getrandom`, `rand`) across all features of `carozo`
@@ -17,6 +18,8 @@
 //!    listeners and confining outbound HTTP/1.1 and `"http/1.1"` ALPN tokens to
 //!    `outbound_http.rs` and `http2_transport.rs`.
 //! 7. Workspace publishability policy enforcement across all workspace members.
+//! 8. Isolation of advisory exceptions from normal and build dependencies of
+//!    every release crate across all features and targets.
 //!
 //! # Security Invariant
 //!
@@ -28,7 +31,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::cargo_meta::{WorkspaceMetadata, cargo_tree_packages, load_workspace_metadata};
+use crate::cargo_meta::{
+    WorkspaceMetadata, cargo_tree_packages, load_workspace_metadata, release_tree,
+};
 
 const ALLOWLIST_REL_PATH: &str = "crates/xtask/core-deps.allow";
 
@@ -140,7 +145,12 @@ const SERVER_FORBIDDEN_NAMES: &[&str] = &[
 const PUBLISHABLE_CRATES: &[&str] = &["carozo", "carozo-crypto"];
 const UNPUBLISHED_CRATES: &[&str] = &["persica-tls", "persica-server", "persica-testkit", "xtask"];
 
-/// Runs all seven dependency and architectural boundary gates against `root`.
+/// Only verification tools can use the advisory exception for older `rsa` releases.
+pub(crate) const RSA_ADVISORY: &str = "RUSTSEC-2023-0071";
+/// Only verification tools can use the advisory exception for `chrono`.
+pub(crate) const CHRONO_ADVISORY: &str = "RUSTSEC-2026-0543";
+
+/// Runs the dependency and architectural boundary gates against `root`.
 ///
 /// # Errors
 ///
@@ -154,8 +164,10 @@ pub fn run(root: &Path) -> Result<(), String> {
     check_server_http1_isolation(root)?;
     let meta = load_workspace_metadata(root)?;
     check_workspace_publishability(&meta)?;
+    check_release_dependencies(root, &meta)?;
     println!(
-        "gate-deps: ok: carozo allowlist matched, zero entropy in pure crates, pure sources clean, ports tech-neutral, persica-server zero C/asm/regex, inbound listeners strictly HTTP/2-only, and workspace publishability verified"
+        "gate-deps: ok: verified the core allowlist, entropy restrictions, pure sources, ports, \
+         server dependencies, HTTP/2 isolation, publishability, and advisory exceptions"
     );
     Ok(())
 }
@@ -992,6 +1004,45 @@ pub(crate) fn check_workspace_publishability(meta: &WorkspaceMetadata) -> Result
     Ok(())
 }
 
+/// Check 8 excludes only the verification tools as roots. If a release crate
+/// depends on a tool, the check still covers its transitive dependencies.
+fn check_release_dependencies(root: &Path, meta: &WorkspaceMetadata) -> Result<(), String> {
+    for package in &meta.packages {
+        if matches!(package.name.as_str(), "persica-testkit" | "xtask") {
+            continue;
+        }
+        for (name, version) in release_tree(root, &package.name)? {
+            if let Some(advisory) = tooling_advisory(&name, &version) {
+                return Err(format!(
+                    "gate-deps: FAILED: {} depends on {name} {version}. Only verification tools can use the {advisory} exception.",
+                    package.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Matches the affected ranges so a lockfile update cannot bypass the check.
+fn tooling_advisory(name: &str, version: &str) -> Option<&'static str> {
+    match name {
+        "chrono" => Some(CHRONO_ADVISORY),
+        "rsa" if !rsa_is_patched(version) => Some(RSA_ADVISORY),
+        _ => None,
+    }
+}
+
+/// RustSec lists `0.10.0` as the first patched release. Cargo validates
+/// version syntax. Reject missing components and prereleases of `0.10.0`.
+fn rsa_is_patched(version: &str) -> bool {
+    let mut parts = version.split(['.', '-', '+']);
+    let mut number = || parts.next()?.parse::<u64>().ok();
+    let (Some(major), Some(minor), Some(patch)) = (number(), number(), number()) else {
+        return false;
+    };
+    (major, minor, patch) >= (0, 10, 0) && !version.starts_with("0.10.0-")
+}
+
 /// Recursively collects all `.rs` files under `dir` in sorted order.
 fn collect_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
@@ -1283,6 +1334,23 @@ fn after_substring<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use crate::cargo_meta::{DependencyMeta, PackageMeta};
+
+    #[test]
+    fn advisory_exceptions_cover_only_the_affected_versions() {
+        for version in ["0.8.2", "0.9.10", "0.9.11", "0.10", "0.10.0-rc.1"] {
+            assert_eq!(tooling_advisory("rsa", version), Some("RUSTSEC-2023-0071"));
+        }
+        for version in ["0.10.0", "0.10.0+build-1", "0.10.1-rc.1", "1.0.0"] {
+            assert_eq!(tooling_advisory("rsa", version), None);
+        }
+        for version in ["0.4.45", "0.4.46"] {
+            assert_eq!(
+                tooling_advisory("chrono", version),
+                Some("RUSTSEC-2026-0543")
+            );
+        }
+        assert_eq!(tooling_advisory("chrono-tz", "0.4.45"), None);
+    }
 
     #[test]
     fn allowlist_parser_ignores_comments_and_blank_lines() {

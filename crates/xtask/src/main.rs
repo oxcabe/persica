@@ -41,8 +41,8 @@ Usage:
   cargo xtask <command> [options]
 
 Commands:
-  gate                Run fmt, clippy, tests, offline cargo-deny, gate-deps, and docs
-  gate-deps           Verify core dependency allowlist, purity, ports, HTTP/2 isolation, and publishability [--root <path>]
+  gate                Run fmt, Clippy, rustdoc, tests, offline cargo-deny, gate-deps, and docs
+  gate-deps           Verify the core allowlist, purity, ports, HTTP/2 isolation, publishability, and release dependencies [--root <path>]
   docs                Verify living Markdown links, GFM anchors, ADRs, Red Hat style, and undercover hygiene [--root <path>]
   verify-postgres     Run all 6 ignored PostgreSQL test suites, pg_dump/psql restore, and /readyz 503 proof
   verify-interop      Run external-tool interop checks [--pqc] [--grpc] [--prometheus] [--node]
@@ -50,7 +50,7 @@ Commands:
   package             Verify publishability, offline cargo package, zero C/asm tree, and live TLS rotation [--cargo-only]
   load                Run release-mode TLS 1.3 and HTTP/2 load benchmarks [--skip-postgres]
   fuzz                Run all 22 deterministic parser fuzz targets [--cases 2000]
-  release             Run full cargo-deny and cargo-audit release checks
+  release             Run gate-deps, cargo-deny, and cargo-audit release checks
   serve-cimd          Serve a local TLS 1.3 h2 CIMD document (--listen <addr> --cert <path> --key <path>)
   verify-all          Run gate, verify-postgres, verify-interop, verify-cloud-scale, package, load, and fuzz
 ";
