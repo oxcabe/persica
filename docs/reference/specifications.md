@@ -13,49 +13,45 @@ Persica uses these revisions as the basis for specific features. A newer draft c
 - **[OAuth 2.1, draft 17](https://www.ietf.org/archive/id/draft-ietf-oauth-v2-1-17.html).** Persica supports authorization codes, rotating refresh tokens, and client credentials. For shared secrets, Persica requires HTTP Basic and rejects `client_secret_post`. [Section 2.4.1](https://www.ietf.org/archive/id/draft-ietf-oauth-v2-1-17.html#section-2.4.1) requires support for credentials in the request body.
 - **[Client ID Metadata Document (CIMD), draft 03](https://www.ietf.org/archive/id/draft-ietf-oauth-client-id-metadata-document-03.html).** The optional [resolver](../../crates/persica-server/src/client_metadata.rs) fetches metadata from an HTTPS client ID. The [metadata policy](../../crates/carozo/src/cimd.rs) requires an exact `client_id` match and excludes static secrets, `jwks_uri`, and noninteractive grants.
 - **[Identity Assertion JWT Authorization Grant (ID-JAG), draft 06](https://www.ietf.org/archive/id/draft-ietf-oauth-identity-assertion-authz-grant-06.html).** [ID-JAG issuance](../../crates/carozo/src/token_exchange.rs) accepts a local ID token or an active local access token bound to the calling client. Accepting an access token differs from [section 4.3.3](https://www.ietf.org/archive/id/draft-ietf-oauth-identity-assertion-authz-grant-06.html#section-4.3.3).
-- **[OpenID Connect Core 1.0, draft 36, errata set 3](https://openid.net/specs/openid-connect-core-1_0-36.html#ClientAuthentication).** Section 9 requires the issuer as a string for `private_key_jwt`. Persica also accepts a one-element array.
+- **[OpenID Connect Core 1.0, draft 36 of errata set 3](https://openid.net/specs/openid-connect-core-1_0-36.html#ClientAuthentication).** Section 9 requires the issuer as a string for `private_key_jwt`. Persica also accepts a one-element array.
 
 ## OAuth 2.0 and 2.1 Extensions
 
-[OAuth 2.0 (RFC 6749)](https://www.rfc-editor.org/rfc/rfc6749) defines the grant framework. Persica follows [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700) for redirect matching, code protection, and refresh token rotation. It omits implicit, password, and [device grants (RFC 8628)](https://www.rfc-editor.org/rfc/rfc8628).
+[OAuth 2.0 (RFC 6749)](https://www.rfc-editor.org/rfc/rfc6749) defines the grant framework. Persica applies [RFC 9700](https://www.rfc-editor.org/rfc/rfc9700) to redirect matching, code protection, and refresh token rotation. It omits implicit, password, and [device grants (RFC 8628)](https://www.rfc-editor.org/rfc/rfc8628).
 
 ### Authorization Requests
 
 The [authorization tests](../../crates/carozo/src/authorize/tests.rs) distinguish errors that permit a redirect from errors that must stay at the issuer.
 
-| Standard | Persica behavior |
-| --- | --- |
-| [RFC 7636](https://www.rfc-editor.org/rfc/rfc7636) and [erratum 5687](https://errata.rfc-editor.org/eid5687/) | All clients using the authorization code flow must send a PKCE challenge with `S256`. The verifier belongs in the code exchange. |
-| [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252) | The [redirect matcher](../../crates/carozo/src/redirect.rs) allows a different port for a native loopback IP redirect. It rejects `localhost`. |
-| [RFC 9126](https://www.rfc-editor.org/rfc/rfc9126) | A pushed authorization request (PAR) returns a single-use `request_uri` bound to the client. A client or the deployment can require PAR. |
-| [RFC 9101](https://www.rfc-editor.org/rfc/rfc9101) | Persica rejects signed request objects (`request`). The PAR handle is a reference to parameters held by the server. |
-| [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207) | Authorization redirects include the issuer in `iss`. |
-| [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) | One or more `resource` parameters narrow the audience at PAR, authorization, and token issuance. |
-| [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396) | [Rich authorization requests](../../crates/carozo/src/authorization_details.rs) use permitted `authorization_details` types. Refresh can narrow the approved permissions. |
-| [RFC 9470](https://www.rfc-editor.org/rfc/rfc9470) | After a resource challenges the client, the server evaluates `acr_values` and `max_age`. A sign-in below the required strength can return `unmet_authentication_requirements`. |
+- **PKCE** ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636) and [erratum 5687](https://errata.rfc-editor.org/eid5687/)). All clients using the authorization code flow must send a PKCE challenge with `S256`. The verifier belongs in the code exchange.
+- **Native apps** ([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252)). The [redirect matcher](../../crates/carozo/src/redirect.rs) allows a different port for a native loopback IP redirect. It rejects `localhost`.
+- **Pushed requests** ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)). A pushed authorization request (PAR) returns a single-use `request_uri` bound to the client. A client or the deployment can require PAR.
+- **Request objects** ([RFC 9101](https://www.rfc-editor.org/rfc/rfc9101)). Persica rejects signed request objects (`request`). The PAR handle is a reference to parameters held by the server.
+- **Issuer identification** ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)). Authorization redirects include the issuer in `iss`.
+- **Resource indicators** ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)). One or more `resource` parameters narrow the audience at PAR, authorization, and token issuance.
+- **Rich permissions** ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)). [Rich authorization requests](../../crates/carozo/src/authorization_details.rs) use permitted `authorization_details` types. Refresh can narrow the approved permissions.
+- **Step-up authentication** ([RFC 9470](https://www.rfc-editor.org/rfc/rfc9470)). After a resource challenges the client, the server evaluates `acr_values` and `max_age`. A sign-in below the required strength can return `unmet_authentication_requirements`.
 
 ### Access and Refresh Tokens
 
 The [grant model](../architecture/domain-model.md) links a code, its access tokens, and the refresh token. Revocation and introspection consult the state of that grant.
 
-| Standard | Persica behavior |
-| --- | --- |
-| [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750) | UserInfo accepts a bearer token in the authorization header or POST form. A query parameter cannot supply the token. |
-| [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) | [Revocation](../../crates/carozo/src/revoke.rs) of an access or refresh token revokes the owning grant. |
-| [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662) | [Introspection](../../crates/carozo/src/introspect.rs) returns active metadata only to an authenticated confidential client that owns the token or can inspect its audience. |
-| [RFC 9068, section 2.1](https://www.rfc-editor.org/rfc/rfc9068.html#section-2.1) | Persica sets `typ` to `at+jwt` on access tokens. It lacks the required `RS256` signing support. |
-| [RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) | [DPoP tests](../../crates/persica-server/tests/dpop.rs) cover `dpop_jkt` at PAR, nonce rotation, `cnf.jkt` binding, and `ath` at UserInfo. |
-| [RFC 8705](https://www.rfc-editor.org/rfc/rfc8705) | The dedicated mutual TLS listener accepts `tls_client_auth` and `self_signed_tls_client_auth`. Discovery lists endpoint aliases. Certificate-bound tokens carry `cnf.x5t#S256`. |
+- **Bearer tokens** ([RFC 6750](https://www.rfc-editor.org/rfc/rfc6750)). UserInfo accepts a bearer token in the authorization header or POST form. A query parameter cannot supply the token.
+- **[Revocation](../../crates/carozo/src/revoke.rs)** ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)). Revoking an access or refresh token revokes the owning grant.
+- **[Introspection](../../crates/carozo/src/introspect.rs)** ([RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)). Only an authenticated confidential client that owns the token or can inspect its audience can receive active metadata.
+- **JWT access tokens** ([RFC 9068, section 2.1](https://www.rfc-editor.org/rfc/rfc9068.html#section-2.1)). Persica sets `typ` to `at+jwt` on access tokens. It lacks the required `RS256` signing support.
+- **Proof of possession** ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)). [DPoP tests](../../crates/persica-server/tests/dpop.rs) cover `dpop_jkt` at PAR, nonce rotation, `cnf.jkt` binding, and `ath` at UserInfo.
+- **Certificate binding** ([RFC 8705](https://www.rfc-editor.org/rfc/rfc8705)). The dedicated mutual TLS listener accepts `tls_client_auth` and `self_signed_tls_client_auth`. Discovery lists endpoint aliases. Certificate-bound tokens carry `cnf.x5t#S256`.
 
 ## Assertion Audiences
 
-[RFC 7521](https://www.rfc-editor.org/rfc/rfc7521) and [RFC 7523](https://www.rfc-editor.org/rfc/rfc7523) separate client authentication from authorization grants. [RFC 10070](https://www.rfc-editor.org/rfc/rfc10070.html#section-4) updates the audience rules. Check which parameter carries the signed JWT before choosing `aud`.
+[RFC 7521](https://www.rfc-editor.org/rfc/rfc7521) and [RFC 7523](https://www.rfc-editor.org/rfc/rfc7523) separate client authentication from authorization grants. [RFC 10070](https://www.rfc-editor.org/rfc/rfc10070.html#section-4) updates the audience rules. For `private_key_jwt`, the client sends the signed JWT in `client_assertion`. Both grants below use `assertion`.
 
 | JWT purpose | Accepted `aud` |
 | --- | --- |
-| [`private_key_jwt`](../../crates/carozo/src/jwt/client_assertion.rs) in `client_assertion` | Only the Persica issuer, as a string or a one-element array. The token and PAR endpoint URLs fail. |
-| [Workload JWT](../../crates/carozo/src/jwt/external.rs) in `assertion` | At least one value matches the Persica issuer, its token endpoint URL, or an entry in the trusted issuer's `accepted_audiences`. |
-| [ID-JAG](../../crates/carozo/src/jwt_bearer.rs) in `assertion` | Only the receiving authorization server's issuer, as a string or a one-element array. Additional configured audiences do not apply. |
+| [Client authentication](../../crates/carozo/src/jwt/client_assertion.rs) | Only the Persica issuer, as a string or a one-element array. The token and PAR endpoint URLs fail. |
+| [Workload JWT](../../crates/carozo/src/jwt/external.rs) | At least one value matches the Persica issuer, its token endpoint URL, or an entry in the trusted issuer's `accepted_audiences`. |
+| [ID-JAG](../../crates/carozo/src/jwt_bearer.rs) | Only the receiving authorization server's issuer, as a string or a one-element array. Additional configured audiences do not apply. |
 
 For client assertions, Persica accepts `client-authentication+jwt`, `JWT`, or an absent `typ`. It consumes each `jti` once. The ID-JAG verifier requires `oauth-id-jag+jwt` and a single-use `jti`. The generic workload verifier rejects `client-authentication+jwt` and `oauth-id-jag+jwt`.
 

@@ -36,23 +36,25 @@ Each registry package in this section appears under the first component that dec
 To see all consumers of a particular version, use an inverse dependency tree. For example, the two `rsa` versions reach different workspace packages.
 
 ```sh
-cargo tree --locked --workspace --target all -i rsa@0.10.0
-cargo tree --locked --workspace --target all -i rsa@0.9.10
+cargo tree --locked --workspace \
+  --target all -i rsa@0.10.0
+cargo tree --locked --workspace \
+  --target all -i rsa@0.9.10
 ```
 
 ### Protocol Core
 
 [`carozo`](../../crates/carozo/Cargo.toml) owns the protocol and wire types. Keep `serde_json` on `std` without `preserve_order`. The core takes time as an input and uses `jiff` without the bundled time zone database.
 
-| Package | Version | MSRV | Use |
-| --- | --- | --- | --- |
-| `base64` | `0.23.1` | `1.71.0` | Unpadded base64url for tokens, keys, and PKCE |
-| `jiff` | `1.0.1` | `1.85` | Timestamp conversion and formatting |
-| `serde` | `1.0.230` | `1.71` | Serialization derives for wire types |
-| `serde_json` | `1.0.157` | `1.71` | JOSE, administrative, and audit JSON |
-| `subtle` | `2.6.1` | `1.41` | Constant-time equality checks |
-| `thiserror` | `2.0.21` | `1.77` | Domain errors and `Fault` |
-| `zeroize` | `1.9.2` | `1.85` | Erasure of secret buffers |
+| Package and version | MSRV | Use |
+| --- | --- | --- |
+| `base64` `0.23.1` | `1.71.0` | Unpadded base64url for tokens, keys, and PKCE |
+| `jiff` `1.0.1` | `1.85` | Timestamp conversion and formatting |
+| `serde` `1.0.230` | `1.71` | Serialization derives for wire types |
+| `serde_json` `1.0.157` | `1.71` | JOSE, administrative, and audit JSON |
+| `subtle` `2.6.1` | `1.41` | Constant-time equality checks |
+| `thiserror` `2.0.21` | `1.77` | Domain errors and `Fault` |
+| `zeroize` `1.9.2` | `1.85` | Erasure of secret buffers |
 
 The `subtle` manifest omits `rust-version`. Its [versioned documentation](https://docs.rs/subtle/2.6.1/subtle/#minimum-supported-rust-version) gives the MSRV.
 
@@ -60,62 +62,62 @@ The `subtle` manifest omits `rust-version`. Its [versioned documentation](https:
 
 [`carozo-crypto`](../../crates/carozo-crypto/Cargo.toml) also uses `base64`, `subtle`, `thiserror`, and `zeroize`. Neither pure crate obtains operating system randomness.
 
-| Package | Version | MSRV | Use |
-| --- | --- | --- | --- |
-| `argon2` | `0.6.0` | `1.85` | Argon2id password verification |
-| `ed25519-dalek` | `3.0.0` | `1.85` | Ed25519 for tokens and TLS |
-| `hmac` | `0.13.0` | `1.85` | TOTP, DPoP nonces, and the TLS key schedule |
-| `ml-dsa` | `0.1.2` | `1.87` | ML-DSA token signatures and PKCS#8 keys |
-| `p256` | `0.14.0` | `1.85` | ES256, certificates, and TLS key exchange |
-| `p384` | `0.14.0` | `1.85` | ES384, certificates, and TLS key exchange |
-| `rsa` | `0.10.0` | `1.87` | External signature and TLS verification |
-| `sha1` | `0.11.0` | `1.85` | HMAC-SHA1 for TOTP only |
-| `sha2` | `0.11.1` | `1.88` | PKCE, thumbprints, token hashes, and TLS |
-| `shake` | `0.1.0` | `1.85` | SHAKE256 for `at_hash` on ML-DSA ID tokens |
+| Package and version | MSRV | Use |
+| --- | --- | --- |
+| `argon2` `0.6.0` | `1.85` | Argon2id password verification |
+| `ed25519-dalek` `3.0.0` | `1.85` | Ed25519 for tokens and TLS |
+| `hmac` `0.13.0` | `1.85` | TOTP, DPoP nonces, and the TLS key schedule |
+| `ml-dsa` `0.1.2` | `1.87` | ML-DSA token signatures and PKCS#8 keys |
+| `p256` `0.14.0` | `1.85` | ES256, certificates, and TLS key exchange |
+| `p384` `0.14.0` | `1.85` | ES384, certificates, and TLS key exchange |
+| `rsa` `0.10.0` | `1.87` | External signature and TLS verification |
+| `sha1` `0.11.0` | `1.85` | HMAC-SHA1 for TOTP only |
+| `sha2` `0.11.1` | `1.88` | PKCE, thumbprints, token hashes, and TLS |
+| `shake` `0.1.0` | `1.85` | SHAKE256 for `at_hash` on ML-DSA ID tokens |
 
 ### TLS Provider
 
 [`persica-tls`](../../crates/persica-tls/Cargo.toml) enables `ecdh` on `p256` and `p384`. It uses `rustls` with `std` and the [workspace provider](#transport-security-provider-policy).
 
-| Package | Version | MSRV | Use |
-| --- | --- | --- | --- |
-| `aes-gcm` | `0.11.1` | `1.85` | TLS records and stored ACME keys |
-| `chacha20poly1305` | `0.11.0` | `1.85` | TLS records |
-| `getrandom` | `0.4.3` | `1.85` | Operating system randomness for TLS and the server |
-| `ml-kem` | `0.3.4` | `1.87` | Hybrid TLS groups |
-| `rustls` | `0.23.46` | `1.71` | TLS 1.3 and protocol negotiation |
-| `x25519-dalek` | `3.0.0` | `1.85` | X25519 and the X25519 hybrid group |
+| Package and version | MSRV | Use |
+| --- | --- | --- |
+| `aes-gcm` `0.11.1` | `1.85` | TLS records and stored ACME keys |
+| `chacha20poly1305` `0.11.0` | `1.85` | TLS records |
+| `getrandom` `0.4.3` | `1.85` | OS entropy for TLS and the server |
+| `ml-kem` `0.3.4` | `1.87` | Hybrid TLS groups |
+| `rustls` `0.23.46` | `1.71` | TLS 1.3 and ALPN |
+| `x25519-dalek` `3.0.0` | `1.85` | X25519 and the X25519 hybrid group |
 
 ### Server Adapters
 
 [`persica-server`](../../crates/persica-server/Cargo.toml) uses `sqlx` with `runtime-tokio`, `postgres`, `migrate`, and `tls-none`. Enabling HTTPS on a Persica listener leaves the database connection unchanged.
 
-| Package | Version | MSRV | Use |
-| --- | --- | --- | --- |
-| `bytes` | `1.12.2` | `1.57` | Shared HTTP response buffers |
-| `hkdf` | `0.13.0` | `1.85` | Subkeys for ACME key storage in PostgreSQL |
-| `http` | `1.5.0` | `1.57.0` | Request methods, headers, and status codes |
-| `http-body-util` | `0.1.5` | `1.61` | Bounded HTTP body collection |
-| `hyper` | `1.12.0` | `1.63` | HTTP/2 and restricted outbound HTTP/1.1 |
-| `hyper-util` | `0.1.21` | `1.85` | Tokio adapters for `hyper` |
-| `sqlx` | `0.9.1` | `1.94.0` | PostgreSQL pool and migrations |
-| `tokio` | `1.54.1` | `1.85` | Async runtime, networking, timers, and signals |
-| `tokio-rustls` | `0.26.6` | `1.71` | TLS handshakes and ACME challenge dispatch |
-| `toml` | `1.2.2+spec-1.1.0` | `1.85` | Configuration parsing |
-| `tracing` | `0.1.44` | `1.65.0` | Structured diagnostics and audit events |
-| `tracing-subscriber` | `0.3.23` | `1.65.0` | JSON diagnostics without `env-filter` |
-| `webpki-roots` | `1.0.12` | `1.71` | Mozilla trust anchors for outbound HTTPS |
-| `x509-cert` | `0.3.1` | `1.87` | Certificate parsing and issuance requests |
+| Package and version | MSRV | Use |
+| --- | --- | --- |
+| `bytes` `1.12.2` | `1.57` | Shared HTTP response buffers |
+| `hkdf` `0.13.0` | `1.85` | Subkeys for ACME key storage in PostgreSQL |
+| `http` `1.5.0` | `1.57.0` | Request methods, headers, and status codes |
+| `http-body-util` `0.1.5` | `1.61` | Bounded HTTP body collection |
+| `hyper` `1.12.0` | `1.63` | HTTP/2 and restricted outbound HTTP/1.1 |
+| `hyper-util` `0.1.21` | `1.85` | Tokio adapters for `hyper` |
+| `sqlx` `0.9.1` | `1.94.0` | PostgreSQL pool and migrations |
+| `tokio` `1.54.1` | `1.85` | Async runtime, networking, timers, and signals |
+| `tokio-rustls` `0.26.6` | `1.71` | TLS handshakes and ACME challenge dispatch |
+| `toml` `1.2.2+spec-1.1.0` | `1.85` | Configuration parsing |
+| `tracing` `0.1.44` | `1.65.0` | Structured diagnostics and audit events |
+| `tracing-subscriber` `0.3.23` | `1.65.0` | JSON diagnostics without `env-filter` |
+| `webpki-roots` `1.0.12` | `1.71` | Mozilla trust anchors for outbound HTTPS |
+| `x509-cert` `0.3.1` | `1.87` | Certificate parsing and issuance requests |
 
 ## Development Dependency Set
 
 The [test kit](../../crates/persica-testkit/Cargo.toml) declares `h2` and `openidconnect` as normal dependencies. They reach `xtask` through the test kit. The server declares `h2` only for tests, although `hyper` also brings it into the server transitively. The two pure crates, the server, and the test kit declare `proptest` only for tests.
 
-| Package | Version | MSRV | Use |
-| --- | --- | --- | --- |
-| `h2` | `0.4.20` | `1.63` | HTTP/2 clients and fixture servers |
-| `openidconnect` | `4.1.0` | `1.88` | Independent discovery, key, and ID token checks |
-| `proptest` | `1.12.0` | `1.88` | Property tests for parsers and state transitions |
+| Package and version | MSRV | Use |
+| --- | --- | --- |
+| `h2` `0.4.20` | `1.63` | HTTP/2 clients and fixture servers |
+| `openidconnect` `4.1.0` | `1.88` | Independent discovery, key, and ID token checks |
+| `proptest` `1.12.0` | `1.88` | Property tests for parsers and state transitions |
 
 Development dependencies also include `getrandom` and `serde_json` in `carozo-crypto`, `x509-cert` in `persica-tls`, and `tokio` with `io-util` in `persica-server`. The test kit also enables `io-util`.
 
@@ -133,16 +135,16 @@ The `legacy-rsa` and `jwe` proposals remain deferred. Neither exists as a Cargo 
 
 Reconsider these choices only with new architectural evidence. This review list covers direct adoption. [`deny.toml`](../../deny.toml) and the [dependency gate](#core-dependency-allowlist-gate) define the automated checks, including checks on transitive dependencies.
 
-| Area | Excluded candidates | Workspace choice |
-| --- | --- | --- |
-| Routing and views | `axum`, `actix-web`, `askama`, `maud` | Fixed routes and escaped HTML views |
-| Outbound HTTP | `reqwest` | Existing `hyper` and TLS adapters |
-| Parsers and errors | `regex`, `anyhow` | Bounded byte scanners, `Outcome`, and `Fault` |
-| Tokens | `jsonwebtoken`, `josekit` | JOSE types and verification in `carozo` |
-| Time and identifiers | `chrono`, `uuid`, `rand` | `jiff` and base64url identifiers from `getrandom` |
-| Storage and caching | `sqlx` with SQLite, `moka` | PostgreSQL, bounded maps, and immutable snapshots |
-| Automation | `xshell`, `cargo_metadata` | Standard library processes and Cargo JSON |
-| Native providers | `ring`, `aws-lc-rs`, `openssl` | Pure-Rust default build |
+| Excluded candidates | Workspace choice |
+| --- | --- |
+| `axum`, `actix-web`, `askama`, `maud` | Fixed routes and escaped HTML views |
+| `reqwest` | Existing `hyper` and TLS adapters |
+| `regex`, `anyhow` | Bounded byte scanners, `Outcome`, and `Fault` |
+| `jsonwebtoken`, `josekit` | JOSE types and verification in `carozo` |
+| `chrono`, `uuid`, `rand` | `jiff` and base64url identifiers from `getrandom` |
+| `sqlx` with SQLite, `moka` | PostgreSQL, bounded maps, and immutable snapshots |
+| `xshell`, `cargo_metadata` | Standard library processes and Cargo JSON |
+| `ring`, `aws-lc-rs`, `openssl` | Pure-Rust default build |
 
 The transport and wire format decisions also constrain which libraries fit the workspace.
 
@@ -156,7 +158,9 @@ The transport and wire format decisions also constrain which libraries fit the w
 Both `cargo xtask gate` and `cargo xtask release` run [`cargo xtask gate-deps`](../../crates/xtask/src/gate_deps.rs). Its first check compares **package names** with [`core-deps.allow`](../../crates/xtask/core-deps.allow). The set must match exactly after removing `carozo` itself, including packages for other targets.
 
 ```sh
-cargo tree --locked -p carozo --edges normal,build --target all --prefix none --format '{p}'
+cargo tree --locked -p carozo \
+  --edges normal,build --target all \
+  --prefix none --format '{p}'
 ```
 
 A name found only in the tree requires a dependency review. A name found only in the allowlist means that entry is stale. The [core dependency decision](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md) explains why a host-only tree is insufficient.
