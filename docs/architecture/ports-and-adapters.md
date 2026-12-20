@@ -1,151 +1,134 @@
 # Ports and Adapters
 
-This document defines when a port earns its existence, the rules that govern every port contract, the implemented driving and driven port catalogues, and how the boundary is enforced. [System Architecture](architecture.md) holds the overall system design, [Domain Model](domain-model.md) owns the vocabulary and aggregates, and [Threat Model](threat-model.md) documents the trust boundaries and security controls.
+The password checker can be busy even when a password is correct. Which component decides how long to wait, and which decides what the browser sees?
 
-PostgreSQL is the first and only production storage adapter. Ports exist to enforce the core purity boundary and make every invariant testable in memory, not to prepare for a second database vendor.
+The [server adapter](../../crates/persica-server/src/credential_check.rs) limits concurrent checks and waits for a permit. If the wait expires, it returns `Verdict::Busy` without starting a comparison. The [core sign-in use case](../../crates/carozo/src/signin.rs) sets a retry delay in `SigninOutcome::Busy` and adds a security event to the audit trail. The [request handler](../../crates/persica-server/src/authorize.rs) records the event and sends HTTP `429` with `Retry-After`.
+
+This division lets contributors change the worker pool, the sign-in policy, or the response format independently. Start with the [port existence tests](#when-a-port-exists) when proposing a new boundary. Use the [capability map](#driven-port-catalogue) to find an existing one.
 
 ## When a Port Exists
 
-A port exists only when it satisfies at least one of three tests. A boundary that fails all three tests is a pass-through layer that increases complexity without hiding information.
+A port must pass **at least one** of three tests.
 
-1. **The compiler must prevent a dependency.** The protocol core cannot reach a database driver, socket, or entropy source, so those capabilities arrive as traits.
-2. **A second implementation ships.** Every driven port has an in-memory implementation exercised by unit, property, and conformance tests on every commit.
-3. **The decision is reversible without touching callers.** Storage engines, key backends, and credential pools can swap behind the port without editing protocol use cases.
+1. **The compiler must prevent a dependency.** `carozo` needs random bytes but cannot depend on an operating system entropy source. It defines `RandomSource` and accepts an implementation from the caller.
+2. **A second implementation ships.** Both `MemorySessions` and `PostgresStore` implement `Sessions`. Each must preserve the same admission rule under concurrent submissions.
+3. **The decision is reversible without touching callers.** `CredentialCheck` hides how the server schedules expensive comparisons. The use case can keep handling the same verdicts if scheduling changes.
 
-Do not add a port method because a hypothetical future backend might use it. Every method corresponds to an atomic domain transition needed by an implemented use case.
+Require a current use case for each method. A possible future backend alone cannot justify a new trait. See [ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md) for the reasoning behind splitting capabilities.
 
 ## Driving Ports and Driven Ports
 
-The architecture separates inbound use cases from outbound capabilities because their dependency directions point opposite ways. Runtime calls flow from `persica-server` adapters into `carozo` driving ports and out through driven port traits, while compile-time dependencies point strictly inward toward `carozo`.
+A **driving port** is an operation that an adapter calls to run a use case, such as `carozo::submit`. A **driven port** is a capability that the core can call, such as `CredentialCheck`. The core declares the trait. The server implements it. This keeps the Rust dependency pointing from `persica-server` to `carozo` even when a call goes in the opposite direction.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/ports-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="../assets/ports-light.svg">
-  <img src="../assets/ports-light.svg" alt="Ports and adapters diagram showing HTTP/2, gRPC, and CLI driving adapters invoking the sans-IO carozo core, which communicates through driven port traits to storage, key reload, outbound HTTP, and telemetry adapters">
-</picture>
+```mermaid
+flowchart TD
+    Handler["Sign-in handler"]
+    Core["carozo"]
+    Checker["Password checker"]
+    Handler -->|submit| Core
+    Core -->|check| Checker
+    Checker -->|Busy| Core
+    Core -->|Decision| Handler
+```
 
-| Direction | Definition | Dependency direction |
-| --- | --- | --- |
-| Driving | One protocol use case (state machine) with a single public entry point in `carozo`. | The HTTP and gRPC adapters in `persica-server` (including `AdminControl`) depend on the driving port; the driving port never depends on any adapter. |
-| Driven | One outbound capability trait declared in `carozo` and implemented by adapters in `persica-server` or doubles in `persica-testkit`. | Both `carozo` and `persica-server` depend on the trait; `carozo` never depends on any adapter. |
+The arrows show calls and return values for a busy checker. The handler gets a decision from the core. Only the server knows about worker permits and HTTP responses.
 
 ### Implemented Driving Ports
 
-Each driving port receives a dedicated `Copy` capability context declared in `crates/carozo/src/caps.rs`. Every context passes only the narrow capabilities that its use case requires, returning `Result<Decision<T>, Fault>` or a read-only query value. On the isolated `[admin]` listener, `AdminControl` in `crates/persica-server/src/admin_control/` bridges both `/admin/v1/*` HTTP/JSON handlers (`admin_service/`) and opt-in unary gRPC handlers (`admin_grpc/`, serving [admin.proto](../../proto/persica/admin/v1/admin.proto)) into the administrative driving ports below.
+The server [assembles shared adapters](../../crates/persica-server/src/composition.rs) and lends each use case a [capability context](../../crates/carozo/src/caps.rs). These `Copy` structs carry references and small values. Copying a context shares the same underlying adapters. The server samples time and passes `Timestamp` by value.
 
-| Driving port | Capability context | Fields held | Server transport surface |
-| --- | --- | --- | --- |
-| `discovery::discover` | `MetadataCaps` | `issuer`, `keys`, `scopes`, `policy`, `mtls_issuer`, `authorization_details_types` | Discovery rendering (`/.well-known/*`, reloaded on `SIGHUP` and client mutations) |
-| `par::push` (`push_authorization_request`) | `ParCaps` | `now`, `policy`, `issuer`, `dpop_origin`, `clients`, `client_metadata`, `par`, `replay`, `entropy`, `dpop_nonce_key`, `presented_cert` | `POST /oauth2/par` (public and `[mtls]` listeners) |
-| `authorize::begin` and `authorize::begin_parsed` | `AuthorizeCaps` | `now`, `policy`, `issuer`, `clients`, `client_metadata`, `sessions`, `par`, `entropy` | `GET` or form `POST` to `/oauth2/authorize` for a direct request or a pushed `request_uri` |
-| `signin::submit` | `SigninCaps` | `now`, `policy`, `issuer`, `principals`, `credential_store`, `totp`, `credentials`, `sessions`, `attempts`, `entropy` | `POST /oauth2/authorize` (sign-in form with optional `totp` and RFC 9470 step-up enforcement) |
-| `authorize::inspect_consent` | `ConsentInspectCaps` | `now`, `issuer`, `sessions` | `GET /oauth2/authorize/consent` (read-only post-passkey consent inspection from `__Host-persica-session` and `__Host-persica-correlator` cookies without consuming the parked handle) |
-| `authorize::decide` | `ConsentCaps` | `now`, `policy`, `issuer`, `clients`, `client_metadata`, `sessions`, `grants`, `entropy` | `POST /oauth2/authorize` (consent form) |
-| `client_auth::authenticate_client` | `ClientAuthCaps` | `now`, `issuer`, `clients`, `client_metadata`, `replay`, `presented_cert` | Shared client authentication (`private_key_jwt`, HTTP Basic, `tls_client_auth`, `self_signed_tls_client_auth`, or public `client_id` including CIMD) |
-| `token::exchange`, `token_exchange::exchange_token`, and `jwt_bearer::issue_jwt_bearer` | `TokenCaps` | `now`, `policy`, `issuer`, `dpop_origin`, `clients`, `client_metadata`, `grants`, `replay`, `signer`, `key`, `federation` (`FederationCaps`: `keys`, `trusted_issuers`, `external_keys`), `quota`, `entropy`, `dpop_nonce_key`, `presented_cert` | `POST /oauth2/token` (dispatcher plus RFC 8693 `token-exchange` with Leg 1 ID-JAG issuance and RFC 7523 section 2.1 `jwt-bearer` with Leg 2 ID-JAG exchange on public and `[mtls]` listeners) |
-| `client_credentials::issue_client_credentials` (and non-federated `token::exchange` flows narrowed via `TokenCaps::core_caps`) | `CoreTokenCaps` | `now`, `policy`, `issuer`, `dpop_origin`, `clients`, `client_metadata`, `grants`, `replay`, `signer`, `key`, `quota`, `entropy`, `dpop_nonce_key`, `presented_cert` | `POST /oauth2/token` (`authorization_code`, `refresh_token`, and `client_credentials` on public and `[mtls]` listeners) |
-| `revoke::revoke` and `introspect::introspect` | `TokenValidationCaps` | `now`, `issuer`, `clients`, `client_metadata`, `grants`, `replay`, `keys`, `presented_cert` | `POST /oauth2/revoke` and `POST /oauth2/introspect` (public and `[mtls]` listeners) |
-| `userinfo::userinfo` | `UserinfoCaps` | `now`, `policy`, `issuer`, `dpop_origin`, `grants`, `replay`, `principals`, `keys`, `dpop_nonce_key`, `presented_cert` | `GET` and `POST /oauth2/userinfo` (public and `[mtls]` listeners) |
-| `logout::{begin_logout, begin_logout_form, confirm_logout}` | `LogoutCaps` | `now`, `issuer`, `clients`, `client_metadata`, `sessions`, `keys`, `entropy` | `GET` and `POST /oauth2/session/end` |
-| `totp::begin_enrollment` and `totp::confirm_enrollment` | `TotpEnrollCaps` | `now`, `policy`, `issuer`, `principals`, `totp`, `sessions`, `challenges`, `entropy` | `POST /oauth2/totp/enroll/begin` and `POST /oauth2/totp/enroll/confirm` |
-| `webauthn::begin_registration` and `webauthn::finish_registration` | `WebAuthnEnrollCaps` | `now`, `policy`, `webauthn`, `principals`, `passkeys`, `sessions`, `challenges`, `entropy` | `POST /oauth2/webauthn/enroll/options` and `POST /oauth2/webauthn/enroll/finish` |
-| `webauthn::begin_authentication` and `webauthn::finish_authentication` | `WebAuthnAuthCaps` | `now`, `policy`, `issuer`, `webauthn`, `principals`, `passkeys`, `sessions`, `challenges`, `attempts`, `entropy` | `POST /oauth2/webauthn/authenticate/options` and `POST /oauth2/webauthn/authenticate/finish` |
-| `admin::{register_client, put_client, update_client_jwks, delete_client, get_client, list_clients}` | `AdminClientsCaps` | `now`, `clients`, `admin`, `grants` | `/admin/v1/clients*` (including `PUT /admin/v1/clients/{client_id}`) and `AdminService` client RPCs (`CreateClient`, `PutClient`, `GetClient`, `ListClients`, `DeleteClient`, `UpdateClientJwks`) via `AdminControl` |
-| `admin::set_client_status` | `AdminClientStatusCaps` | `now`, `admin`, `grants` | `PUT /admin/v1/clients/{client_id}/status` and `AdminService/SetClientStatus` via `AdminControl` |
-| `admin::{register_trusted_issuer, put_trusted_issuer, delete_trusted_issuer, get_trusted_issuer, list_trusted_issuers}` | `AdminTrustedIssuersCaps` | `now`, `issuers`, `admin` | `/admin/v1/trusted-issuers*` and `AdminService` trusted issuer RPCs (`CreateTrustedIssuer`, `PutTrustedIssuer`, `GetTrustedIssuer`, `ListTrustedIssuers`, `DeleteTrustedIssuer`) via `AdminControl` |
-| `admin::{register_principal, put_principal, delete_principal, get_principal, list_principals, list_factors, delete_passkey, delete_totp}` | `AdminPrincipalsCaps` | `now`, `principals`, `admin`, `totp`, `passkeys`, `sessions`, `grants` | `/admin/v1/principals*` (including `PUT /admin/v1/principals/{principal_id}`) and `AdminService` principal and factor RPCs (`CreatePrincipal`, `PutPrincipal`, `GetPrincipal`, `ListPrincipals`, `DeletePrincipal`, and factor RPCs) via `AdminControl` |
-| `admin::clear_lockout` | `AdminLockoutCaps` | `attempts` | `DELETE /admin/v1/lockouts/{principal_name}` and `AdminService/ClearLockout` via `AdminControl` |
-| `admin::query_audit` | `AdminAuditCaps` | `audit` | `GET /admin/v1/audit` and `AdminService/QueryAudit` via `AdminControl` |
+Compare the authority available at three points in a browser flow.
+
+- **Sign-in** uses `SigninCaps`. The core can resolve a principal, retrieve a verifier, check credentials, update attempts and factors, and admit a session. It has no grant creation capability.
+- **Consent inspection** uses `ConsentInspectCaps`. [`inspect_consent`](../../crates/carozo/src/authorize/consent.rs) gets the time, issuer, and `Sessions`. It calls `lookup` and `parked_consent` to check that the live session and request have the same principal. These calls leave both records unchanged. The `Sessions` trait also exposes mutations, so tests must protect this read-only behavior.
+- **Consent submission** uses `ConsentCaps`. [`decide`](../../crates/carozo/src/authorize/consent.rs) can consume a handle, check current client policy, and create a grant. It cannot retrieve a password verifier.
+
+Other operations follow the same principle. [`exchange`](../../crates/carozo/src/token/mod.rs) derives `CoreTokenCaps` from `TokenCaps` for flows that need no federation lookup. Client authentication takes a narrower `ClientAuthCaps` without signing or grant authority. [`AdminControl`](../../crates/persica-server/src/admin_control/mod.rs) adapts [administrative requests](../reference/admin-api.md) from both HTTP and [gRPC](../../proto/persica/admin/v1/admin.proto) to the same core operations for managing registrations.
+
+See the [public entry points](../../crates/carozo/src/lib.rs) for signatures and the [crate guide](../../crates/carozo/README.md) for examples.
 
 ## Interface Rules
 
-The following interface rules govern every driven port trait. Each rule eliminates a concrete boundary defect.
+Write the contract before the adapter. State the security invariant in the method documentation so a reviewer can tell which concurrent outcomes are legal.
 
-1. **Name the port after the capability, not a table.** `Grants` names the domain capability; `TokenRepository` leaks storage layout.
-2. **Speak the domain, never a driver or wire type.** A method takes owned `ClientId` (`fn find(&self, id: ClientId) -> PortFuture<'_, Option<Client>>`) and returns domain values, never driver types (even re-exported ones) or raw wire payloads.
-3. **Return closed domain outcomes, reserving `Err(Unavailable)` for infrastructure outages.** Replay, unknown codes, and duplicate creations are normal protocol states returned inside `Ok(...)`, never collapsed into `Option` or disguised as outages.
-4. **Declare atomicity for every mutating method.** State the guarantee (for example, single-use redemption under concurrent callers), never the mechanism (locks, upserts, or SQL statements).
-5. **Never pass a transaction handle across a port.** If two writes must commit together, expose one port method that performs both atomically.
-6. **Keep every read keyed or bounded.** Never declare `all()` or an unbounded `list()`.
-7. **Ship an in-memory implementation and shared async conformance suite first.** Place the shared async suite in `persica-testkit` (running on a real async runtime, never a `Waker::noop()` spin-loop), served in-memory adapters in `persica-server/src/memory/`, and test-only doubles in `persica-testkit`.
-8. **State the security invariant in the interface doc comment.** Explain what the method guarantees against misuse rather than repeating its parameter names.
-9. **Take `&self`, never `&mut self`.** Connection pools and lock-guarded maps are concurrency-safe shared handles; `&mut self` would serialize handlers unnecessarily.
-10. **Require `Send + Sync` on every port trait.** Capability contexts hold `&dyn Port`, so `Send + Sync` keeps spawned handler futures `Send`.
-11. **Name no technology in the signature or doc comment.** Zero database engines, file formats, wire protocols, HTTP headers, or vendors appear in port contracts.
+1. **Name the capability in domain terms.** Use owned inputs such as `ClientId` and `SessionHash`. Keep driver types, database engines, wire formats, headers, and vendor names out of port signatures and comments.
+2. **Keep authority narrow.** Grant access to `ClientLookup` when the caller only needs to find a registration. Reserve `ClientAdmin` for administrative use. Key each read or bound its results.
+3. **Represent expected results explicitly.** `ClientLookup::find` can return `Ok(None)` for an unknown identifier. Redemption needs a richer result to distinguish an unknown code from a consumed one. Reserve `Err(Unavailable)` for failures of the capability.
+4. **Define one method per atomic aggregate transition.** Put all checks and changes that must commit together inside that operation. Keep locks, transactions, and retries inside the adapter when they implement that guarantee. Never pass a transaction handle through a port.
+
+For example, `Sessions::admit` takes one `AdmissionRequest`. Splitting it into a handle lookup, a session insert, and a consent write would let two submissions use the same handle. The method checks the step and the required strength and commits the [admission result](domain-model.md#aggregate-state-lifecycles) atomically.
+
+A workflow that spans several ports has different guarantees. [Deleting a principal](domain-model.md#principal-deletion) and [suspending a client](domain-model.md#client-suspension) rely on ordered, repeatable cleanup. Sharing a physical store does not combine the calls into a transaction.
 
 ### Erased Async Future Shape
 
-Methods returning `async fn` or `impl Future` are not dyn-compatible, and capability contexts hold `&dyn Port`. Every port method therefore returns an erased future alias without requiring `async-trait`:
+Every [driven trait](../../crates/carozo/src/port.rs) requires `Send + Sync`, and each method takes `&self`. The server can share a handle between tasks and call methods through `&dyn ClientLookup` or another trait object.
 
-```rust
-pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Unavailable>> + Send + 'a>>;
+Asynchronous methods return `PortFuture<'a, T>`. The alias boxes and pins a future with output `Result<T, Unavailable>`. The concrete future stays private to the adapter. The future must be **`Send`** and may borrow the adapter for `'a`. It has no `Sync` or `'static` requirement.
 
-pub trait ClientLookup: Send + Sync {
-    fn find(&self, id: ClientId) -> PortFuture<'_, Option<Client>>;
-}
-```
+Defer mutations until the future is polled. Constructing a future and then dropping it unpolled must leave state unchanged. This guarantee stops at the first poll. A caller that stops waiting later cannot assume the operation rolled back.
 
-Taking owned domain values (`ClientId`, `CodeHash`, `SessionHash`) keeps the returned future borrowing only `&self` and avoids multi-lifetime friction at call sites. Generic methods and `Self`-returning methods are forbidden because they break dyn compatibility.
+`RandomSource::fill` is synchronous. It writes into a caller-provided byte slice and returns `Result<(), Unavailable>` directly.
 
 ## Driven Port Catalogue
 
-Focused driven ports ship in `crates/carozo/src/port.rs` per [ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md). One concrete `PostgresStore` struct backs PostgreSQL mode, while dedicated in-memory adapters back memory mode.
+The core groups authority by what the caller can do. A single adapter can implement multiple traits. In memory, [`MemoryPrincipalDirectory`](../../crates/persica-server/src/memory/principal_directory.rs) provides identity, credential, and factor capabilities. In PostgreSQL mode, [`PostgresStore`](../../crates/persica-server/src/postgres/) implements the durable storage ports. Each use case sees only the traits in its context.
 
-| Port | Capability | Mutating operations and atomicity | Implementations |
-| --- | --- | --- | --- |
-| `ClientLookup` | Read-only registered client lookup by exact `ClientId`. | None. | `MemoryClientRegistry` (`RwLock<BTreeMap>`, 4,096 cap); `PostgresStore` `client` table; test doubles (`persica-testkit`) |
-| `ClientMetadataResolver` | Read-only dynamic Client ID Metadata Document resolution by exact HTTPS `ClientMetadataUrl` and explicit `now`, returning `ClientMetadataResolution` (`Resolved`, `NotFound`, or `Rejected(CimdRejectionReason)`). | None (outbound fetch, positive and negative caching, singleflight coalescing, and per-host circuit breaking owned by adapter). | `DisabledClientMetadataResolver` (default fail-closed zero-IO adapter); `HttpClientMetadataResolver` (256 positive, 512 negative cache entries, 5-failure 30s circuit breaker over SSRF-pinned `outbound_http` in `persica-server::client_metadata`); test doubles (`persica-testkit`) |
-| `ClientAdmin` | Register, idempotently replace, rotate public JWKS, update lifecycle status, delete, and list clients in bounded keyset pages. | `register` (atomic create with explicit `now` returning `Creation`), `put` (atomic create or replace with explicit `now` returning `ClientPutOutcome`), `update_client_jwks` (atomic replacement returning `JwksUpdateOutcome`), `set_status` (atomic `Active`/`Suspended` transition with explicit `now` returning `StatusUpdateOutcome`), and `delete` (atomic remove returning `Deletion`). | `MemoryClientRegistry`; `PostgresStore` `client` table; test doubles (`persica-testkit`) |
-| `TrustedIssuers` | Read-only external trusted issuer policy lookup by exact `ExternalIssuerUrl` (`find_by_issuer`) or `TrustedIssuerId` (`find_by_id`). | None. | `MemoryTrustedIssuerRegistry` (`RwLock`, 256 cap); `PostgresStore` `trusted_issuer` table; test doubles (`persica-testkit`) |
-| `TrustedIssuerAdmin` | Register, idempotently replace, delete, and list external trusted issuer policies in bounded keyset pages while enforcing uniqueness of both `id` and `issuer_url`. | `register` (atomic create with explicit `now` returning `Creation`), `put` (atomic create or replace with explicit `now` returning `TrustedIssuerPutOutcome`), and `delete` (atomic remove returning `Deletion`). | `MemoryTrustedIssuerRegistry`; `PostgresStore` `trusted_issuer` table; test doubles (`persica-testkit`) |
-| `ExternalKeyDirectory` | Resolve validated verify-only `ExternalKeySet` material for one `TrustedIssuer` under `KeyFetchMode::Cached` or `KeyFetchMode::RefreshOnUnknownKey` using explicit `now`. | None (read-through cache, bounded singleflight refresh, and `no-store` handling owned by adapter). | `CachedExternalKeyDirectory` (64-issuer cache, bounded singleflight coalescing, explicit-time refresh cooldown over SSRF-pinned `outbound_http` in `persica-server::external_keys`); test doubles (`persica-testkit`) |
-| `QuotaLimiter` | Enforce post-authentication per-`ClientIdentifier` token issuance budgets in fixed 60-second windows using explicit `now`. | `check_token_issuance` (atomic increment and limit evaluation returning `QuotaOutcome`). | `MemoryQuotaLimiter` (process-local per-replica limiter with 16 `RandomState`-sharded buckets and 4,096 tracked clients in `persica-server::memory::quota_limiter`); test doubles (`persica-testkit`) |
-| `PrincipalLookup` | Read-only principal lookup by exact name (`resolve`) or subject (`find`) without exposing credentials. | None. | `MemoryPrincipalDirectory` (`RwLock`, 16,384 cap); `PostgresStore` `principal` table; test doubles (`persica-testkit`) |
-| `CredentialStore` | Read active Argon2id password verifier for one principal. | None. | `MemoryPrincipalDirectory`; `PostgresStore` `credential` table; test doubles (`persica-testkit`) |
-| `TotpStore` | Manage RFC 6238 TOTP factors, non-secret `totp_summary` queries, monotonic time steps, and hashed single-use recovery codes. | `set_totp` (atomic factor and recovery-code replace), `consume_totp_step` (atomic monotonic CAS), `consume_recovery_code` (atomic single-use delete), and `delete_totp` (atomic cascade remove). | `MemoryPrincipalDirectory`; `PostgresStore` `principal_totp` and `principal_recovery_code` tables; test doubles (`persica-testkit`) |
-| `PasskeyStore` | Manage enrolled WebAuthn resident passkey credentials and monotonic signature counters. | `register_passkey` (atomic create), `update_passkey_sign_count` (atomic monotonic CAS rejecting clones), and `delete_passkey` (atomic principal-scoped remove). | `MemoryPrincipalDirectory`; `PostgresStore` `principal_passkey` table; test doubles (`persica-testkit`) |
-| `PrincipalAdmin` | Register principals with initial credentials, idempotently create or update principals while preserving enrolled factors, delete principals atomically across all factors, and list principals in bounded keyset pages. | `register` (atomic principal and credential create with explicit `now`), `put` (atomic create or update with explicit `now` returning `PrincipalPutOutcome`, preserving the existing credential when `verifier` is `None` on update), and `delete` (atomic cascade remove). | `MemoryPrincipalDirectory`; `PostgresStore` `principal` and `credential` tables; test doubles (`persica-testkit`) |
-| `CredentialCheck` | Verify a submitted password against a stored verifier under adapter-owned concurrency bounds. | None. Returns closed `Verdict` (`Matched`, `Rejected`, `Busy`, `Unusable`). | `BlockingCredentialCheck` (4-permit blocking pool, 100 ms wait in `persica-server`); `MemoryCredentialCheck` (`persica-testkit`) |
-| `AttemptLimiter` | Count failed sign-in attempts (password, TOTP, recovery code, and passkey) and apply configurable `[lockout]` policy (`max_attempts`, `window`, `lockout_duration`). | `attempt` (atomic increment and limit evaluation) and `clear`. | `MemoryAttemptLimiter` (4,096-entry cap); `PostgresStore` atomic upsert on `attempt_window` |
-| `Sessions` | Hold parked authorization requests (`ClientIdentifier`, `dpop_jkt`, OIDC `nonce`, `auth_time`, `AuthStrength`, optional RFC 9470 `required_acr`, optional RFC 9396 `AuthorizationDetails`) and authenticated browser sessions (`SessionHash`). | `park` (explicit `now`), `parked_sign_in_requirements` (read-only returning `ParkedSignInStatus`), `parked_consent` (read-only parked consent inspection without consuming the handle), `lookup` (read-only), `admit` (atomic sign-in consume, `required_acr` check returning `Retrieved::InsufficientAcr` without creating a session when unmet, session create, and consent park via `AdmissionRequest`), `consume`, `touch`, `destroy` (atomic removal returning `Recognized`), and `destroy_by_principal` (idempotent atomic bulk removal returning the count of destroyed sessions). | `MemorySessions` (16,384 caps each for parked requests and sessions; sweep-then-refuse via explicit `now`); `PostgresStore` transactions on `parked_request` and `session` |
-| `ChallengeStore` | Hold short-lived single-use interactive TOTP enrollment and WebAuthn ceremony challenges (`PendingChallenge`). | `store_challenge` (atomic insert with explicit `now` returning `Creation`) and `consume_challenge` (atomic single-use removal). | `MemoryChallengeStore` (16,384 cap; dedicated lock); `PostgresStore` `auth_challenge` table |
-| `ParStore` | Hold hashed single-use Pushed Authorization Requests (`ParHandleHash` and `PushedAuthorization`, keyed to `ClientIdentifier`). | `store_par` (atomic insert with explicit `now` returning `Creation`) and `consume_par` (atomic `ClientIdentifier`-bound single-use removal returning `ParLookup`). | `MemoryParStore` (16,384 cap; dedicated lock); `PostgresStore` single-statement `DELETE ... RETURNING` on `par_request` |
-| `Grants` | Hold the grant aggregate (keyed by `ClientIdentifier`), single-use authorization codes, OIDC `nonce`, `auth_time`, `AuthStrength`, optional RFC 9396 `AuthorizationDetails` (supporting empty `Scope` per RFC 9396 section 3.1), mutually exclusive DPoP `dpop_jkt` or mTLS `cert_thumbprint` sender bindings, RFC 8693 `ActorChain`, non-interactive `client_credentials`, `token_exchange`, and `jwt_bearer` grants, and refresh token families. | `create`, `redeem` (atomic single-use CAS), `issue`, `issue_client_token`, `rotate` (atomic refresh CAS plus DPoP or `cert_thumbprint` check, RAR subset check, and replay revocation), `resolve`, `revoke` (idempotent), `revoke_by_client` (idempotent atomic bulk revocation by `ClientIdentifier` returning the count of revoked grants), and `revoke_by_principal` (idempotent atomic bulk revocation of principal-subject grants returning the count of revoked grants). | `MemoryGrants` (16,384 grant and 65,536 token caps); `PostgresStore` row-locked (`FOR UPDATE`) transactions on `"grant"`, `grant_code`, and `grant_token` (indexed by `idx_grant_active_client`) |
-| `ReplayStore` | Track single-use `private_key_jwt` assertion, DPoP proof, and external federated assertion replay digests (`ReplayJtiHash`) until expiry. | `consume_replay_jti` (atomic single-use insertion returning `ReplayOutcome`). | `MemoryReplayStore` (65,536 cap; dedicated lock); `PostgresStore` single-statement atomic upsert on `replay_jti` |
-| `AuditSink` | Persist ordered `AuditTrail` records append-only and answer bounded keyset queries (`AuditQuery` returning `AuditPage`). | `record` (atomic ordered append of every event in one `AuditTrail`). | `MemoryAuditSink` (16,384-record ring); `PostgresStore` `audit_event` table guarded by a `BEFORE UPDATE OR DELETE` immutability trigger |
-| `RandomSource` | Synchronous byte-filling source wrapped by `Copy` core `Entropy`. | None. Fills caller-supplied byte slices synchronously via `fill(&self, dst: &mut [u8]) -> Result<(), Unavailable>`. | `SystemRandomSource` (`getrandom` in `persica-server`); opt-in `MemoryRandomSource` counter for tests and isolated development |
-| `Signer` | Produce a cryptographic signature over exact input bytes for a named key (`ES256`, `Ed25519`, `ES384`, or `ML-DSA`). | None. Uses deterministic RFC 6979 (`ES256`, `ES384`) and RFC 8032 (`Ed25519`) signing, and FIPS 204 hedged signing for `ML-DSA`. | `FileKeys` (multi-key PKCS#8 `P-256`, `Ed25519`, `P-384`, and `ML-DSA` PEM ring in `persica-server::keys`); fixture doubles (`persica-testkit`) |
-| `KeyDirectory` | Publish the active, staged, and verify-only public verification key set. | None. Atomically swapped on Unix `SIGHUP` and `/admin/v1/keys/*` alongside `/oauth2/jwks` and discovery metadata. | `FileKeys` (`persica-server::keys`); fixture doubles (`persica-testkit`) |
+### Clients and External Trust
 
-Key boundary notes:
+- `ClientLookup` finds one registered client by ID. `ClientAdmin` owns creation, replacement, public key updates, status, deletion, and bounded listing.
+- `ClientMetadataResolver` resolves a URL identifier under local policy. The [metadata adapter](../../crates/persica-server/src/client_metadata.rs) handles network access and caching. The disabled adapter makes no outbound request.
+- `TrustedIssuers` looks up an external policy by ID or exact issuer URL. `TrustedIssuerAdmin` manages policies and enforces uniqueness of both identifiers.
+- `ExternalKeyDirectory` supplies verification keys for a trusted issuer. The [key adapter](../../crates/persica-server/src/external_keys.rs) handles caching and limits refreshes for an unknown key ID.
+- `QuotaLimiter` counts token issuance requests for an authenticated client. The [limiter](../../crates/persica-server/src/memory/quota_limiter.rs) is local to each process in both storage modes.
 
-- `signin::submit` calls `AttemptLimiter::attempt` before `PrincipalLookup::resolve` so exhausted windows never become an account enumeration oracle.
-- `Entropy` (`carozo`) wraps synchronous `RandomSource::fill` so code outside `carozo` cannot forge minted domain newtypes (`SessionId`, `ParkedHandle`, `CsrfToken`, `GrantId`, `AuthorizationCode`, `TokenId`, `RefreshToken`, `ChallengeId`, `TotpSecret`, `RecoveryCode`, `WebAuthnChallenge`, and `ParRequestUri`).
-- `AttemptLimiter` owns all lockout mutations independently from `PrincipalAdmin` entity management, counting password, TOTP, recovery-code, and passkey failures uniformly.
-- `AuditSink` failures are logged and metered (`persica_audit_sink_errors_total`) without altering protocol outcomes, and `carozo` never calls `AuditSink::record` during protocol use cases.
-- Per [ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md), splitting `ClientLookup`/`ClientAdmin`, `TrustedIssuers`/`TrustedIssuerAdmin`, `PrincipalLookup`/`CredentialStore`/`TotpStore`/`PasskeyStore`/`PrincipalAdmin`, `Sessions`/`ChallengeStore`/`ParStore`, and `Grants`/`ReplayStore` enforces compile-time least authority across capability contexts while keeping one physical `PostgresStore` deployment and atomic cascade deletion.
-- Per [ADR 0011](../adr/0011-federate-cloud-workloads-with-ssrf-pinned-jwks-and-post-auth-quotas.md), `ExternalKeyDirectory` isolates outbound SSRF-pinned JWKS fetching, caching, singleflight coalescing, and cooldown enforcement outside `carozo`, while `QuotaLimiter` executes strictly after cryptographic client authentication and `ClientAdmin::set_status` plus `Grants::revoke_by_client` preserve one-aggregate-per-port atomicity.
-- Per [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md), `ClientMetadataResolver` isolates untrusted outbound CIMD resolution (`client_metadata` fault namespace) from local `ClientLookup` (`client_lookup` fault namespace), while `Sessions::admit` enforces `required_acr` atomically inside the admission transaction.
-- Per [ADR 0015](../adr/0015-serve-static-ui-assets-conditional-passkeys-and-anti-phishing-consent.md), `authorize::inspect_consent` receives narrow `ConsentInspectCaps` (`now`, `issuer`, and `sessions`) to invoke read-only `Sessions::lookup` and `Sessions::parked_consent` without consuming parked consent handles or accessing client, grant, or entropy capabilities.
+### Principals and Sign-In
+
+- `PrincipalLookup` resolves a sign-in name or finds an identity by subject. `PrincipalAdmin` manages the identity and initial credential together. It preserves enrolled factors on replacement.
+- `CredentialStore` retrieves a password verifier. `CredentialCheck` compares it with a submitted secret under the adapter's concurrency limit.
+- `AttemptLimiter` counts an attempt and tests the limit atomically. The password flow counts by submitted name before resolving it, so registered and unknown names follow the same lockout rule.
+- `TotpStore` manages TOTP factors, accepted steps, and recovery codes. `PasskeyStore` manages enrolled credentials and their signature counters.
+- `Sessions` owns parked authorization requests and authenticated browser sessions. `ChallengeStore` owns the single-use challenges for TOTP enrollment and passkey ceremonies.
+
+### Requests and Grants
+
+- `ParStore` holds pushed authorization requests under handle digests. A different client cannot consume a live request by presenting its handle.
+- `Grants` owns [grant transitions](domain-model.md#why-grant-is-one-aggregate), including single-use codes, refresh rotation, and revocation. The store receives code and token digests. The caller retains the raw values for delivery.
+- `ReplayStore` records a digest at most once while it is live. It distinguishes client assertions, DPoP proofs, and external assertions. Client authentication can check replay without authority to create or revoke grants.
+
+### Signing, Randomness, and Audit
+
+- `Signer` signs exact bytes with a named key. `KeyDirectory` returns published public keys. [`FileKeys`](../../crates/persica-server/src/keys.rs) implements both. Discovery needs only the public directory. The [publication rules](domain-model.md#signing-key-publication) govern which keys it exposes.
+- `RandomSource` supplies bytes. [`Entropy`](../../crates/carozo/src/entropy.rs) uses them to mint domain values such as a session ID or authorization code. The server chooses the source.
+- `AuditSink` appends an ordered trail and answers bounded queries. The server chooses when to call it, as described in the [audit trail contract](#the-audit-trail-contract).
 
 ## Where a Port Does Not Belong
 
-Knowing where to stop prevents shallow pass-through traits:
+Pass immutable values such as `Issuer`, `Timestamp`, and `Policy` directly. Use [`carozo-crypto`](../../crates/carozo-crypto/README.md) for pure primitives. The costly password comparison warrants a port because its adapter must schedule and bound the work.
 
-- **Time:** Pass `Timestamp` by value instead of a `Clock` trait.
-- **Cryptographic primitives:** `carozo-crypto` is already a compiler-enforced crate boundary; tests execute real cryptographic code with test keys.
-- **Configuration:** Read once at startup and pass `Policy` and `Issuer` inward as immutable values.
-- **Diagnostics and telemetry:** Keep `tracing`, Prometheus `/metrics`, and bounded OTLP trace export (`telemetry`) exclusively in `persica-server`; logging or trace export inside `carozo` would introduce IO.
-- **HTTP and gRPC transport:** Keep HTTP/2 parsing, Proto3 wire encoding (`proto_wire`), and HTML or JSON rendering in `persica-server`; inverting transport codecs would pull wire abstractions into `carozo`.
+Keep listeners, command-line parsing, configuration files, certificate reloads, rendering, logs, metrics, and trace export in `persica-server`. The [`reconcile` command](../reference/cli.md#reconcile-registrations) calls the running administrative API. It needs no separate registration trait in the core.
 
 ## The Audit Trail Contract
 
-Security events are a core functional output rather than an optional log side effect. Returning `AuditTrail` as a value inside `Decision<T>` guarantees purity (zero IO in `carozo`), fidelity (the core knows the exact check that failed), and direct testability (tests assert on returned `AuditEvent` slices without mocks). Every server handler that invokes a driving port must emit the returned `AuditTrail`, and an emission failure is a server fault that never alters the protocol outcome.
+A [decision](domain-model.md#domain-security-events) pairs an operation's answer with an ordered trail. Handle every returned trail before responding, including trails for denials and refusals. An empty trail is valid. For example, [`discover`](../../crates/carozo/src/discovery.rs) reads the published keys and returns an empty trail.
+
+The sign-in handler passes the decision to [`diagnostics::persist_decision`](../../crates/persica-server/src/diagnostics.rs). It emits structured diagnostics, attempts to record any nonempty trail, and returns the outcome for rendering. `AuditSink::record` appends one trail atomically in order. The append commits separately from the operations that produced it.
+
+If the append fails, the server logs the failure and the metered sink counts it. The original decision stands. An administrative audit query depends on the sink to answer, so a failed read returns `Fault::Unavailable`. See [observability](../reference/observability.md) for the operator's view.
 
 ## How the Boundary Is Enforced
 
-Fail-closed checks keep the boundary real on every change:
+Use the [development environment](../../CONTRIBUTING.md#development-environment) from the repository root. Start a new port with an in-memory implementation and a [shared conformance suite](../../crates/persica-testkit/src/conformance/). Run async tests on a real runtime.
 
-1. `cargo xtask gate-deps` enforces cross-target equality (`--target all`) between `carozo` dependencies and [core-deps.allow](../../crates/xtask/core-deps.allow), verifies zero entropy crates across all features of `carozo` and `carozo-crypto`, and scans pure sources for ambient IO imports (Checks 1 through 3).
-2. `cargo xtask gate-deps` scans every `carozo` file that declares a `pub trait` and rejects driver, runtime, crypto, and standard IO names that could leak through re-exports (Check 4). It also enforces zero C, assembly, or `regex` crates across `persica-server` (`--edges normal,build --target all`, Check 5), strictly HTTP/2-only inbound listeners with outbound HTTP/1.1 confined to `outbound_http.rs` (Check 6), and workspace publishability rules (Check 7).
-3. Shared async conformance suites in `persica-testkit` execute on a real Tokio runtime against both served in-memory adapters (`persica-server/src/memory/`) and `PostgresStore`, proving behavioral equivalence across implementations.
+```sh
+cargo xtask gate-deps
+cargo nextest run --locked \
+  -p persica-server --test conformance
+cargo xtask verify-postgres
+```
+
+- [`gate-deps`](../../crates/xtask/src/gate_deps.rs) checks the core dependency allowlist, entropy restrictions, pure source imports, and port declarations. Review the guarantees in the interface comments separately.
+- The [server tests](../../crates/persica-server/tests/conformance.rs) run the shared suites against the adapters the server uses. Check expected refusals, isolation between identifiers, competing calls, and [unpolled futures](../../crates/persica-testkit/src/conformance/lazy.rs).
+- [`verify-postgres`](../../crates/xtask/src/postgres.rs) starts a temporary database and runs the [PostgreSQL conformance tests](../../crates/persica-server/tests/postgres_conformance.rs) alongside persistence, recovery, and readiness checks. Ordinary workspace tests skip the live database cases.
+
+For a concrete concurrency test, read the [session suite](../../crates/persica-testkit/src/conformance/sessions.rs). It races callers with different authentication strengths against one parked request and checks the resulting session and consent state.

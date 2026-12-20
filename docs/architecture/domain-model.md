@@ -1,212 +1,158 @@
 # Domain Model
 
-This document is the normative domain reference and ubiquitous language glossary for Persica and its pure protocol core `carozo`. It defines the bounded contexts, domain vocabulary, aggregate lifecycles and invariants, security domain events, and wire-to-domain representation boundaries. [System Architecture](architecture.md) holds the overall system design, [Ports and Adapters](ports-and-adapters.md) holds the port contract rules and catalogue, and [Threat Model](threat-model.md) documents the trust boundaries and adversary controls.
+Two access tokens can both carry `"sub": "river"` and refer to different subjects. One can represent a person who signed in. The other can represent a service acting for itself. Before reading a profile or revoking a grant, check the **kind of subject** and the **kind of grant**.
 
-The goal is conceptual precision without ceremony. A domain abstraction earns its place when it eliminates a concrete bug class or invariant violation.
-
-## Bounded Contexts and Context Map
-
-The server contains two bounded contexts where language and consistency models diverge, plus two supporting capabilities that borrow their vocabulary without needing translation layers.
-
-| Context | Owns | Why it is separate |
-| --- | --- | --- |
-| Authorization | Registered and dynamic CIMD clients, external `TrustedIssuer` policies, grants, authorization codes, sender bindings (`cnf.jkt` or `cnf.x5t#S256`), delegation chains, `jti` replay digests, scopes, authorization details, narrowed audiences, token issuance, refresh families, revocation, and introspection. | Governs the OAuth 2.1, MCP, workload federation, and token lifecycle state machines and is the only context where tokens exist. |
-| Identity | Principals, Argon2id credential verifiers, TOTP factors, hashed recovery codes, WebAuthn passkeys, pending ceremony challenges, authentication strength and RFC 9470 step-up requirements, interactive sessions, parked authorization requests, hashed PAR requests, and sign-in attempt windows. | Governs human authentication, multi-factor verification, step-up enforcement, pre-grant request parking, and lockout controls, which OAuth leaves to the issuer. |
-
-Client registration is a supporting registry inside Authorization rather than a third context because its rules are uniqueness and immutability over the same vocabulary (`client_id`, `redirect_uri`, `scope`, `aud`). Key signing and publication are infrastructure capabilities rather than a domain context because the domain requires only two operations: sign bytes with a named key and publish the verification key set.
-
-```mermaid
-flowchart TB
-    Wire["External Wire Input (HTTP, Form, JSON, CBOR, Cookies)"]
-    Identity["Identity Context (Principal, MFA, Session, ParkedRequest, PAR, AttemptWindow)"]
-    Authz["Authorization Context (Client, Grant, CodeBinding, Scope, Tokens)"]
-    Adapters["Storage Adapters (Memory and PostgresStore)"]
-
-    Wire -->|"linear parsing boundary"| Identity
-    Wire -->|"linear parsing boundary"| Authz
-    Identity -->|"Consent with AuthStrength (ACR, AMR)"| Authz
-    Adapters -->|"durable reconstruction (ADR 0002)"| Identity
-    Adapters -->|"durable reconstruction (ADR 0002)"| Authz
-```
-
-Two explicit boundaries protect the core domain model:
-
-- **Wire-to-domain parsing boundary:** Linear byte, CBOR, and `COSE_Key` decoders validate untrusted input at entry without normalizing security-critical strings such as redirect URIs.
-- **Durable reconstruction boundary ([ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md)):** Storage adapters reconstruct persisted identifiers and digests through explicit `from_bytes` or `parse_stored` constructors while keeping minting constructors private to `Entropy`.
+Use this guide to identify [who is acting](#ubiquitous-domain-vocabulary), [what must change together](#aggregates-lifecycles-and-invariants), and [how a decision records the result](#domain-security-events). [Ports and Adapters](ports-and-adapters.md) explains how to express those rules in Rust.
 
 ## Ubiquitous Domain Vocabulary
 
-The codebase uses the domain terms below consistently; wire field names such as `username` appear only at the form-parsing boundary, and `user` is never a domain term. Each row lists up to three primary anchor types in `carozo`, leaving exhaustive type inventories to `carozo` rustdoc.
+Each server process serves one **issuer**, the public HTTPS identity of the deployment. Replicas can share that issuer. A **trusted issuer** is an external authority whose assertions Persica accepts under a specific policy.
 
 ### Core Domain Terms
 
-These foundational concepts define the single-tenant issuer boundary, interactive authorization flows, and error and audit channels.
+A **client** is an application or workload that requests tokens. An OpenID Connect application that consumes an ID token is both a client and a **relying party**. A **principal** is a local sign-in identity. Its stable `PrincipalId` identifies the account even if an administrator changes its `PrincipalName`.
 
-| Term | Primary types (`carozo`) | Definition | Is not |
-| --- | --- | --- | --- |
-| Issuer | `Issuer` | Root `https` identifier of this deployment published in every discovery document and token. | A tenant identifier; one process serves one issuer. |
-| Instance | `instance` table | One deployment unit combining one issuer, one store, and one configuration file. | A realm or row in a multi-tenant table. |
-| Client | `Client`, `ClientId`, `ClientIdentifier` | Registered application, dynamically resolved CIMD client, or non-human workload requesting, exchanging, revoking, or introspecting tokens. | A relying party (OIDC-specific ID-token consumer). |
-| Principal | `Principal`, `PrincipalId`, `CredentialVerifier` | Subject that an authorization concerns (`sub` in tokens), paired with optional OIDC profile claims and a bounded Argon2id verifier. | A user account; a principal can be non-human. |
-| Session | `Session`, `SessionId`, `SessionHash` | Authenticated browser interaction at the issuer, stored strictly as a SHA-256 hash. | A grant; one session can approve several grants. |
-| Parked request | `ParkedRequest`, `ParkedHandle`, `ParkedStep` | Short-lived authorization request awaiting sign-in or consent, carrying granted permissions and optional step-up assurance requirements. | A durable grant or an authenticated session. |
-| Consent | `Consent`, `GrantedPermissions` | Approved binding of principal, `ClientIdentifier`, and non-empty `GrantedPermissions` (scopes, authorization details, or both) that creates a grant. | Raw browser form input. |
-| Grant | `Grant`, `GrantId`, `CodeBinding` | Single authorization from a principal to a client, encompassing its PKCE-bound code, permissions, and rotating single-use refresh token family. | A session or an isolated token row. |
-| Scope | `Scope` | Case-sensitive set of RFC 6749 permissions in byte order. The set can be empty with nonempty `AuthorizationDetails`. | A raw space-delimited string. |
-| Audience | `Audience` | Parsed, normalized non-empty set of target resource URIs carried in token `aud` claims. | An unvalidated list of strings. |
-| Redirect | `Redirect`, `RegisteredRedirects` | Validated redirect URI matched byte for byte against registered values, ignoring port only on native loopback redirects. | A prefix-matched URL string. |
-| Audit event | `AuditEvent`, `AuditTrail`, `AuditRecord` | Closed security fact carrying domain identifiers and zero attacker strings, returned in `Decision<T>` and persisted in append-only keyset-queried records. | A free-text log line or diagnostic message. |
-| Outcome and fault | `Outcome<T>`, `ProtocolError`, `Fault` | Two disjoint result channels separating expected protocol denials from unserializable infrastructure outages. | A unified catch-all error type. |
-| Capability | `AuthorizeCaps`, `TokenCaps`, `AdminClientsCaps` | Narrow `Copy` authority context or driven port trait injected explicitly into a core driving port. | Ambient state, a global singleton, or a driver client. |
+The [`TokenSubject` variants](../../crates/carozo/src/grant.rs) preserve three distinct meanings of `sub`.
+
+- When River signs in and approves access for a calendar app, the app is the client. The access token record represents River as **`Principal(PrincipalId)`**.
+- A billing service requests an access token through `client_credentials`. The service acts for itself, so its client ID becomes the subject in **`Client(ClientId)`**.
+- A build worker presents a trusted issuer's assertion through the JWT bearer grant. **`Federated(FederatedSubject)`** keeps that verified external identity separate from a local account with the same spelling.
+
+A **grant** records the authority to issue tokens for a subject to a client. A delegated token exchange can preserve a principal as the subject while recording the acting service in `act`. The exchange creates a distinct grant.
+
+**Why does the grant matter?** A `VerifiedAccessToken` proves that the signature, token type, issuer, and expiry checks passed. [UserInfo](../../crates/carozo/src/userinfo.rs) also checks the stored record. It requires an active access token from an authorization code grant, a principal subject, and `openid`, among other checks. A matching `sub` string alone grants no profile access.
 
 ### Extension and Security Vocabulary
 
-These specialized concepts cover multi-factor authentication, pushed requests, sender binding, workload federation, agentic authorization, and key lifecycle controls.
+When reviewing a token change, ask four questions.
 
-| Term | Primary types (`carozo`) | Definition | Is not |
-| --- | --- | --- | --- |
-| Authentication strength | `AuthStrength`, `Acr`, `AcrValues` | Closed pairing of assurance level (`urn:carozo:acr:1` or `2`) and RFC 8176 method set, paired with bounded RFC 9470 step-up preference parsing. | Free-form `acr` strings or empty `amr` arrays. |
-| TOTP and recovery codes | `TotpFactor`, `TotpCode`, `RecoveryCodeHash` | Enrolled RFC 6238 secret with monotonic `last_used_step`, paired with single-use 80-bit recovery codes stored strictly as SHA-256 digests. | Unredacted secrets or reusable codes. |
-| Passkey and challenge | `PasskeyCredential`, `PendingChallenge`, `WebAuthnPolicy` | Enrolled resident `ES256` or `Ed25519` passkey with monotonic `sign_count`, single-use ceremony challenges, and validated `https://` Relying Party policy. | Raw CBOR blobs or reusable nonces. |
-| Attempt window and lockout | `Attempts`, `LockoutPolicy` | Fixed-window sign-in failure counter keyed by `PrincipalName` and evaluated before directory lookup under a validated threshold and cooldown. | A principal record or unvalidated integers. |
-| Pushed authorization request | `ParRequestUri`, `ParHandleHash`, `PushedAuthorization` | Short-lived, single-use RFC 9126 authorization request bound to one client and persisted solely as a SHA-256 handle digest. | A reusable request handle or plaintext URI at rest. |
-| DPoP binding and nonce | `JwkThumbprint`, `DpopNonce`, `ReplayJtiHash` | Canonical SHA-256 JWK thumbprint (`cnf.jkt`), stateless surface-separated HMAC-SHA256 `DPoP-Nonce`, and single-use `jti` replay digest. | A database-stored nonce or cross-surface proof. |
-| Confirmation claim | `ConfirmationClaim` | Closed, mutually exclusive sender-constraint enum carrying either `DpopJkt` or `CertThumbprint` ([ADR 0010](../adr/0010-terminate-mtls-on-dedicated-listener-with-exclusive-binding-and-live-reload.md)). | Two optional fields enabling ambiguous dual binding. |
-| Mutual TLS and SPIFFE | `PresentedClientCert`, `CertTrust`, `SpiffeId` | Verified TLS 1.3 leaf thumbprint and closed trust provenance separating general PKI CAs from per-domain `spiffe://` X.509-SVID bundles. | Raw X.509 DER or a boolean CA flag. |
-| Trusted issuer and keys | `TrustedIssuer`, `ExternalKeySet`, `ExternalAlgorithm` | Registered external OIDC issuer policy and verify-only key algebra isolating external `RS256` and `PS256` from first-party signing ([ADR 0007](../adr/0007-enforce-witness-typed-jwt-verification-refresh-rotation-and-isolated-external-rsa.md)). | An interactive login provider or first-party signing key. |
-| Verified token witness | `VerifiedAccessToken`, `VerifiedDpopProof`, `VerifiedIdJagAssertion` | Closed, unforgeable proof struct with private fields constructed exclusively by a full signature and claim verification pipeline. | A boolean flag or unverified JSON payload. |
-| Client metadata URL | `ClientMetadataUrl`, `ClientOrigin` | Validated `https://` CIMD identifier distinct at compile time from registered `ClientId`, preventing dynamic URLs from entering admin registration ([ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md)). | A registered `ClientId` or unvalidated redirect URL. |
-| Rich authorization details | `AuthorizationDetails`, `AuthorizationDetail` | Bounded RFC 9396 JSON permission array validated against client type allowlists and audiences, rendered HTML-escaped, and downscoped with exact extension equality. | Unbounded JSON or free-form scope strings. |
-| Delegation and ID-JAG | `DelegationPolicy`, `IdJagTarget`, `ActorChain` | Delegation-only RFC 8693 exchange policy, target Resource AS rules for Leg 1 ID-JAG issuance, and immutable nested `act` chains. | Impersonation that hides the acting workload. |
-| Workload lifecycle and quotas | `ClientLifecycle`, `WorkloadGovernance`, `QuotaLimiter` | Operational `Active` or `Suspended` state, ephemeral `expires_at`, hard `max_token_lifetime`, and post-authentication per-client token issuance budgets. | A soft-delete flag or pre-auth IP rate limit. |
-| Signing key ring | `KeyRing`, `KeyStatus`, `ActiveSigningKey` | Pure monotonic key-lifecycle tracker enforcing `Active -> VerifyOnly -> Retired` transitions and retention floors across classical and `ML-DSA` keys. | A transactional aggregate with competing writers. |
-| Administrative token verifier | `AdminTokenHash` | Domain-typed SHA-256 digest for isolated `[admin]` Bearer authentication, compile-time distinct from `ClientSecretHash`. | A plaintext token or OAuth client secret hash. |
+- **Who requested it?** `ClientIdentifier` distinguishes a registered `ClientId` from a dynamic `ClientMetadataUrl`. Administration manages registered clients. A Client ID Metadata Document (CIMD) supplies metadata for a URL identifier under local policy.
+- **What can it authorize?** `GrantedPermissions` requires scopes, structured `authorization_details`, or both. A scope names a permission such as `calendar:read`. An authorization detail can narrow that permission to a particular action or resource.
+- **Where can the client use it?** `Audience` identifies the target resources of an access token. An ID token identifies the relying party in `aud`.
+- **Who can present it?** A sender-bound access token carries one `ConfirmationClaim`. [Demonstrating Proof of Possession (DPoP)](../how-to/verify-dpop-requests.md) binds it to a proof key (`cnf.jkt`). Mutual TLS binds it to a client certificate (`cnf.x5t#S256`).
+
+Client authentication and token binding answer separate questions. After a client proves possession of a certificate key, the TLS adapter supplies a [`PresentedClientCert`](../../crates/carozo/src/mtls.rs). Its thumbprint identifies the certificate for token binding. Its `CertTrust` records which authorities verified the chain, if any. This keeps [SPIFFE workload identities](../how-to/integrate-spire.md) separate from general certificate trust.
+
+In a delegated exchange, `ActorChain` preserves previous actors and adds the new actor at the outermost level. `DelegationPolicy` limits the permitted subject issuers, targets, and depth. An Identity Assertion Authorization Grant (ID-JAG) target further constrains the issuer, resources, and scopes for a cross-issuer authorization grant. See [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md).
 
 ### Closed Authentication Strength Mapping
 
-Per [ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md) and [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md), every authenticated session, consent-step parked request, interactive grant, OpenID Connect ID token, and interactive `at+jwt` access token carries one closed `AuthStrength` combination:
+[`AuthStrength`](../../crates/carozo/src/mfa.rs) pairs the authentication context class reference (`acr`) with the methods used (`amr`). The levels are local to Persica. Level 1 means `urn:carozo:acr:1` and level 2 means `urn:carozo:acr:2`.
 
-| Authentication factor combination | `AuthStrength` constructor | `acr` claim | `amr` claim |
-| --- | --- | --- | --- |
-| Password only | `AuthStrength::password_only` | `urn:carozo:acr:1` | `["pwd"]` |
-| Password and RFC 6238 TOTP code | `AuthStrength::password_and_totp` | `urn:carozo:acr:2` | `["pwd", "otp", "mfa"]` |
-| Password and single-use recovery code | `AuthStrength::password_and_recovery_code` | `urn:carozo:acr:2` | `["pwd", "mfa"]` |
-| User-verified resident WebAuthn passkey | `AuthStrength::passkey_user_verified` | `urn:carozo:acr:2` | `["pop", "user", "mfa"]` |
-| Presence-only WebAuthn passkey | `AuthStrength::passkey_presence_only` | `urn:carozo:acr:1` | `["pop", "user"]` |
+| Sign-in method | Level | `amr` |
+| --- | --- | --- |
+| Password | 1 | `["pwd"]` |
+| Password and time-based one-time password (TOTP) | 2 | `["pwd", "otp", "mfa"]` |
+| Password and recovery code | 2 | `["pwd", "mfa"]` |
+| Passkey with user presence | 1 | `["pop", "user"]` |
+| Passkey with user verification | 2 | `["pop", "user", "mfa"]` |
 
-A verified passkey assertion proves possession of a key (`pop`) and reports user presence (`user`). It does not establish where the authenticator stores the key. Persica counts the signed user verification flag as an additional factor under [WebAuthn Level 2 section 6.2.3](https://www.w3.org/TR/webauthn-2/#sctn-authentication-factor-capability). These assurance levels are local to Persica.
+A passkey assertion proves possession (`pop`) and reports user presence (`user`). Persica uses the signed user verification flag to distinguish the two levels. Enrollment alone tells you neither the level of a later sign-in nor where the authenticator stores its key.
 
-The first-party token verifiers accept both claims together or neither. When present, the pair must match one row, with each method listed once in any order. The browser sample requires both claims.
+Sessions, parked consent requests, and interactive grants carry the strength of the sign-in. Persica includes the pair in interactive access tokens and ID tokens. The [first-party token verifiers](../../crates/carozo/src/jwt/first_party.rs) accept both claims together or neither. When present, each method must occur once, in any order, and the pair must match a row. The [browser example](../../examples/browser-client/README.md) requires both.
+
+## Bounded Contexts and Context Map
+
+**Identity** establishes who signed in, when, and how. It owns principals, credentials, enrolled factors, attempt windows, ceremony challenges, and browser sessions. A **session** lets the same principal return to the issuer and approve several requests. A **parked request** holds one short-lived authorization request awaiting sign-in or consent.
+
+**Authorization** determines what a client may do. It owns client and trusted issuer policies, permissions, grants, token issuance, and revocation. A **pushed authorization request** (PAR) lets a client lodge its request before sending the browser to the issuer. Its single-use handle is bound to the client.
+
+**Consent connects the two contexts.** On approval, authorization uses the principal ID, authentication time, and strength from the parked request. Ending the browser session and revoking a grant are separate operations. See [System Architecture](architecture.md) for the request path.
 
 ## Aggregates, Lifecycles, and Invariants
 
-An aggregate is a transactional consistency boundary. One port method executes one atomic transition on one aggregate, and the stated invariant holds when that transition commits.
-
-| Aggregate | Context | Core invariant | Implemented transitions |
-| --- | --- | --- | --- |
-| `Grant` | Authorization | Codes redeem and refresh tokens rotate at most once; replay revokes the grant atomically. Bulk client or principal revocation clears active grants atomically, replay `jti` digests accept at most once, all tokens store as SHA-256 digests, and grant kind, subject, sender binding, actor chain, permissions, and assurance stay immutable. | `create`, `redeem`, `issue`, `issue_client_token`, `rotate`, `resolve`, `revoke`, `revoke_by_client`, `revoke_by_principal`, `consume_replay_jti` |
-| `ParkedRequest`, `Session`, `PendingChallenge`, and `PushedAuthorization` | Identity | Parked handles, ceremony challenges, and PAR handles are single-use and persist only as hashes. `Sessions::admit` enforces `required_acr` atomically without creating a session when unmet, and session expiry advances monotonically. | `park`, `parked_sign_in_requirements`, `parked_consent`, `lookup`, `admit`, `consume`, `touch`, `destroy`, `destroy_by_principal`, `store_challenge`, `consume_challenge`, `store_par`, `consume_par` |
-| `AttemptWindow` | Identity | Increment and lockout evaluation execute atomically before `PrincipalLookup` across password, TOTP, and passkey failures so concurrent guesses cannot bypass the cap; cooldown `locked_until` outlives the counting window when configured. | `attempt`, `clear` |
-| `Client` | Authorization | Registered `ClientId` is unique and compile-time distinct from `ClientMetadataUrl`. `Client::build` enforces exact redirects, mutually exclusive auth methods, exclusive `TokenBindingPolicy`, bounded JWKS (`1` to `8` public keys), `DelegationPolicy`, and bounded `authorization_details_types`. | `find`, `resolve`, `register`, `put`, `update_client_jwks`, `set_status`, `delete`, bounded `list` |
-| `TrustedIssuer` | Authorization | Both `TrustedIssuerId` and exact `https://` `ExternalIssuerUrl` are unique. `TrustedIssuer::build` enforces exclusive `JwksUri` or static keys, verify-only algorithm allowlists, authorized grants, linear subject matchers, and bounded `max_token_age`. | `find_by_issuer`, `find_by_id`, `register`, `put`, `delete`, bounded `list` |
-| `Principal`, `CredentialVerifier`, `TotpFactor`, and `PasskeyCredential` | Identity | `PrincipalId` and `PrincipalName` are unique and verifiers stay within Argon2id bounds. `put` preserves enrolled factors and omitted passwords; TOTP steps and non-zero passkey `sign_count` values advance strictly monotonically; recovery codes consume once. | `resolve`, `find`, `verifier`, `register`, `put`, `delete`, bounded `list`, plus TOTP and passkey store methods |
+An **aggregate** groups state that must remain consistent after each change. For each atomic transition, define one port method that checks the preconditions and commits the change. A use case can call several methods. If a later call fails, earlier commits can still be visible.
 
 ### Aggregate State Lifecycles
 
-For authorization-code grants, the `Grant` aggregate governs code redemption, rotating refresh families, and replay-triggered revocation through one atomic state machine:
+Consider two tabs submitting the same sign-in form. The browser has one parked request. At most one tab can advance it to consent.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Open : Grants.create (CodeHash and CodeBinding)
-    Open --> Redeemed : Grants.redeem (single-use)
-    Redeemed --> ActiveFamily : Grants.issue (PKCE S256 verified)
-    Redeemed --> Revoked : Code replay triggers Grants.revoke
-    ActiveFamily --> ActiveFamily : Grants.rotate (generation g to g + 1)
-    ActiveFamily --> Revoked : Grants.revoke, code replay, or refresh replay
-    Revoked --> [*]
-```
+1. [`submit`](../../crates/carozo/src/signin.rs) counts the attempt against the submitted name before looking up the principal. For an unknown name, it uses a dummy verifier. If the principal has a TOTP factor, the core checks the submitted TOTP or recovery code before verifying the password.
+2. With matching credentials, `Sessions::admit` checks the parked request and its required strength. An expired or used handle returns `Retrieved::Unknown`. Insufficient strength consumes the handle and returns `Retrieved::InsufficientAcr` without creating a session.
+3. On success, the **same admission operation** consumes the sign-in handle, creates the session, and parks the consent request under a fresh handle. For a second factor, `submit` then consumes the TOTP step or recovery code separately. If that fails, it attempts to remove the new session and consent request.
+4. [`inspect_consent`](../../crates/carozo/src/authorize/consent.rs) reads the consent request without consuming it. A valid consent submission consumes the handle once. Before creating a grant, `decide` checks the current client policy again.
 
-The state transitions below match the implemented behavior across all aggregates in `crates/carozo/src/`:
-
-| Aggregate | State transition | Triggering port method | Failure or terminal state |
-| --- | --- | --- | --- |
-| `ParkedRequest` | `Absent` -> `AwaitingSignIn` | `Sessions::park` (no live session) | Expires after `parked_request_lifetime_seconds` |
-| `ParkedRequest` | `Absent` -> `AwaitingConsent { subject, auth }` | `Sessions::park` (resumed live session) | Expires after `parked_request_lifetime_seconds` |
-| `ParkedRequest` | `AwaitingSignIn` -> `AwaitingConsent { subject, auth }` + `Session::Live` | `Sessions::admit` (rotates handle atomically after checking `required_acr`) | `Retrieved::InsufficientAcr` consumes handle with no session; `Retrieved::Unknown` if expired or used |
-| `ParkedRequest` | `AwaitingConsent { subject, auth }` -> `Consumed` | `Sessions::consume` (consent `approve` or `deny`) | Second submit returns `Retrieved::Unknown` |
-| `PendingChallenge` | `Absent` -> `Live` -> `Consumed` | `ChallengeStore::store_challenge`, then `consume_challenge` | `Creation::Duplicate` on collision; `None` if expired or consumed |
-| `Grant` | `Absent` -> `Open` (with `CodeHash` + `CodeBinding`) | `Grants::create` | `Creation::Duplicate` on code hash or ID collision |
-| `Grant` | `Open` -> `Redeemed` | `Grants::redeem` | Winner receives `Redemption::Open(Grant)`; loser receives `Redemption::Consumed(GrantId)` and revokes |
-| `Grant` | `Redeemed` -> `ActiveFamily` | `Grants::issue` (after PKCE succeeds) | Records generation-0 refresh digest and initial access `jti` digest atomically |
-| `Grant` | `ActiveFamily(g)` -> `ActiveFamily(g + 1)` | `Grants::rotate` | Single-use CAS; replay revokes the grant in the same transaction and returns `Rotation::Replayed(GrantId)` |
-| `Grant` | `ActiveFamily` -> `Revoked` | `Grants::revoke`, `revoke_by_client`, or `revoke_by_principal` | Idempotent; subsequent `resolve` and `rotate` report inactive or unknown immediately |
-| `Client` | `Active` <-> `Suspended` -> `Deleted` | `ClientAdmin::set_status` or `delete` (paired with `Grants::revoke_by_client`) | `Unknown` if absent; suspended, expired, and deleted clients fail closed everywhere |
-| `TrustedIssuer` | `Absent` -> `Enabled` <-> `Disabled` -> `Deleted` | `TrustedIssuerAdmin::{register, put, delete}` | Duplicate or URL conflict fails closed; disabled issuers refuse all external assertions |
-| `Principal` | `Absent` -> `Active` -> `Deleted` | `PrincipalAdmin::{register, put, delete}` (`delete` cascades factors, sessions, and grants) | Duplicate or name conflict fails closed; `Deletion::Unknown` if absent |
-| `Session` | `Live` -> `Live (extended)` -> `Destroyed` | `Sessions::touch`, `destroy`, or `destroy_by_principal` | `Recognized::Unknown` if expired or destroyed; bulk destroy removes all principal sessions atomically |
-| `AttemptWindow` | `Permitted` -> `Exhausted { until }` | `AttemptLimiter::attempt` (`max_attempts` in `window`, locked for `lockout_duration`) | `AttemptLimiter::clear` on sign-in success, admin unlock, or cooldown expiry |
-| `TotpFactor` | `Absent` -> `Enrolled` -> `StepAdvanced(step)` -> `Deleted` | `TotpStore::{set_totp, consume_totp_step, delete_totp}` | `TotpStepOutcome::Replayed` on equal or older step; `delete_totp` removes factor and recovery codes atomically |
-| `RecoveryCodeHash` | `Unused` -> `Consumed` | `TotpStore::has_recovery_code`, then `consume_recovery_code` after password match | `RecoveryCodeOutcome::Unknown` on replay or concurrent loss |
-| `PasskeyCredential` | `Absent` -> `Enrolled` -> `SignCountUpdated(n)` -> `Deleted` | `PasskeyStore::{register_passkey, update_passkey_sign_count, delete_passkey}` | `Creation::Duplicate` on collision; `SignCountOutcome::Cloned` refuses non-increasing counters |
+The other single-use checks each protect their own state. `TotpStore` accepts a step only if it advances the last used step. A recovery code digest can be consumed once. `ChallengeStore` consumes each live ceremony challenge at most once. `PasskeyStore` requires the signature counter to advance unless both values are zero, which allows authenticators without a counter.
 
 ### Why Grant Is One Aggregate
 
-Modeling authorization codes, refresh families, and issued tokens as separate stores splits one consistency boundary into multiple calls, creating a crash window between consuming a code and opening its grant and pushing transaction coordination into the adapter. Keeping `Grant` as one aggregate establishes the core design rule: **one port method per atomic state transition of one aggregate**, which eliminates transaction handles from port signatures and gives code replay explicit domain meaning (`Redemption::Consumed(GrantId)`).
+A client can receive a new access token while another request tries to reuse an old code or refresh token. The code, issued token records, and any refresh token family must agree on whether their grant is still active.
+
+- **Creation** binds the grant and the authorization code digest together in `Grants::create`.
+- **Redemption** lets one `Grants::redeem` caller consume an open code. The [token use case](../../crates/carozo/src/token/mod.rs) then checks the client, redirect, expiry, PKCE verifier, and requested permissions. A failed check leaves the code consumed.
+- **Issuance** records the access token ID digest and optional refresh token digest together in `Grants::issue`. The grant must still be eligible. Noninteractive issuance uses `Grants::issue_client_token` to store the grant and one access token digest together, without a code or refresh family.
+- **Rotation** checks the client, any sender binding, expiry, and requested permissions. On success, `Grants::rotate` marks the presented refresh token as used and records both successor digests atomically. The new refresh token keeps the family's original expiry.
+
+**Code replay** and **refresh replay** have different commit boundaries. If `redeem` returns `Redemption::Consumed`, the token use case calls `Grants::revoke` separately. If `Grants::rotate` detects a reused refresh token, it revokes the grant **inside the rotation** and returns `Rotation::Replayed`. A concurrent caller can win the rotation and still find its successor token inactive after replay.
+
+Revocation changes the state that Persica can check through `Grants::resolve`. An offline verifier checking only the signed token cannot observe this change. See the [grant conformance tests](../../crates/persica-testkit/src/conformance/grants.rs) for concurrent outcomes.
+
+### Principal Deletion
+
+A principal has a unique ID and sign-in name. Creation commits the identity and initial verifier together. A replacement preserves the enrolled factors and keeps the existing verifier when the caller omits it.
+
+[`delete_principal`](../../crates/carozo/src/admin.rs) makes three independent changes in order.
+
+1. `PrincipalAdmin::delete` removes the identity, credential verifier, and enrolled factors together.
+2. `Sessions::destroy_by_principal` destroys sessions for that ID.
+3. `Grants::revoke_by_principal` revokes active grants whose subject is that principal, including delegated grants with a principal subject.
+
+Suppose the session store fails after step 1. The caller receives a fault. Steps 2 and 3 still need to run. Retrying the same deletion runs both cleanup steps even if step 1 returns `Deletion::Unknown`. Only a completed call that observed `Deletion::Deleted` returns `AdminPrincipalDeleted`. A successful retry can therefore return an empty trail.
+
+### Client Suspension
+
+`ClientStatus` has two values, `Active` and `Suspended`. Expiry is a separate time check. Deletion removes the registration.
+
+[`set_client_status`](../../crates/carozo/src/admin.rs) first commits the status through `ClientAdmin::set_status`. For an existing client, suspension then calls `Grants::revoke_by_client`. If revocation fails, the suspension remains in place. Repeating the suspension repeats the revocation. Reactivation leaves revoked grants inactive.
+
+A `put_client` that writes a suspended registration follows the same order. A status update for an unknown client skips revocation. `delete_client` always attempts revocation after a successful delete call, including `Deletion::Unknown`, so a retry can clear remaining grants.
+
+### Signing Key Publication
+
+[`KeyRing`](../../crates/carozo/src/key.rs) tracks public keys and timestamps. The four `KeyStatus` variants distinguish publication from permission to sign.
+
+- `Staged` publishes a key before it signs anything. A staged key can also retire unused.
+- `Active` selects a signer. The pure ring requires at least one active key and allows at most one per algorithm. An active key cannot retire directly.
+- `VerifyOnly` keeps a previous signer visible for verification. The earliest retirement time is the deactivation instant plus the supplied maximum token lifetime.
+- `Retired` excludes the key from the published set. The ring rejects attempts to promote it or stage its ID again.
+
+The pure ring can promote a verification-only key. The [PostgreSQL publication](../../crates/persica-server/src/postgres/keys.rs) enforces a stricter [lifecycle](architecture.md#key-management-model). It selects exactly one active signer across all algorithms. The first publication stages the secondary keys. Later promotions require a staged replacement. The previous signer becomes verification-only and cannot resume signing. The primary uses its clock and the greatest recorded lifetime to set the retirement deadline. Retired IDs stay reserved.
+
+**Competing publishers use compare-and-swap.** Suppose two replicas read key revision 7. The first writer locks the issuer row, verifies revision 7, and commits the new ring and revision 8 together. The second writer still expects 7 and receives `KeySyncError::Conflict`. It must reread the publication and reassess the change. See [ADR 0017](../adr/0017-coordinate-signing-and-discovery-through-postgresql.md) and [signing key rotation](../how-to/rotate-signing-keys.md).
 
 ### Structures That Are Not Aggregates
 
-`SigningKey` is not an aggregate because key retirement is monotonic over time with no competing transactional writers. Server configuration is a startup value rather than a transactional aggregate.
+A timestamp, a parsed policy, or the selected `ActiveSigningKey` carries information into a decision. A request can hold a snapshot of these values while a later request sees a new publication. See [state and reloads](../reference/state-and-reloads.md) for what each replica reads.
 
 ## Domain Security Events
 
-The core returns security facts as closed `AuditEvent` values inside `Decision<T>.audit` (`crates/carozo/src/audit/`). Every variant maps bijectively to its snake-case `AuditEventKind`, carries only resolved domain identifiers or closed enums, and **never** holds raw attacker-supplied strings, passwords, handles, or tokens.
+Some read operations return data directly. For example, `list_principals` returns `Result<Vec<Principal>, Fault>`. For a use case that returns `Result<Decision<T>, Fault>`, read the outer result first.
 
-| Driving port | Primary `AuditEvent` variants | Carried domain fields |
-| --- | --- | --- |
-| `discover` | `KeySetPublished` | `keys: Vec<KeyId>` |
-| `par::push` and `authorize::begin` | `ParRequestPushed`, `ParRequestConsumed`, `ParRequestRefused`, `AuthorizationRequestReceived`, `ClientRefused`, `RedirectRefused`, `ScopeRefused`, `AuthorizationDetailsRefused`, `StepUpUnmet`, `SessionResumed` (plus CIMD, client auth, and DPoP events) | Resolved `ClientIdentifier`, `ClientMetadataUrl`, `CimdRejectionReason`, `Acr`, or `PrincipalId` (zero fields on refusal or DPoP denials) |
-| `signin::submit` | `SigninSucceeded`, `SigninRefused`, `StepUpUnmet`, `TotpVerified`, `TotpRefused`, `TotpReplayed`, `RecoveryCodeUsed`, `AttemptLimited`, `CredentialCheckBusy`, `ParkedRequestUnknown`, `ParkedRequestWrongStep` | `PrincipalId`, `ClientIdentifier`, `Acr`, `RefusalReason`, `until`, `retry_after`, or `ParkedStep` |
-| `authorize::decide` | `ConsentGranted`, `ConsentDenied`, `ClientMetadataResolved`, `ClientMetadataRejected`, `ParkedRequestUnknown`, `ParkedRequestWrongStep` | Resolved `ClientIdentifier`, `ClientMetadataUrl`, `CimdRejectionReason`, `PrincipalId`, or `ParkedStep` |
-| `token::exchange` and `client_credentials` | `CodeRedeemed`, `CodeReplayed`, `ClientMismatch`, `RedirectMismatch`, `CodeExpired`, `VerifierMissing`, `VerifierMismatch`, `RefreshTokenRotated`, `RefreshTokenReplayed`, `RefreshTokenExpired`, `ScopeExceeded`, `GrantRevoked`, `TokenIssued`, `IdTokenIssued`, `ClientCredentialsIssued`, `ClientRateLimited` | Stored `GrantId`, `ClientIdentifier`, `RevocationReason`, plus shared client auth, CIMD, and DPoP denial fields |
-| `token_exchange` and `jwt_bearer` | `TokenExchanged`, `IdJagIssued`, `IdJagExchanged`, `JwtBearerIssued`, `ExternalAssertionRejected`, `AuthorizationDetailsRefused`, `ClientExpiredRejected`, `ClientRateLimited` | `GrantId`, `ClientIdentifier`, `ExternalIssuerUrl`, optional `TrustedIssuerId`, bounded `actor_depth`, plus client auth and DPoP fields |
-| `revoke::revoke` and `introspect::introspect` | `TokenRevoked`, `GrantRevoked`, `RevocationClientMismatch`, `TokenIntrospected` (plus client auth, mTLS, expiry, and CIMD events) | `GrantId`, `ClientIdentifier`, `TokenKind`, `RevocationReason`, or boolean `active` verdict |
-| `userinfo` and `logout` | `UserinfoServed`, `UserinfoDenied`, `MtlsClientAuthFailed`, `DpopProofRejected`, `DpopProofReplayed`, `DpopNonceRequired`, `SessionEnded`, `LogoutRefused` | Authenticated `PrincipalId` and `ClientIdentifier` (zero fields on denial events) |
-| `totp` and `webauthn` ceremonies | `TotpEnrolled`, `TotpRefused`, `PasskeyEnrolled`, `PasskeyVerified`, `PasskeyRefused`, `PasskeyCloned`, `StepUpUnmet`, `AttemptLimited`, `ParkedRequestUnknown`, `ParkedRequestWrongStep` | `PrincipalId`, `ClientIdentifier`, `Acr`, `until`, or `ParkedStep` (zero fields on `PasskeyRefused`) |
-| `admin` entities (`clients`, `trusted_issuers`, `principals`) | `AdminClientRegistered`, `AdminClientUpdated`, `AdminClientJwksUpdated`, `ClientStatusChanged`, `AdminClientDeleted`, `TrustedIssuerRegistered`, `TrustedIssuerUpdated`, `TrustedIssuerDeleted`, `AdminPrincipalRegistered`, `AdminPrincipalUpdated`, `AdminPrincipalDeleted`, `TotpDeleted`, `PasskeyDeleted` | Registered `ClientId`, `ClientStatus`, `revoked_grants`, `TrustedIssuerId`, or `PrincipalId` |
-| `admin` operations and server guards | `RateLimited`, `AdminAuthFailed`, `AdminLockoutCleared`, `AdminKeyStaged`, `AdminKeyPromoted`, `AdminKeyRetired`, `AdminTlsCertificateReloaded`, `AdminTokenVerifierReloaded`, `MtlsTrustBundlesReloaded` | Closed `RateLimitSurface` or `KeyId` (zero fields on auth, lockout, TLS, token, and mTLS reload events) |
+- `Err(Fault::Unavailable(_))` means a required capability failed. `Err(Fault::Invariant(_))` signals an internal defect. Neither carries a decision. Keep diagnostics internal and use a server error response.
+- `Ok(decision)` carries an [`Outcome<T>`](../../crates/carozo/src/outcome.rs) and an ordered [`AuditTrail`](../../crates/carozo/src/audit/mod.rs). Handle the trail even on refusal. `Outcome::Denied` carries a protocol error code. `Outcome::Granted(value)` carries an operation-specific answer.
 
-Every `AuditEvent` variant maps bijectively to the closed `AuditEventKind` enum so audit query filters and Prometheus counters remain bounded. `SigninRefused` carries a closed `RefusalReason` enum, and `GrantRevoked` carries a closed `RevocationReason` enum (`code_replayed`, `refresh_token_replayed`, and `client_revocation`). The operator audit stream records the exact check that failed while the browser receives one uniform refusal page, preventing credential and account oracles.
+**Inspect the value before granting access.** A wrong password can produce `Outcome::Granted(SigninOutcome::Refused)`. The browser receives the same refusal for an unknown account. Internally, `SigninRefused` carries the reason. Even `SigninOutcome::Consent` means the principal can now decide whether to approve the request.
+
+Use [`AuditEvent`](../../crates/carozo/src/audit/event.rs) for typed facts and `AuditEventKind` for filtering. Keep submitted passwords, handles, and tokens out of events. [The audit trail contract](ports-and-adapters.md#the-audit-trail-contract) explains how the server records the trail and handles persistence failures.
 
 ## Wire-to-Domain Representation Boundary
 
-Wire inputs deserve strict parsing, not parallel data-transfer hierarchies. **Introduce a distinct domain type only where meaning or invariants change.**
+Convert an input when the domain needs a stronger guarantee or a different comparison rule.
 
-| Wire input | Domain type decision |
-| --- | --- |
-| `aud` (string or array) | `Audience` parsed, normalized set. Meaning changes from JSON syntax to an authorization set. |
-| `redirect_uri` (text) | `Redirect` validated exclusively through `RegisteredRedirects::matches` (or `Redirect::parse_stored` for durable state). |
-| `exp` / `iat` (whole seconds) | `Timestamp` in Unix milliseconds with one `NumericDate` conversion pair (`to_numeric_date` / `from_numeric_date`). |
-| `scope` (space-delimited text) | `Scope` parsed set with canonical serialization. |
-| `client_id` (validated text or HTTPS URL) | `ClientIdentifier` (`Registered(ClientId)` or `MetadataUrl(ClientMetadataUrl)`) validated once at protocol entry; administrative surfaces accept `ClientId` strictly. |
-| `authorization_details` (JSON array) | `AuthorizationDetails` parsed with unique-key, byte, item, depth, and extension-key bounds and validated against client `authorization_details_types` and `audience`. |
-| `acr_values` (space-delimited text) | `AcrValues` parsed linearly (`<= 8` visible-ASCII tokens, `<= 512` bytes) and resolved strictly against closed `Acr`. |
+- **Names and identifiers** have different roles. The sign-in form calls its field `username`. Parse it as `PrincipalName` and resolve it to a principal. Use `PrincipalId` to identify that principal across a rename.
+- **Redirects** require byte-for-byte matching against registered values. Only native HTTP loopback redirects can vary by port. Keep the matched [`Redirect`](../../crates/carozo/src/redirect.rs) for the exchange. Reconstruct persisted redirects through `Redirect::parse_stored`.
+- **Permission and audience sets** have their own parsers. `Scope` preserves case. `Audience` normalizes resource URIs. `AuthorizationDetails` validates the bounded JSON structure. Check the parsed values against client policy before approval.
+- **Time** uses Unix milliseconds in `Timestamp`. Convert whole-second token claims at the boundary with [`from_numeric_date` and `to_numeric_date`](../../crates/carozo/src/time.rs).
+- **Authentication requirements** arrive as an ordered `acr_values` list. `AcrValues::resolve_supported` selects the first supported level. Admission compares it with the [actual strength](#closed-authentication-strength-mapping).
 
-Three mandatory rules apply at this boundary: never normalize security-critical strings such as `redirect_uri` during conversion, keep the wire parsing module thin with no protocol decisions, and never create symmetric application-layer DTOs that only copy fields.
+Use bounded linear parsing for untrusted input. Escape HTML in the rendering adapter so a valid domain value stays valid in every other context.
 
 ## Rejected Domain Modeling Patterns
 
-Each pattern below is rejected because it increases complexity or weakens security invariants in this codebase.
+A generic `Repository<T>` with separate reads and writes cannot express the single-use rule for refresh rotation. A caller-managed transaction would also require every caller to know which checks and writes belong together. Keep those guarantees in the operation contract.
 
-| Pattern | Reason for rejection |
-| --- | --- |
-| Repository per aggregate or generic `Repository<T>` | Hides conditional writes and row locks, silently pushing invariants out of the core into adapters. |
-| Separate domain services layer | Protocol driving ports already orchestrate cross-entity workflows; a second layer would only forward calls. |
-| CQRS | Read and write shapes are identical small domain values; separating them adds synchronization overhead without benefit. |
-| Event sourcing | An append-only audit stream emitted from `Decision.audit` provides operational auditability at a fraction of the complexity. |
-| Specification objects | Two predicates are two functions; object wrappers add ceremony without reuse. |
-| Unit of work | Each port method is the transaction boundary; a second abstraction competes with it. |
-| Newtype around every string | A newtype earns its place only when two values sharing a representation must never be interchangeable. |
+Likewise, an audit log cannot reconstruct every committed change. Principal deletion shows why a write can commit before an event reaches the caller. Read current state through the appropriate lookup capability.
 
 ## Port Contract Implications
 
-Keeping each aggregate transition atomic inside one port method, persisting trails through an append-only `AuditSink`, and isolating memory-hard password verification behind a bounded capability separates use-case orchestration from storage and cryptography adapters. [Ports and Adapters](ports-and-adapters.md) defines the interface rules, the driving capability contexts, and the complete driven port catalogue.
+Start a design review with the durable fact that must survive a race or a retry. Identify the method that preserves it. Then apply the [three tests for a port](ports-and-adapters.md#when-a-port-exists) and check the [threat model](threat-model.md) for the trust boundary.
