@@ -1,31 +1,26 @@
 # Changelog
 
-All notable changes to Persica and Carozo are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Persica uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+**Persica 0.1.0 is for evaluation only.** Review [client compatibility](docs/reference/conformance-profile.md) and the [security policy](SECURITY.md) before trying the server. Persica has no OpenID certification or independent audit. Some [load measurements](docs/reference/benchmarks.md) exceeded the latency targets.
+
 ### Added
 
-- Pure sans-IO `carozo` protocol core implementing OAuth 2.1 authorization code flow with mandatory PKCE `S256`, case-sensitive scopes, and OpenID Connect sign-in over GET or form POST.
-- Signed ID tokens, `/oauth2/userinfo`, RP-Initiated Logout, token revocation, token introspection, and single-use refresh token rotation with atomic replay revocation.
-- Pushed Authorization Requests (PAR), DPoP sender-constrained tokens (`cnf.jkt`), `private_key_jwt`, and RFC 10070 client assertion authentication.
-- WebAuthn resident passkeys with bounded linear CBOR and COSE decoding, RFC 6238 TOTP with recovery codes, and sign-in lockout protection. Passkey claims identify key possession and user presence without assuming hardware protection.
-- Minimal server-rendered end-user login, multi-factor authentication, consent, and logout HTML views with strict Content Security Policy headers.
-- Pure-Rust `ES256`, `ES384`, `Ed25519`, and FIPS 204 `ML-DSA` token signing in `carozo-crypto` with coordinated signing-key rotation and discovery across PostgreSQL replicas.
-- Pure-Rust TLS 1.3 `CryptoProvider` in `persica-tls` with RFC 10024 hybrid post-quantum key exchange (`X25519MLKEM768` and `SecP384r1MLKEM1024`).
-- Built-in pure-Rust ACME `TLS-ALPN-01` certificate provisioning and ARI renewal alongside `files` and `internal` TLS modes.
-- Dedicated RFC 8705 mutual TLS listener with SPIFFE trust-domain isolation, certificate-bound tokens (`cnf.x5t#S256`), and live trust-bundle reload.
-- Secretless workload federation with RFC 7523 `jwt-bearer`, delegation-only RFC 8693 `token-exchange`, RFC 8707 `resource` indicators, and per-client quotas.
-- MCP and enterprise agent authorization with opt-in CIMD, RFC 9396 `authorization_details`, RFC 9470 step-up authentication, and two-leg ID-JAG federation.
-- Isolated headless administrative REST and optional unary gRPC endpoints, offline CLI provisioning, and declarative `persica reconcile` with opt-in pruning for explicitly managed collections.
-- PostgreSQL 18 persistence with atomic migrations, ordered audit appends, writable database checks, Prometheus metrics, and zero-SDK OpenTelemetry OTLP trace export.
-- Shared `persica-testkit` async conformance suites, regression cases, randomized property tests, pure-Rust `cargo xtask` gates, Compose and Kubernetes deployments, a local HTTP/2 health probe, and Nix packaging.
+- [Browser sign-in](docs/tutorials/first-sign-in.md) with authorization codes, PKCE, and OpenID Connect ID tokens. Users can approve access, sign in with a passkey, add a one-time password, and end a session.
+- [Service access](docs/how-to/configure-services-par-and-dpop.md) with signed client assertions, proof-bound tokens, and certificate authentication. Web clients can [push authorization requests](docs/how-to/push-authorization-requests.md) before redirecting the browser. Clients can [refresh eligible grants and check token status](docs/how-to/revoke-and-introspect-tokens.md).
+- [Workload federation](docs/how-to/federate-cloud-workloads.md) with trusted JWT issuers, SPIFFE identities, and delegated token exchange. The [MCP example](examples/mcp-agent-client/README.md) demonstrates tool permissions, stronger sign-in, and delegation across issuers.
+- [Headless administration](docs/reference/admin-api.md) through REST, optional gRPC, CLI provisioning, and declarative reconciliation. Operators can query audit records, collect Prometheus metrics, and export traces.
+- [PostgreSQL 18 storage](docs/how-to/deploy-with-postgresql.md) with explicit migrations, writable database checks, ordered audit writes, and coordinated signing and discovery across replicas. Deployment examples cover [Compose](deploy/compose/README.md) and [Kubernetes](docs/how-to/deploy-on-kubernetes.md).
+- [TLS certificate management](docs/how-to/manage-keys-and-tls.md) with operator-provided files, an internal CA, or automatic ACME renewal.
+- Rust libraries for [protocol decisions](crates/carozo/README.md) and [cryptographic operations](crates/carozo-crypto/README.md). The workspace includes [shared test suites](crates/persica-testkit/README.md) and [build verification commands](docs/how-to/verify-and-rollback.md).
 
 ### Security
 
-- Enforced `#![forbid(unsafe_code)]`, zero C or assembly dependencies, and bounded linear byte scanners with zero `regex` dependencies in default builds.
-- Enforced constant-time authentication parity across missing and invalid credentials, secret zeroization on drop, and a bounded Argon2id verification pool.
-- Enforced a startup loopback guard on cleartext PostgreSQL TCP connections, strict mode-`0600` secret file checks, and explicit CORS allowlists.
-- Isolated mutual TLS and administrative listeners from public browser traffic, and pinned outbound JWKS and CIMD fetches against SSRF.
+- Inbound HTTP requires HTTP/2 over TLS 1.3. The TLS provider prefers hybrid key exchange. The server separates public, mutual TLS, and administrative traffic.
+- The server signs tokens with ECDSA, Ed25519, or ML-DSA. It can verify external RSA signatures. It does not issue `RS256` ID tokens.
+- [Signing key rotation](docs/how-to/rotate-signing-keys.md) publishes a replacement before promotion and retains the previous public key for verification.
+- Single-use codes, rotating refresh tokens, sign-in limits, and bounded password checks protect interactive flows. The [threat model](docs/architecture/threat-model.md) explains the limits of these controls.
 
 [Unreleased]: https://github.com/oxcabe/persica
