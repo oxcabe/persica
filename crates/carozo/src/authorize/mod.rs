@@ -13,8 +13,8 @@
 //! decision because the audit trail records it, and because it decides whether
 //! the answer can reach the client through the redirect:
 //!
-//! 1. The wire parser decodes the query, refuses a repeated name, and treats a
-//!    parameter with no value as omitted (RFC 6749 section 3.1).
+//! 1. The wire parser decodes the parameters. Only `resource` can repeat.
+//!    A singleton without a value counts as omitted (RFC 6749 section 3.1).
 //! 2. `client_id` parses and resolves in the registry. A missing, malformed, or
 //!    unknown value is `invalid_request` and carries no redirect.
 //! 3. The request is recorded as received, against the registered client.
@@ -595,9 +595,73 @@ impl AuthorizeForm {
     }
 }
 
+/// Initial authorization parameters from a query or a form body.
+///
+/// Keep any invalid resource indicator with the parsed fields until the
+/// client and redirect checks determine where to send the refusal.
+pub struct AuthorizationRequest<'a> {
+    form: Form<'a>,
+    resource_error: Option<WireError>,
+}
+
+impl<'a> AuthorizationRequest<'a> {
+    /// Decode the bounded parameters once. Only `resource` can repeat.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error for malformed fields or duplicate singletons.
+    pub fn parse(input: &'a str) -> Result<Self, WireError> {
+        let (form, resource_error) = Form::parse_with_deferred_multi(input, &[RESOURCE_FIELD])?;
+        Ok(Self {
+            form,
+            resource_error,
+        })
+    }
+
+    /// Separate an initial request from a parked sign-in or consent form.
+    ///
+    /// # Security invariant
+    ///
+    /// Reserve interaction fields even when their values are empty. Reject
+    /// mixed input before looking up a client or consuming a parked request.
+    #[must_use]
+    pub fn classify_post(self) -> Option<AuthorizationPost<'a>> {
+        use crate::signin::{HANDLE_FIELD, PASSWORD_FIELD, TOTP_FIELD, USERNAME_FIELD};
+        // A deferred resource error still represents a client parameter.
+        let mut initial = self.resource_error.is_some();
+        let mut handle = false;
+        let mut credential = false;
+        let mut decision = false;
+        for (name, _) in self.form.pairs() {
+            match name {
+                HANDLE_FIELD => handle = true,
+                USERNAME_FIELD | PASSWORD_FIELD | TOTP_FIELD => credential = true,
+                DECISION_FIELD => decision = true,
+                _ => initial = true,
+            }
+        }
+        match (initial, handle, credential, decision) {
+            (true, false, false, false) => Some(AuthorizationPost::Initial(self)),
+            (false, true, true, false) => Some(AuthorizationPost::SignIn(self.form)),
+            (false, true, false, true) => Some(AuthorizationPost::Consent(self.form)),
+            _ => None,
+        }
+    }
+}
+
+/// Disjoint inputs accepted at the authorization endpoint.
+pub enum AuthorizationPost<'a> {
+    /// A client request that still requires registration and redirect checks.
+    Initial(AuthorizationRequest<'a>),
+    /// A credential form that still requires a matching browser correlator.
+    SignIn(Form<'a>),
+    /// A consent form that still requires a matching browser correlator.
+    Consent(Form<'a>),
+}
+
 /// Begins the authorization code flow for one request.
 ///
-/// The function reads the query component of an authorization request, resolves
+/// The function reads the encoded authorization parameters, resolves
 /// the client, matches the redirect value, validates the state, the response
 /// type, the proof key, and the scope. When the function resumes a session,
 /// it extends the session expiry, parks the request once at
@@ -767,13 +831,27 @@ pub async fn begin(
     query: &str,
     session: Option<SessionHash>,
 ) -> Result<Decision<AuthorizeOutcome>, Fault> {
-    let (form, deferred_resource_error) =
-        match Form::parse_with_deferred_multi(query, &[RESOURCE_FIELD]) {
-            Ok(parsed) => parsed,
-            // A malformed query names no client, so no event in the closed set
-            // describes it. The adapter records the refusal in its diagnostics.
-            Err(_) => return Ok(Decision::denied(INVALID_REQUEST, AuditTrail::empty())),
-        };
+    let Ok(request) = AuthorizationRequest::parse(query) else {
+        return Ok(Decision::denied(INVALID_REQUEST, AuditTrail::empty()));
+    };
+    begin_parsed(caps, request, session).await
+}
+
+/// Begin authorization with the same client, redirect, and policy checks as
+/// [`begin`] when the caller has already decoded the request.
+///
+/// # Errors
+///
+/// Returns a fault if a required capability fails.
+pub async fn begin_parsed(
+    caps: &AuthorizeCaps<'_>,
+    request: AuthorizationRequest<'_>,
+    session: Option<SessionHash>,
+) -> Result<Decision<AuthorizeOutcome>, Fault> {
+    let AuthorizationRequest {
+        form,
+        resource_error: deferred_resource_error,
+    } = request;
     let mut audit = AuditTrail::empty();
 
     if form.pairs().any(|(name, _)| name == REQUEST_URI_FIELD) {
@@ -957,7 +1035,7 @@ pub async fn begin(
 }
 
 /// Validated authorization request parameters shared between direct
-/// `GET /oauth2/authorize` requests and pushed `POST /oauth2/par` requests.
+/// authorization requests and pushed requests.
 pub(crate) struct ValidatedAuthParams {
     pub(crate) redirect: Redirect,
     pub(crate) permissions: GrantedPermissions,

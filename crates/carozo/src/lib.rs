@@ -37,7 +37,7 @@
 //! | `audience` | `Audience`, `AudienceError`, `ResourceUri` |
 //! | `audit` | `AuditEvent`, `AuditEventKind`, `AuditPage`, `AuditQuery`, `AuditQueryError`, `AuditRecord`, `AuditTrail`, `DEFAULT_AUDIT_QUERY_LIMIT`, `Decision`, `MAX_AUDIT_QUERY_LIMIT`, `RateLimitSurface`, `RefusalReason`, `RevocationReason` |
 //! | `authorization_details` | `AUTHORIZATION_DETAILS_FIELD`, `AuthorizationDetail`, `AuthorizationDetailType`, `AuthorizationDetails`, `AuthorizationDetailsError`, `BoundedJsonValue`, `BoundedJsonValueRef`, `EmptyAuthorizationError`, `GrantedPermissions`, `MAX_AUTHZ_DETAILS_BYTES`, `MAX_AUTHZ_DETAILS_ITEMS`, `MAX_EXTENSION_KEYS`, `MAX_FIELD_ITEMS`, `MAX_JSON_DEPTH`, `MAX_STRING_BYTES`, `MAX_TYPE_BYTES` |
-//! | `authorize` | `AuthorizationError`, `AuthorizeForm`, `AuthorizeOutcome`, `ConsentOutcome`, `ConsentPrompt`, `ConsentRedirect`, `DECISION_FIELD`, `begin`, `decide` |
+//! | `authorize` | `AuthorizationError`, `AuthorizationPost`, `AuthorizationRequest`, `AuthorizeForm`, `AuthorizeOutcome`, `ConsentOutcome`, `ConsentPrompt`, `ConsentRedirect`, `DECISION_FIELD`, `begin`, `begin_parsed`, `decide` |
 //! | `caps` | `AdminAuditCaps`, `AdminClientStatusCaps`, `AdminClientsCaps`, `AdminLockoutCaps`, `AdminPrincipalsCaps`, `AdminTrustedIssuersCaps`, `AuthorizeCaps`, `ClientAuthCaps`, `ConsentCaps`, `CoreTokenCaps`, `FederationCaps`, `LogoutCaps`, `MetadataCaps`, `ParCaps`, `SigninCaps`, `TokenCaps`, `TokenValidationCaps`, `TotpEnrollCaps`, `UserinfoCaps`, `WebAuthnAuthCaps`, `WebAuthnEnrollCaps` |
 //! | `cbor` | `CborError`, `CborValue`, `MAX_CBOR_BYTES`, `MAX_CBOR_DEPTH`, `MAX_CBOR_ITEMS`, `decode_cbor_exact`, `decode_cbor_prefix`, `encode_cbor` |
 //! | `cimd` | `CimdPolicy`, `MAX_CIMD_DOCUMENT_BYTES`, `parse_metadata_document` |
@@ -223,8 +223,9 @@ pub use authorization_details::{
     MAX_EXTENSION_KEYS, MAX_FIELD_ITEMS, MAX_JSON_DEPTH, MAX_STRING_BYTES, MAX_TYPE_BYTES,
 };
 pub use authorize::{
-    AuthorizationError, AuthorizeForm, AuthorizeOutcome, ConsentOutcome, ConsentPrompt,
-    ConsentRedirect, DECISION_FIELD, begin, decide, inspect_consent,
+    AuthorizationError, AuthorizationPost, AuthorizationRequest, AuthorizeForm, AuthorizeOutcome,
+    ConsentOutcome, ConsentPrompt, ConsentRedirect, DECISION_FIELD, begin, begin_parsed, decide,
+    inspect_consent,
 };
 pub use caps::{
     AdminAuditCaps, AdminClientStatusCaps, AdminClientsCaps, AdminLockoutCaps, AdminPrincipalsCaps,

@@ -268,7 +268,7 @@ fn run_oidc(
     let oidc_jwks: CoreJsonWebKeySet = serde_json::from_slice(jwks_resp.body())
         .map_err(|e| format!("openidconnect failed to parse JWKS: {e}"))?;
     report.assert_ok(
-        "openidconnect 4.1.0 parses 21-member discovery and JWKS",
+        "openidconnect parses discovery and JWKS",
         metadata.issuer().as_str() == endpoints.issuer && !oidc_jwks.keys().is_empty(),
         "metadata issuer or JWKS mismatch",
     )?;
@@ -947,14 +947,17 @@ fn complete_oidc_flow(
     }
     let query = form(&pairs);
 
-    let get_resp = wire::get(&format!("{}?{query}", endpoints.authorization), Some(trust))
-        .map_err(|e| e.to_string())?;
-    if get_resp.status() != 200 {
-        return Err(format!("GET authorize returned {}", get_resp.status()));
+    // Exercise a form start through consent and the independent ID token check.
+    let start = Request::new(Method::POST)
+        .with_header(CONTENT_TYPE, HeaderValue::from_static(FORM))
+        .with_body(query.into_bytes());
+    let initial =
+        wire::send(&endpoints.authorization, Some(trust), &start).map_err(|e| e.to_string())?;
+    if initial.status() != 200 {
+        return Err(format!("POST authorize returned {}", initial.status()));
     }
-    let handle = scan::hidden_field(get_resp.body(), "handle").ok_or("missing sign-in handle")?;
-    let correlator =
-        find_cookie(&get_resp, CORRELATOR_COOKIE).ok_or("missing correlator cookie")?;
+    let handle = scan::hidden_field(initial.body(), "handle").ok_or("missing sign-in handle")?;
+    let correlator = find_cookie(&initial, CORRELATOR_COOKIE).ok_or("missing correlator cookie")?;
 
     let signin_req = Request::new(Method::POST)
         .with_header(CONTENT_TYPE, HeaderValue::from_static(FORM))

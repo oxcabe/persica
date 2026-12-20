@@ -10,20 +10,19 @@
 //! # Security invariant
 //!
 //! Every value rendered into a page comes from a validated domain value and is
-//! HTML-escaped at the rendering boundary in [`crate::pages`]. Submissions
-//! require `Content-Type: application/x-www-form-urlencoded`, a single parse
-//! through [`Form::parse`], and an exact constant-time match between the
-//! submitted correlator field and the correlator cookie before the core runs.
+//! HTML-escaped at the rendering boundary in [`crate::pages`]. An initial POST
+//! follows the same checks as a GET. A sign-in or consent submission requires
+//! a constant-time match between the submitted handle and the correlator cookie.
 //! Every driving-port decision emits its [`carozo::AuditTrail`] through
 //! [`crate::diagnostics::persist_decision`]. Redirecting responses answer `303`
 //! using the matched registered redirect URI alone.
 
 use bytes::Bytes;
 use carozo::{
-    AuthorizationDetails, AuthorizeCaps, AuthorizeOutcome, ClientIdentifier, ClientState,
-    ConsentCaps, ConsentInspectCaps, ConsentOutcome, Endpoint, Entropy, ErrorCode, Form, Issuer,
-    Lifetime, Outcome, ParkedHandle, ProtocolError, Redirect, Scope, SigninCaps, SigninOutcome,
-    Timestamp, begin, decide, inspect_consent, submit,
+    AuthorizationDetails, AuthorizationPost, AuthorizationRequest, AuthorizeCaps, AuthorizeOutcome,
+    ClientIdentifier, ClientState, ConsentCaps, ConsentInspectCaps, ConsentOutcome, Endpoint,
+    Entropy, ErrorCode, Form, Issuer, Lifetime, Outcome, ParkedHandle, ProtocolError, Redirect,
+    Scope, SigninCaps, SigninOutcome, Timestamp, begin_parsed, decide, inspect_consent, submit,
 };
 use http::header::{HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE};
 use http::{HeaderMap, StatusCode};
@@ -64,31 +63,18 @@ const REFUSED: ErrorCode = ErrorCode::AccessDenied;
 /// cannot serve the request at this instant, which is what a fixed window does.
 const LIMITED: ErrorCode = ErrorCode::TemporarilyUnavailable;
 
-/// The field that tells the two submissions of this endpoint apart.
-///
-/// The consent page submits a decision and no credential, and the sign-in form
-/// submits a credential and no decision. A body that carries both or neither
-/// is refused so one submission can never be read as the other.
-const DECISION_FIELD: &str = carozo::DECISION_FIELD;
-
-/// The field that carries the name that a person types.
-const USERNAME_FIELD: &str = carozo::USERNAME_FIELD;
-
-/// The field that carries the password that a person types.
-const PASSWORD_FIELD: &str = carozo::PASSWORD_FIELD;
-
 /// One answer of the authorization endpoint.
 pub type Response = http::Response<Full<Bytes>>;
 
 /// Answers an authorization request that arrived in the query component.
 ///
 /// This function extracts an optional session digest from the session cookie,
-/// invokes [`carozo::begin`], emits the returned audit trail, and renders
+/// invokes [`carozo::begin_parsed`], emits the returned audit trail, and renders
 /// the sign-in form, resumed consent prompt, redirecting error, or error page.
 ///
 /// # Security invariant
 ///
-/// Session resumption runs inside [`carozo::begin`] rather than in this HTTP
+/// Session resumption runs inside [`carozo::begin_parsed`] rather than in this HTTP
 /// adapter. A malformed, unknown, or expired session cookie reaches the
 /// sign-in form, and a live session renders the consent prompt directly from
 /// the validated [`carozo::ConsentPrompt`] without reading request fields.
@@ -97,6 +83,19 @@ pub async fn serve_request(
     adapters: &Adapters,
     headers: &HeaderMap,
     query: &str,
+    now: Timestamp,
+) -> Response {
+    let Ok(request) = AuthorizationRequest::parse(query) else {
+        return invalid_request(endpoint);
+    };
+    initial_request(endpoint, adapters, headers, request, now).await
+}
+
+async fn initial_request(
+    endpoint: &EndpointConfig,
+    adapters: &Adapters,
+    headers: &HeaderMap,
+    request: AuthorizationRequest<'_>,
     now: Timestamp,
 ) -> Response {
     let policy = endpoint.policy();
@@ -112,7 +111,7 @@ pub async fn serve_request(
         entropy,
     };
     let session_hash = http_util::session_hash_from(headers);
-    let decision = match begin(&caps, query, session_hash).await {
+    let decision = match begin_parsed(&caps, request, session_hash).await {
         Ok(decision) => decision,
         Err(fault) => return http_util::fault_response(fault),
     };
@@ -228,20 +227,20 @@ pub async fn serve_consent_page(
     }
 }
 
-/// Answers an authorization form that arrived in the request body.
-///
-/// This function checks `Content-Type: application/x-www-form-urlencoded`,
-/// parses the body once with [`Form::parse`], verifies the double-submitted
-/// correlator cookie in constant time, and dispatches the parsed [`Form`] to
-/// sign-in or consent.
+fn invalid_request(endpoint: &EndpointConfig) -> Response {
+    branded_refusal_response(
+        endpoint.branding(),
+        ProtocolError::new(ErrorCode::InvalidRequest),
+        None,
+    )
+}
+
+/// Start an authorization request or continue a parked interaction.
 ///
 /// # Security invariant
 ///
-/// The body reaches this function inside the adapter body limit and read
-/// deadline. Missing or wrong `Content-Type`, non-UTF-8 bytes, a malformed
-/// form, a missing or mismatched correlator, or an ambiguous submission all
-/// answer `400` before the core runs. The parsed [`Form`] passes directly to
-/// the core without reparsing.
+/// Decode the bounded form once. Only an unambiguous initial request can
+/// start without a correlator. Sign-in and consent require the matching cookie.
 pub async fn serve_submission(
     endpoint: &EndpointConfig,
     adapters: &Adapters,
@@ -250,79 +249,28 @@ pub async fn serve_submission(
     now: Timestamp,
 ) -> Response {
     if !http_util::is_form_urlencoded(headers) {
-        return branded_refusal_response(
-            endpoint.branding(),
-            ProtocolError::new(ErrorCode::InvalidRequest),
-            None,
-        );
+        return invalid_request(endpoint);
     }
-    let Ok(text) = core::str::from_utf8(body) else {
-        return branded_refusal_response(
-            endpoint.branding(),
-            ProtocolError::new(ErrorCode::InvalidRequest),
-            None,
-        );
+    let post = core::str::from_utf8(body)
+        .ok()
+        .and_then(|text| AuthorizationRequest::parse(text).ok())
+        .and_then(AuthorizationRequest::classify_post);
+    let correlated = |form: &Form<'_>| {
+        form.value(carozo::HANDLE_FIELD).is_some_and(|handle| {
+            http_util::validate_double_submit_cookie(headers, CORRELATOR_COOKIE, handle)
+        })
     };
-    let Ok(form) = Form::parse(text) else {
-        return branded_refusal_response(
-            endpoint.branding(),
-            ProtocolError::new(ErrorCode::InvalidRequest),
-            None,
-        );
-    };
-    let Some(submitted) = form.value(carozo::HANDLE_FIELD) else {
-        return branded_refusal_response(
-            endpoint.branding(),
-            ProtocolError::new(ErrorCode::InvalidRequest),
-            None,
-        );
-    };
-    if !http_util::validate_double_submit_cookie(headers, CORRELATOR_COOKIE, submitted) {
-        return branded_refusal_response(
-            endpoint.branding(),
-            ProtocolError::new(ErrorCode::InvalidRequest),
-            None,
-        );
-    }
-
-    match classify(&form) {
-        Some(Submission::SignIn) => sign_in(endpoint, adapters, now, form).await,
-        Some(Submission::Consent) => consent(endpoint, adapters, now, &form).await,
-        None => branded_refusal_response(
-            endpoint.branding(),
-            ProtocolError::new(ErrorCode::InvalidRequest),
-            None,
-        ),
-    }
-}
-
-/// One of the two forms that the authorization endpoint answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Submission {
-    /// The sign-in form, which carries a credential.
-    SignIn,
-    /// The consent prompt, which carries a decision.
-    Consent,
-}
-
-/// Returns which submission the body carries.
-///
-/// The classification reads the names of the fields alone. An empty value is
-/// absent, because [`Form::value`] applies the RFC 6749 section 3.1 rule, so a
-/// field that the page left blank does not select a submission.
-///
-/// # Security invariant
-///
-/// The two kinds are exclusive, so a body that carries a field of each selects
-/// neither and reaches no use case. A received value never selects a kind, so a
-/// body cannot reach the consent decision by writing a credential field.
-fn classify(form: &Form<'_>) -> Option<Submission> {
-    let credential = form.value(USERNAME_FIELD).is_some() || form.value(PASSWORD_FIELD).is_some();
-    let decision = form.value(DECISION_FIELD).is_some();
-    match (credential, decision) {
-        (true, false) => Some(Submission::SignIn),
-        (false, true) => Some(Submission::Consent),
-        (true, true) | (false, false) => None,
+    match post {
+        Some(AuthorizationPost::Initial(request)) => {
+            initial_request(endpoint, adapters, headers, request, now).await
+        }
+        Some(AuthorizationPost::SignIn(form)) if correlated(&form) => {
+            sign_in(endpoint, adapters, now, form).await
+        }
+        Some(AuthorizationPost::Consent(form)) if correlated(&form) => {
+            consent(endpoint, adapters, now, &form).await
+        }
+        _ => invalid_request(endpoint),
     }
 }
 
