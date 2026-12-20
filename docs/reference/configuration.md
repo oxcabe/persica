@@ -14,9 +14,25 @@ The `persica` binary accepts a closed set of subcommands and options. Any unreco
 | `persica init --dir <path> --issuer <url> [--listen <addr>] [--store memory\|postgres] [--tls internal\|acme\|files] [--key-alg es256\|es384\|ed25519\|mldsa44\|mldsa65\|mldsa87] [--if-missing]` | Offline, database-free scaffold that creates mode-`0700` subdirectories, mode-`0600` non-fixture signing key, admin token verifier, DPoP nonce key, optional ACME storage key, and `persica.toml` (configuring `url_env = "PERSICA_DATABASE_URL"` when `--store postgres` is set). Prints a JSON summary (never echoing plaintext secrets unless a generated admin token is printed once at creation). Pass `--if-missing` to exit `0` without overwriting when `<dir>/persica.toml` already exists. | `0` on success, `1` on failure |
 | `persica keygen --kind signing\|dpop\|token [--alg <alg>] [--kid <id>] --out <path>` | Offline generator that writes one mode-`0600` (`O_CREAT \| O_EXCL`) signing key (plus public JWKS summary), 32-byte base64url DPoP nonce key, or SHA-256 token verifier. Refuses overwriting existing files. | `0` on success, `1` on failure |
 | `persica hash-password [--memory-kib <19456..65536>] [--time-cost <2..16>] [--parallelism <1..8>] [--out <path>]` | Offline Argon2id hasher that reads a password from standard input into a zeroizing buffer (never a command-line option) and emits a core-validated PHC verifier to standard output or a mode-`0600` `--out` file. | `0` on success, `1` on failure |
-| `persica reconcile --file <path> --admin-url <https://...> --admin-token-file <path> [--ca-bundle <path>] [--prune]` | Client-only declarative reconciler with zero database access. Reads a TOML desired-state file (`[[trusted_issuers]]`, `[[clients]]`, and `[[principals]]`), validates mode-`0600` or mode-`0400` secret files, calls `PUT /admin/v1/trusted-issuers/{id}`, `PUT /admin/v1/clients/{id}`, and `PUT /admin/v1/principals/{sub}` idempotently over TLS 1.3 and HTTP/2, optionally deletes unlisted entries when `--prune` is set, and prints a JSON summary of created, updated, and deleted counts. | `0` on success, `1` on failure |
+| `persica reconcile --file <path> --admin-url <https://...> --admin-token-file <path> [--ca-bundle <path>] [--prune]` | [Reconcile desired registrations](#declarative-reconciliation) over the administrative API and print JSON counts of created, updated, and deleted entries. | `0` on success, `1` on failure |
 | `persica --help` | Prints usage text, subcommands, and options to standard output and exits without reading configuration. | `0` |
 | `persica --version` | Prints `persica <version>` to standard output and exits without reading configuration. | `0` |
+
+## Declarative Reconciliation
+
+`persica reconcile` validates the TOML file and its private verifier files before writing. It sends authenticated requests over TLS 1.3 and HTTP/2 to the administrative API. It requires no database credentials.
+
+Without `--prune`, the reconciler creates or updates the listed entries and leaves all others unchanged. With `--prune`, each top-level collection controls its own deletion scope.
+
+| State file entry | Effect with `--prune` |
+| --- | --- |
+| Omitted collection | Preserve every entry of this kind. |
+| One or more `[[clients]]`, `[[principals]]`, or `[[trusted_issuers]]` tables | Keep the listed identifiers and delete unlisted entries of that kind. |
+| Explicit empty list, such as `clients = []` at the top level | Request deletion of every entry of that kind. |
+
+The reconciler inventories the managed collections before pruning. Each new principal needs a verifier file. Updating the same subject without a verifier preserves its password and enrolled factors. The reconciler applies trusted issuers, clients, and principals before it deletes stale clients, trusted issuers, and principals. A failed write prevents pruning.
+
+Each request commits independently. If a later request fails, earlier changes persist. Run one reconciler at a time and pause other administrative writes during pruning. Resolve name or issuer URL conflicts explicitly before changing an identifier. Deleting a principal removes its credentials and factors.
 
 ## Startup and Migration Log Records
 
@@ -347,7 +363,8 @@ When `[store]` is present in configuration, both `persica serve` and `persica mi
 | Loaded connection URL is empty or invalid PostgreSQL URI | Names the source (when empty) or states that the store connection URL is not a valid PostgreSQL connection URI. |
 | Connection URL targets a non-loopback TCP host while `store.allow_insecure_tcp = false` | Refuses cleartext remote TCP before opening a socket, recommends a Unix domain socket, loopback mTLS sidecar, or encrypted mesh, and names `store.allow_insecure_tcp = true` without echoing URL, hostname, or credentials. |
 | Connection to PostgreSQL fails | Reports a sanitized `sqlx` connection failure without credentials. |
-| Unmigrated database or missing `instance` row on `serve` | Reports the pending migration count and instructs running `persica migrate --config <path>`. |
+| Empty database or valid older schema on `serve` | Reports the pending migration count and directs the operator to run `persica migrate --config <path>`. |
+| Missing issuer binding, inconsistent schema version, or invalid migration history | Both `serve` and `migrate` refuse the database. Verify the backup and binary version. |
 | `instance.issuer` differs from `server.issuer` | Prints both the stored issuer and configured `server.issuer`, enforcing one store per trust domain. |
 | `persica migrate` invoked without a `[store]` table | States that `migrate` requires a `[store]` table in the configuration file. |
 
