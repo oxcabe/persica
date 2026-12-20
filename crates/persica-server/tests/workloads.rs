@@ -10,7 +10,6 @@ use core::net::SocketAddr;
 use core::str::FromStr as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,7 +28,7 @@ use http::header::{
     ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, LOCATION, RETRY_AFTER,
     SET_COOKIE, TE,
 };
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::client::conn::http2;
 use hyper::service::service_fn;
@@ -1847,8 +1846,7 @@ grant_types = ["client_credentials"]
     }
     assert_eq!(decoded_status, 2);
 
-    // 4. Declarative reconcile creates trusted_issuers BEFORE clients, is idempotent,
-    //    and --prune deletes clients BEFORE trusted_issuers!
+    // 4. Reconcile issuers before clients and check that reapplying the file is idempotent.
     let token_path = dir.path().join("admin.token");
     dir.write("admin.token", DEV_ADMIN_TOKEN, 0o600);
     let jwks_path = dir.path().join("reconcile-jwks.json");
@@ -1902,9 +1900,8 @@ tokens_per_minute = 30
     assert_eq!(s2.trusted_issuers_updated, 1);
     assert_eq!(s2.clients_updated, 1);
 
-    // Now prune to empty state -> deletes reconciled-workload + parity-bot and both trusted issuers!
-    let empty_state = dir.path().join("empty.toml");
-    dir.write("empty.toml", "", 0o600);
+    // An empty document manages no resources.
+    let empty_state = dir.write("empty.toml", "", 0o600);
     let prune_opts = ReconcileOptions {
         file: empty_state,
         admin_url,
@@ -1912,14 +1909,18 @@ tokens_per_minute = 30
         ca_bundle: Some(ca_bundle),
         prune: true,
     };
-    let s3 = reconcile::run(&prune_opts).await.expect("prune reconcile");
+    let omitted = reconcile::run(&prune_opts).await.expect("empty state");
+    assert_eq!(omitted, reconcile::ReconcileSummary::default());
+
+    // Explicit deletion must remove the referencing clients before the issuers.
+    let clear = ReconcileOptions {
+        file: dir.write("clear.toml", "clients = []\ntrusted_issuers = []\n", 0o600),
+        ..prune_opts
+    };
+    let s3 = reconcile::run(&clear).await.expect("prune reconcile");
     assert_eq!(s3.clients_deleted, 2);
     assert_eq!(s3.trusted_issuers_deleted, 2);
 
-    // Silence unused imports warning if BTreeMap was not needed directly.
-    let _: BTreeMap<String, String> = BTreeMap::new();
-    let _ = Timestamp::from_millis(0);
-    let _ = HeaderValue::from_static("ok");
     let _ = sign_es256_jwt(
         &es256_key,
         "idp-es256-1",
