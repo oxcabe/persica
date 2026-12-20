@@ -701,6 +701,17 @@ impl PersicaSpawnError {
     }
 }
 
+// Check the cluster itself. Different installations can supply initdb and
+// the client utilities on a developer's PATH.
+fn check_postgres_version(data_dir: &Path) -> Result<(), String> {
+    let version = fs::read_to_string(data_dir.join("PG_VERSION"))
+        .map_err(|error| format!("cannot read PG_VERSION after initdb: {error}"))?;
+    if version.trim() != "18" {
+        return Err("verification requires PostgreSQL 18. Check the initdb version on PATH".into());
+    }
+    Ok(())
+}
+
 /// Ephemeral PostgreSQL 18 cluster listening strictly on a short local Unix
 /// domain socket path.
 ///
@@ -739,6 +750,7 @@ impl EphemeralPostgres {
             "--no-locale",
         ]);
         run_checked(&mut init_cmd, "initdb")?;
+        check_postgres_version(&data_dir)?;
 
         let pg_opts = format!(
             "-h '' -k {} -c max_connections={max_connections}",
@@ -1178,6 +1190,19 @@ fn terminate_process_group(child: &mut Child, pgid: u32, grace: Duration) -> Exi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_postgres_18_cluster_qualifies() {
+        let dir = TempWorkDir::new("pg-version").unwrap();
+        let marker = dir.path().join("PG_VERSION");
+        assert!(check_postgres_version(dir.path()).is_err());
+        for other in ["", "17\n", "180\n", "19\n"] {
+            fs::write(&marker, other).unwrap();
+            assert!(check_postgres_version(dir.path()).is_err());
+        }
+        fs::write(&marker, "18\n").unwrap();
+        check_postgres_version(dir.path()).unwrap();
+    }
 
     #[test]
     fn short_socket_dir_fits_macos_sun_path_and_cleans_up_on_drop() {

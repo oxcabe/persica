@@ -45,14 +45,14 @@ Commands:
   gate-deps           Verify the core allowlist, purity, ports, HTTP/2 isolation, publishability, and release dependencies [--root <path>]
   docs                Verify living Markdown links, GFM anchors, ADRs, Red Hat style, and undercover hygiene [--root <path>]
   verify-postgres     Run all 6 ignored PostgreSQL test suites, pg_dump/psql restore, and /readyz 503 proof
-  verify-interop      Run external-tool interop checks [--pqc] [--grpc] [--prometheus] [--node]
+  verify-interop      Run external-tool interop checks [--client] [--pqc] [--grpc] [--prometheus] [--node]
   verify-cloud-scale  Run Kubernetes, otelcol, PostgreSQL, reconcile, SIGHUP/mtime rotation, branding, and Prometheus checks
   package             Verify publishability, offline cargo package, zero C/asm tree, and live TLS rotation [--cargo-only]
-  load                Run release-mode TLS 1.3 and HTTP/2 load benchmarks [--skip-postgres]
+  load                Run release-mode TLS 1.3 and HTTP/2 load benchmarks [--skip-postgres | --enforce-targets]
   fuzz                Run parser property tests and regressions [--cases 2000]
   release             Run gate-deps, cargo-deny, and cargo-audit release checks
   serve-cimd          Serve a local TLS 1.3 h2 CIMD document (--listen <addr> --cert <path> --key <path>)
-  verify-all          Run gate, verify-postgres, verify-interop, verify-cloud-scale, package, load, and fuzz
+  verify-all          Run gate, verify-postgres, verify-interop, verify-cloud-scale, package, load with targets, and fuzz
 ";
 
 #[tokio::main]

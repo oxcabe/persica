@@ -149,6 +149,8 @@
 
       mkMbxPackage = pkgs: mr-boxington.packages.${pkgs.stdenv.hostPlatform.system}.mbx;
 
+      processTools = pkgs: pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.procps ];
+
       commonTools =
         pkgs:
         (with pkgs; [
@@ -159,6 +161,8 @@
           openssl
           curl
           grpcurl
+          nodejs
+          kubectl
           protobuf
           python3
           cargo-nextest
@@ -168,6 +172,7 @@
           gitleaks
           nixfmt
         ])
+        ++ processTools pkgs
         ++ [ (mkMbxPackage pkgs) ];
 
       mkApp =
@@ -369,6 +374,21 @@
         pkgs:
         let
           rustToolchain = mkRustToolchain pkgs;
+          verificationTools = [
+            rustToolchain
+            pkgs.cargo-nextest
+            pkgs.cargo-deny
+            pkgs.postgresql_18
+            pkgs.opentelemetry-collector
+            pkgs.prometheus
+            pkgs.prometheus.cli
+            pkgs.openssl
+            pkgs.grpcurl
+            pkgs.protobuf
+            pkgs.nodejs
+            pkgs.kubectl
+          ]
+          ++ processTools pkgs;
           xtaskGuard = name: ''
             if [ ! -f Cargo.toml ] || [ ! -d crates/xtask ]; then
               printf '%s: FAILED: run this command from the repository root\n' "${name}" >&2
@@ -394,18 +414,7 @@
           verify-all = mkApp pkgs {
             name = "persica-verify-all";
             description = "Run all per-change gates, PostgreSQL suites, external interop, cloud-scale, packaging, load, and fuzz checks";
-            runtimeInputs = [
-              rustToolchain
-              pkgs.cargo-nextest
-              pkgs.cargo-deny
-              pkgs.postgresql_18
-              pkgs.opentelemetry-collector
-              pkgs.prometheus
-              pkgs.prometheus.cli
-              pkgs.openssl
-              pkgs.grpcurl
-              pkgs.protobuf
-            ];
+            runtimeInputs = verificationTools;
             text = ''
               ${xtaskGuard "persica-verify-all"}
               exec cargo xtask verify-all "$@"
@@ -415,18 +424,7 @@
           verify-evidence = mkApp pkgs {
             name = "persica-verify-evidence";
             description = "Alias for verify-all running all pure-Rust xtask verification suites";
-            runtimeInputs = [
-              rustToolchain
-              pkgs.cargo-nextest
-              pkgs.cargo-deny
-              pkgs.postgresql_18
-              pkgs.opentelemetry-collector
-              pkgs.prometheus
-              pkgs.prometheus.cli
-              pkgs.openssl
-              pkgs.grpcurl
-              pkgs.protobuf
-            ];
+            runtimeInputs = verificationTools;
             text = ''
               ${xtaskGuard "persica-verify-evidence"}
               exec cargo xtask verify-all "$@"
@@ -440,7 +438,8 @@
               rustToolchain
               pkgs.cargo-nextest
               pkgs.postgresql_18
-            ];
+            ]
+            ++ processTools pkgs;
             text = ''
               ${xtaskGuard "persica-verify-postgres"}
               exec cargo xtask verify-postgres "$@"
@@ -449,15 +448,17 @@
 
           verify-interop = mkApp pkgs {
             name = "persica-verify-interop";
-            description = "Run OpenSSL 3.5+ PQC, protoc/grpcurl Admin gRPC, and live Prometheus interop checks";
+            description = "Check discovery, JWKS, OpenSSL, gRPC, Prometheus, and the browser client";
             runtimeInputs = [
               rustToolchain
               pkgs.openssl
               pkgs.grpcurl
               pkgs.protobuf
+              pkgs.nodejs
               pkgs.prometheus
               pkgs.prometheus.cli
-            ];
+            ]
+            ++ processTools pkgs;
             text = ''
               ${xtaskGuard "persica-verify-interop"}
               exec cargo xtask verify-interop "$@"
@@ -473,8 +474,10 @@
               pkgs.opentelemetry-collector
               pkgs.prometheus
               pkgs.prometheus.cli
+              pkgs.kubectl
               pkgs.openssl
-            ];
+            ]
+            ++ processTools pkgs;
             text = ''
               ${xtaskGuard "persica-verify-cloud-scale"}
               exec cargo xtask verify-cloud-scale "$@"
@@ -484,7 +487,7 @@
           check-package = mkApp pkgs {
             name = "persica-check-package";
             description = "Run crate publishability, offline cargo package, zero-C tree, and live TLS rotation checks";
-            runtimeInputs = [ rustToolchain ];
+            runtimeInputs = [ rustToolchain ] ++ processTools pkgs;
             text = ''
               ${xtaskGuard "persica-check-package"}
               exec cargo xtask package "$@"
@@ -507,7 +510,8 @@
             runtimeInputs = [
               rustToolchain
               pkgs.postgresql_18
-            ];
+            ]
+            ++ processTools pkgs;
             text = ''
               ${xtaskGuard "persica-check-load"}
               exec cargo xtask load "$@"

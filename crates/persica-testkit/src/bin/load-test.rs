@@ -1,7 +1,8 @@
 //! Release-mode performance benchmark and TLS 1.3 / HTTP/2 load-test harness.
 //!
-//! Measures every row of the `docs/architecture/architecture.md` quality-target table using
-//! zero external load-testing dependencies:
+//! Measures the numeric architecture targets without external load generators.
+//! Use `--enforce-targets` to check the PostgreSQL budgets, each cold start,
+//! and the decimal memory limits in addition to the baseline checks.
 //! 1. Isolated ES256 and Ed25519 verification throughput (`carozo-crypto`).
 //! 2. Cold startup-to-ready latency against a release `persica-server` binary.
 //! 3. Resident memory (RSS) at rest.
@@ -70,21 +71,19 @@ struct Args {
     key_path: PathBuf,
     fixture_keys_dir: PathBuf,
     fixture_verifier: PathBuf,
-    token_target_rps: usize,
-    token_duration_secs: u64,
-    jwks_requests: usize,
+    token: Pace,
+    jwks: Pace,
     idle_connections: usize,
     postgres_url: Option<String>,
-    pg_target_rps: usize,
-    pg_duration_secs: u64,
+    pg: Pace,
+    enforce_targets: bool,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut iter = env::args().skip(1);
+fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<Args, String> {
     let server_bin = PathBuf::from(iter.next().ok_or(
         "usage: load-test <persica-bin> <cert> <key> <keys-dir> <demo-phc> \
          [--token-rps N] [--token-secs S] [--jwks-reqs N] [--idle N] \
-         [--postgres-url URI] [--pg-rps N] [--pg-secs S]",
+         [--postgres-url URI] [--pg-rps N] [--pg-secs S] [--enforce-targets]",
     )?);
     let cert_path = PathBuf::from(iter.next().ok_or("missing cert path")?);
     let key_path = PathBuf::from(iter.next().ok_or("missing key path")?);
@@ -92,12 +91,13 @@ fn parse_args() -> Result<Args, String> {
     let fixture_verifier = PathBuf::from(iter.next().ok_or("missing verifier path")?);
 
     let mut token_target_rps: usize = 1_000;
-    let mut token_duration_secs: u64 = 3;
+    let mut token_duration_secs: usize = 3;
     let mut jwks_requests: usize = 20_000;
     let mut idle_connections: usize = 1_000;
     let mut postgres_url: Option<String> = None;
     let mut pg_target_rps: usize = 250;
-    let mut pg_duration_secs: u64 = 3;
+    let mut pg_duration_secs: usize = 3;
+    let mut enforce_targets = false;
 
     while let Some(flag) = iter.next() {
         match flag.as_str() {
@@ -132,15 +132,16 @@ fn parse_args() -> Result<Args, String> {
                 let v = iter.next().ok_or("missing --pg-secs value")?;
                 pg_duration_secs = v.parse().map_err(|_| "invalid --pg-secs")?;
             }
-            other => return Err(format!("unknown flag: {other}")),
+            "--enforce-targets" => enforce_targets = true,
+            other => return Err(format!("unknown option {other}")),
         }
     }
 
-    if pg_target_rps == 0 {
-        return Err("--pg-rps must be greater than zero".into());
+    if !(1..=16_384).contains(&idle_connections) {
+        return Err("--idle must be between 1 and 16384".into());
     }
-    if pg_duration_secs == 0 {
-        return Err("--pg-secs must be greater than zero".into());
+    if enforce_targets && postgres_url.is_none() {
+        return Err("--enforce-targets requires --postgres-url".into());
     }
 
     Ok(Args {
@@ -149,23 +150,71 @@ fn parse_args() -> Result<Args, String> {
         key_path,
         fixture_keys_dir,
         fixture_verifier,
-        token_target_rps,
-        token_duration_secs,
-        jwks_requests,
+        token: Pace::issuance("--token", token_target_rps, token_duration_secs)?,
+        jwks: Pace::new("--jwks-reqs", 10_000, jwks_requests, 8)?,
         idle_connections,
         postgres_url,
-        pg_target_rps,
-        pg_duration_secs,
+        pg: Pace::issuance("--pg", pg_target_rps, pg_duration_secs)?,
+        enforce_targets,
     })
+}
+
+/// Assigns each request one position on a shared timeline, including the final
+/// partial batch when the request count is not a multiple of the worker count.
+#[derive(Clone, Copy)]
+struct Pace {
+    rps: usize,
+    requests: usize,
+    workers: usize,
+}
+
+impl Pace {
+    fn issuance(prefix: &str, rps: usize, seconds: usize) -> Result<Self, String> {
+        if rps == 0 || seconds == 0 {
+            return Err(format!("{prefix}-rps and {prefix}-secs must be positive"));
+        }
+        let requests = rps
+            .checked_mul(seconds)
+            .ok_or_else(|| format!("{prefix} request count overflows"))?;
+        Self::new(prefix, rps, requests, 16)
+    }
+
+    fn new(option: &str, rps: usize, requests: usize, limit: usize) -> Result<Self, String> {
+        if requests == 0 || requests > (isize::MAX as usize) / size_of::<u64>() {
+            return Err(format!(
+                "{option} requires a positive request count that fits in memory"
+            ));
+        }
+        Ok(Self {
+            rps,
+            requests,
+            workers: limit.min(requests),
+        })
+    }
+
+    fn steps(self, worker: usize) -> impl Iterator<Item = usize> {
+        (worker..self.requests).step_by(self.workers)
+    }
+
+    async fn wait(self, started: Instant, step: usize) {
+        // Schedule at the end of each interval. Even a single request then
+        // covers the full measurement window when computing throughput.
+        let offset = Duration::from_secs_f64((step + 1) as f64 / self.rps as f64);
+        if let Some(delay) = offset.checked_sub(started.elapsed()) {
+            tokio::time::sleep(delay).await;
+        }
+    }
 }
 
 /// Owns a spawned `persica-server` child process and terminates it on drop.
 struct ManagedServer {
     child: Child,
+    started: Instant,
 }
 
 impl ManagedServer {
     fn spawn(server_bin: &Path, cfg_path: &Path) -> Result<Self, String> {
+        let started = Instant::now();
         let child = Command::new(server_bin)
             .args(["serve", "--config"])
             .arg(cfg_path)
@@ -173,7 +222,7 @@ impl ManagedServer {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("spawn server: {e}"))?;
-        Ok(Self { child })
+        Ok(Self { child, started })
     }
 
     fn pid(&self) -> u32 {
@@ -308,7 +357,7 @@ async fn wait_for_ready(
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<f64, String> {
-    let started = Instant::now();
+    let started = server.started;
     loop {
         server.check_alive(label)?;
         if let Ok((mut send, driver)) = open_h2_client(addr, connector).await
@@ -468,26 +517,33 @@ fn unix_now_secs() -> i64 {
     i64::try_from(secs).expect("UNIX seconds fit in i64")
 }
 
+/// Reads resident pages in 1024-byte units on both supported platforms.
 fn process_rss_kib(pid: u32) -> Result<u64, String> {
-    let output = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .map_err(|e| format!("ps failed: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("ps exited with {}", output.status));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.trim()
+    #[cfg(target_os = "linux")]
+    let rss = {
+        let path = format!("/proc/{pid}/smaps_rollup");
+        let text = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+        text.lines()
+            .find_map(|line| line.strip_prefix("Rss:")?.strip_suffix(" kB"))
+            .ok_or_else(|| format!("{path} omitted Rss in kB"))?
+            .to_owned()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let rss = {
+        let output = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|e| format!("ps failed: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("ps exited with {}", output.status));
+        }
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    rss.trim()
         .parse::<u64>()
-        .map_err(|e| format!("parse rss `{}`: {e}", text.trim()))
-}
-
-fn percentile_us(sorted_us: &[u64], pct: f64) -> u64 {
-    if sorted_us.is_empty() {
-        return 0;
-    }
-    let idx = ((sorted_us.len() as f64) * pct / 100.0).ceil() as usize;
-    sorted_us[idx.saturating_sub(1).min(sorted_us.len() - 1)]
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("invalid RSS for PID {pid}"))
 }
 
 fn write_load_config(
@@ -671,9 +727,9 @@ verifier = "{verifier}"
     fs::write(path, cfg).map_err(|e| format!("write pg config: {e}"))
 }
 
+/// Only complete runs with a positive elapsed time contribute percentiles.
 struct WorkloadStats {
     reqs: usize,
-    errors: usize,
     rps: f64,
     p50_ms: f64,
     p95_ms: f64,
@@ -681,21 +737,69 @@ struct WorkloadStats {
 }
 
 impl WorkloadStats {
-    fn from_samples(mut latencies_us: Vec<u64>, errors: usize, elapsed_secs: f64) -> Self {
-        latencies_us.sort_unstable();
+    fn from_samples(
+        label: &str,
+        expected: usize,
+        mut latencies_us: Vec<u64>,
+        elapsed: Duration,
+    ) -> Result<Self, String> {
         let reqs = latencies_us.len();
-        let rps = if elapsed_secs > 0.0 {
-            reqs as f64 / elapsed_secs
-        } else {
-            0.0
+        if reqs == 0 || reqs != expected || elapsed.is_zero() || latencies_us.contains(&0) {
+            return Err(format!(
+                "{label} has invalid samples (expected={expected}, received={reqs}, elapsed={elapsed:?})"
+            ));
+        }
+        latencies_us.sort_unstable();
+        let percentile_ms = |pct: u128| {
+            let rank = (reqs as u128 * pct).div_ceil(100) as usize;
+            latencies_us[rank - 1] as f64 / 1_000.0
         };
-        Self {
+        Ok(Self {
             reqs,
-            errors,
-            rps,
-            p50_ms: percentile_us(&latencies_us, 50.0) as f64 / 1_000.0,
-            p95_ms: percentile_us(&latencies_us, 95.0) as f64 / 1_000.0,
-            p99_ms: percentile_us(&latencies_us, 99.0) as f64 / 1_000.0,
+            rps: reqs as f64 / elapsed.as_secs_f64(),
+            p50_ms: percentile_ms(50),
+            p95_ms: percentile_ms(95),
+            p99_ms: percentile_ms(99),
+        })
+    }
+
+    fn report_issuance(&self, label: &str) {
+        println!(
+            "metric {label}: reqs={} errors=0 rps={:.0} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} target_p50_ms=<3 target_p99_ms=<15",
+            self.reqs, self.rps, self.p50_ms, self.p95_ms, self.p99_ms
+        );
+    }
+}
+
+/// Aggregates budget failures so one slow workload does not hide the rest.
+#[derive(Default)]
+struct Targets {
+    failures: Vec<String>,
+}
+
+impl Targets {
+    fn under(&mut self, label: &str, value: f64, bound: f64, unit: &str) {
+        if !value.is_finite() || value <= 0.0 || value >= bound {
+            self.failures.push(format!(
+                "{label} measured {value:.3} {unit}, expected under {bound} {unit}"
+            ));
+        }
+    }
+
+    fn issuance(&mut self, label: &str, stats: &WorkloadStats) {
+        self.under(&format!("{label} p50"), stats.p50_ms, 3.0, "ms");
+        self.under(&format!("{label} p99"), stats.p99_ms, 15.0, "ms");
+    }
+
+    fn idle_rss(&mut self, label: &str, kib: u64) {
+        self.under(label, kib as f64 * 1024.0 / 1_000_000.0, 50.0, "MB");
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.failures.is_empty() {
+            Ok(())
+        } else {
+            Err(self.failures.join("\n"))
         }
     }
 }
@@ -705,82 +809,64 @@ async fn run_refresh_rotation_workload(
     base_url: &str,
     cert_path: &Path,
     connector: &TlsConnector,
-    target_rps: usize,
-    duration_secs: u64,
+    pace: Pace,
 ) -> Result<WorkloadStats, String> {
-    let workers: usize = 16;
-    let mut seed_tokens = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        seed_tokens.push(mint_refresh_token(base_url, cert_path).await?);
+    let mut connections = Vec::with_capacity(pace.workers);
+    for _ in 0..pace.workers {
+        let refresh = mint_refresh_token(base_url, cert_path).await?;
+        connections.push((open_h2_client(addr, connector).await?, refresh));
     }
     let token_uri = Arc::new(format!("{base_url}/oauth2/token"));
-    let total_reqs = target_rps * (duration_secs as usize);
-    let reqs_per_worker = (total_reqs / workers).max(1);
-    let interval_us = (1_000_000.0 * (workers as f64) / (target_rps as f64)) as u64;
-    let latencies = Arc::new(Mutex::new(Vec::<u64>::with_capacity(
-        reqs_per_worker * workers,
-    )));
-    let errors = Arc::new(AtomicUsize::new(0));
-    let mut handles = Vec::with_capacity(workers);
+    let mut tasks = tokio::task::JoinSet::new();
     let started = Instant::now();
-    for (idx, initial_refresh) in seed_tokens.into_iter().enumerate() {
-        let conn = connector.clone();
+    for (idx, ((mut send, driver), mut current_refresh)) in connections.into_iter().enumerate() {
         let uri = Arc::clone(&token_uri);
-        let lats = Arc::clone(&latencies);
-        let errs = Arc::clone(&errors);
-        handles.push(tokio::spawn(async move {
-            let (mut send, driver) = match open_h2_client(addr, &conn).await {
-                Ok(pair) => pair,
-                Err(_) => {
-                    errs.fetch_add(reqs_per_worker, Ordering::Relaxed);
-                    return;
-                }
-            };
-            let mut current_refresh = initial_refresh;
-            let mut local = Vec::with_capacity(reqs_per_worker);
-            let stagger = Duration::from_micros((interval_us / workers as u64) * idx as u64);
-            let worker_start = Instant::now() + stagger;
-            for step in 0..reqs_per_worker {
-                let target_time = worker_start + Duration::from_micros(interval_us * step as u64);
-                let now = Instant::now();
-                if target_time > now {
-                    tokio::time::sleep(target_time - now).await;
-                }
+        tasks.spawn(async move {
+            let mut local = Vec::new();
+            for step in pace.steps(idx) {
+                pace.wait(started, step).await;
                 let body = Bytes::from(format!(
                     "grant_type=refresh_token&refresh_token={current_refresh}&client_id=load-client"
                 ));
                 let t0 = Instant::now();
-                match h2_request(&mut send, Method::POST, &uri, Some(FORM_CONTENT_TYPE), body).await
-                {
-                    Ok((StatusCode::OK, resp_bytes)) => {
-                        local.push(t0.elapsed().as_micros() as u64);
-                        if let Ok(json) = serde_json::from_slice::<Value>(&resp_bytes)
-                            && let Some(next) = json["refresh_token"].as_str()
-                        {
-                            current_refresh = next.to_owned();
-                        } else {
-                            errs.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                    _ => {
-                        errs.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
+                let (status, bytes) =
+                    h2_request(&mut send, Method::POST, &uri, Some(FORM_CONTENT_TYPE), body)
+                        .await?;
+                let latency = t0.elapsed();
+                if status != StatusCode::OK {
+                    return Err(format!("refresh request {step} returned {status}"));
                 }
+                let json: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| "invalid refresh response")?;
+                let next = json["refresh_token"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("missing refresh token")?;
+                if next == current_refresh || !has_access_token(&json) {
+                    return Err(format!("refresh request {step} omitted a new token"));
+                }
+                current_refresh = next.to_owned();
+                local.push(latency.as_micros() as u64);
             }
             drop(send);
             driver.abort();
-            lats.lock().await.extend_from_slice(&local);
-        }));
+            Ok(local)
+        });
     }
-    for h in handles {
-        let _ = h.await;
+    let mut samples = Vec::new();
+    while let Some(task) = tasks.join_next().await {
+        samples.extend(task.map_err(|e| format!("refresh worker failed: {e}"))??);
     }
-    let elapsed = started.elapsed().as_secs_f64();
-    let err_count = errors.load(Ordering::Relaxed);
-    let samples = latencies.lock().await.clone();
-    Ok(WorkloadStats::from_samples(samples, err_count, elapsed))
+    WorkloadStats::from_samples(
+        "refresh rotation",
+        pace.requests,
+        samples,
+        started.elapsed(),
+    )
+}
+
+fn has_access_token(json: &Value) -> bool {
+    json["access_token"].as_str().is_some_and(|s| !s.is_empty())
 }
 
 async fn prime_dpop_nonce(
@@ -867,13 +953,8 @@ async fn run_signed_dpop_workload(
     client_key: Arc<Es256SigningKey>,
     dpop_key: Arc<Es256SigningKey>,
     initial_nonce: String,
-    target_rps: usize,
-    duration_secs: u64,
+    pace: Pace,
 ) -> Result<(WorkloadStats, String), String> {
-    let workers: usize = 16;
-    let total_reqs = target_rps * (duration_secs as usize);
-    let reqs_per_worker = (total_reqs / workers).max(1);
-    let interval_us = (1_000_000.0 * (workers as f64) / (target_rps as f64)) as u64;
     let assertion_type = Arc::new(pct_encode(CLIENT_ASSERTION_TYPE_JWT_BEARER));
     let par_redirect = Arc::new(pct_encode(PG_SERVICE_REDIRECT));
     let par_challenge = Arc::new(URL_SAFE_NO_PAD.encode(sha256(
@@ -890,16 +971,14 @@ async fn run_signed_dpop_workload(
         SignedWorkloadKind::ClientCredentials => "cc",
     };
 
-    let latencies = Arc::new(Mutex::new(Vec::<u64>::with_capacity(
-        reqs_per_worker * workers,
-    )));
-    let errors = Arc::new(AtomicUsize::new(0));
-    let latest_nonce = Arc::new(Mutex::new(initial_nonce.clone()));
-    let mut handles = Vec::with_capacity(workers);
+    let mut connections = Vec::with_capacity(pace.workers);
+    for _ in 0..pace.workers {
+        connections.push(open_h2_client(addr, connector).await?);
+    }
+    let mut tasks = tokio::task::JoinSet::new();
     let started = Instant::now();
 
-    for idx in 0..workers {
-        let conn = connector.clone();
+    for (idx, (mut send, driver)) in connections.into_iter().enumerate() {
         let uri = Arc::clone(&endpoint_arc);
         let iss = Arc::clone(&issuer_arc);
         let ckey = Arc::clone(&client_key);
@@ -907,30 +986,13 @@ async fn run_signed_dpop_workload(
         let atype = Arc::clone(&assertion_type);
         let redir = Arc::clone(&par_redirect);
         let chal = Arc::clone(&par_challenge);
-        let lats = Arc::clone(&latencies);
-        let errs = Arc::clone(&errors);
-        let shared_nonce = Arc::clone(&latest_nonce);
         let mut active_nonce = initial_nonce.clone();
 
-        handles.push(tokio::spawn(async move {
-            let (mut send, driver) = match open_h2_client(addr, &conn).await {
-                Ok(pair) => pair,
-                Err(_) => {
-                    errs.fetch_add(reqs_per_worker, Ordering::Relaxed);
-                    return;
-                }
-            };
-            let mut local = Vec::with_capacity(reqs_per_worker);
-            let stagger = Duration::from_micros((interval_us / workers as u64) * idx as u64);
-            let worker_start = Instant::now() + stagger;
-            for step in 0..reqs_per_worker {
-                let target_time = worker_start + Duration::from_micros(interval_us * step as u64);
-                let now_inst = Instant::now();
-                if target_time > now_inst {
-                    tokio::time::sleep(target_time - now_inst).await;
-                }
-
-                let mut succeeded = false;
+        tasks.spawn(async move {
+            let mut local = Vec::new();
+            for step in pace.steps(idx) {
+                pace.wait(started, step).await;
+                let mut request_start = None;
                 for attempt in 0..2u8 {
                     let now_secs = unix_now_secs();
                     let assertion = sign_es256_assertion(
@@ -960,102 +1022,151 @@ async fn run_signed_dpop_workload(
                              &client_assertion_type={atype}&client_assertion={assertion}"
                         ),
                     };
-                    let Ok(dpop_val) = HeaderValue::from_str(&proof) else {
-                        break;
-                    };
+                    let dpop_val = HeaderValue::from_str(&proof)
+                        .map_err(|_| "invalid DPoP header")?;
                     let headers = [
                         (CONTENT_TYPE, HeaderValue::from_static(FORM_CONTENT_TYPE)),
                         (DPOP_HEADER, dpop_val),
                     ];
-                    let t0 = Instant::now();
-                    match h2_request_with_headers(
+                    // Include the challenge round trip if the server rotates the nonce.
+                    let t0 = request_start.get_or_insert_with(Instant::now);
+                    let (status, headers, bytes) = h2_request_with_headers(
                         &mut send,
                         Method::POST,
                         &uri,
                         &headers,
                         Bytes::from(body),
                     )
-                    .await
-                    {
-                        Ok((status, resp_headers, resp_bytes)) => {
-                            if let Some(next) = resp_headers
-                                .get(&DPOP_NONCE_HEADER)
-                                .and_then(|v| v.to_str().ok())
-                            {
-                                active_nonce = next.to_owned();
-                            }
-                            if status == expected_status {
-                                local.push(t0.elapsed().as_micros() as u64);
-                                succeeded = true;
-                                break;
-                            }
-                            let rotated = status == StatusCode::BAD_REQUEST
-                                && serde_json::from_slice::<Value>(&resp_bytes)
-                                    .ok()
-                                    .and_then(|v| v["error"].as_str().map(str::to_owned))
-                                    .as_deref()
-                                    == Some("use_dpop_nonce");
-                            if !rotated {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                    .await?;
+                    let latency = t0.elapsed();
+                    let json: Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| format!("invalid {tag} response"))?;
+                    let next = headers
+                        .get(&DPOP_NONCE_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|s| !s.is_empty());
+                    if let Some(nonce) = next {
+                        active_nonce = nonce.to_owned();
                     }
-                }
-                if !succeeded {
-                    errs.fetch_add(1, Ordering::Relaxed);
+                    if status == expected_status {
+                        let valid = match kind {
+                            SignedWorkloadKind::Par => json["request_uri"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty()),
+                            SignedWorkloadKind::ClientCredentials => {
+                                has_access_token(&json) && json["token_type"] == "DPoP"
+                            }
+                        };
+                        if !valid {
+                            return Err(format!("incomplete {tag} response at request {step}"));
+                        }
+                        local.push(latency.as_micros() as u64);
+                        break;
+                    }
+                    if attempt != 0
+                        || status != StatusCode::BAD_REQUEST
+                        || json["error"] != "use_dpop_nonce"
+                        || next.is_none()
+                    {
+                        return Err(format!("{tag} request {step} returned {status}"));
+                    }
                 }
             }
             drop(send);
             driver.abort();
-            lats.lock().await.extend_from_slice(&local);
-            *shared_nonce.lock().await = active_nonce;
-        }));
+            Ok((local, active_nonce))
+        });
     }
 
-    for h in handles {
-        let _ = h.await;
+    let mut samples = Vec::new();
+    let mut next_nonce = initial_nonce;
+    while let Some(task) = tasks.join_next().await {
+        let (local, nonce) = task.map_err(|e| format!("{tag} worker failed: {e}"))??;
+        samples.extend(local);
+        next_nonce = nonce;
     }
-    let elapsed = started.elapsed().as_secs_f64();
-    let err_count = errors.load(Ordering::Relaxed);
-    let samples = latencies.lock().await.clone();
-    let next_nonce = latest_nonce.lock().await.clone();
     Ok((
-        WorkloadStats::from_samples(samples, err_count, elapsed),
+        WorkloadStats::from_samples(tag, pace.requests, samples, started.elapsed())?,
         next_nonce,
     ))
 }
 
-async fn query_admin_audit_records(
+/// Requires a successful response before interpreting administrative evidence.
+async fn admin_get(
     admin_url: &str,
     cert_path: &Path,
-    query: &str,
-) -> Result<usize, String> {
+    path: &str,
+) -> Result<wire::Response, String> {
     let req = Request::get().with_header(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {ADMIN_TOKEN}"))
             .map_err(|e| format!("admin auth header: {e}"))?,
     );
-    let resp = wire::send_async(
-        &format!("{admin_url}/admin/v1/audit?{query}"),
-        Some(cert_path),
-        &req,
-    )
-    .await
-    .map_err(|e| format!("query /admin/v1/audit?{query}: {e}"))?;
+    let resp = wire::send_async(&format!("{admin_url}{path}"), Some(cert_path), &req)
+        .await
+        .map_err(|e| format!("GET {path} failed: {e}"))?;
     if resp.status() != StatusCode::OK {
+        return Err(format!("GET {path} returned {}", resp.status()));
+    }
+    Ok(resp)
+}
+
+const AUDIT_LIMIT: usize = carozo::MAX_AUDIT_QUERY_LIMIT as usize;
+
+async fn audit_page(admin_url: &str, cert_path: &Path, filter: &str) -> Result<Value, String> {
+    let path = format!("/admin/v1/audit?limit={AUDIT_LIMIT}{filter}");
+    let resp = admin_get(admin_url, cert_path, &path).await?;
+    serde_json::from_slice(resp.body()).map_err(|e| format!("decode audit records: {e}"))
+}
+
+/// Verifies each event and the exclusive cursor against the expected remaining
+/// requests. A missing or repeated page cannot satisfy the audit check.
+fn check_audit_page(
+    page: &Value,
+    event: &str,
+    client: &str,
+    mut after: u64,
+    remaining: usize,
+) -> Result<u64, String> {
+    let records = page["records"].as_array().ok_or("missing audit records")?;
+    let expected = remaining.min(AUDIT_LIMIT);
+    if records.len() != expected {
         return Err(format!(
-            "/admin/v1/audit?{query} returned status {}",
-            resp.status()
+            "{event} audit page after {after} has {} records, expected {expected}",
+            records.len()
         ));
     }
-    let page: Value = serde_json::from_slice(resp.body())
-        .map_err(|e| format!("decode /admin/v1/audit?{query} JSON: {e}"))?;
-    let count = page["records"]
-        .as_array()
-        .ok_or_else(|| format!("/admin/v1/audit?{query} omitted records array"))?
-        .len();
-    Ok(count)
+    for record in records {
+        if record["event"] != event || record["fields"]["client"] != client {
+            return Err(format!("expected {event} audit records for {client}"));
+        }
+        after = record["seq"]
+            .as_u64()
+            .filter(|seq| *seq > after)
+            .ok_or_else(|| format!("{event} audit sequence did not advance past {after}"))?;
+    }
+    let expected_cursor = (remaining > expected).then_some(after);
+    if page["next_cursor"] != json!(expected_cursor) {
+        return Err(format!("unexpected {event} audit cursor after {after}"));
+    }
+    Ok(after)
+}
+
+/// The load database is fresh. Each successful request must persist one event.
+async fn verify_audit_records(
+    admin_url: &str,
+    cert_path: &Path,
+    event: &str,
+    client: &str,
+    expected: usize,
+) -> Result<(), String> {
+    let mut after = 0;
+    for offset in (0..expected).step_by(AUDIT_LIMIT) {
+        let filter = format!("&event={event}&after_seq={after}");
+        let page = audit_page(admin_url, cert_path, &filter).await?;
+        after = check_audit_page(&page, event, client, after, expected - offset)?;
+    }
+    Ok(())
 }
 
 async fn run_pg_benchmarks(
@@ -1064,6 +1175,7 @@ async fn run_pg_benchmarks(
     connector: &TlsConnector,
     admin_verifier: &Path,
     pg_url: &str,
+    targets: &mut Targets,
 ) -> Result<(), String> {
     let pg_port = free_loopback_port()?;
     let pg_admin_port = free_loopback_port()?;
@@ -1125,35 +1237,15 @@ async fn run_pg_benchmarks(
     )
     .await?;
     let pg_idle_rss_kib = process_rss_kib(pg_server.pid())?;
-    let pg_idle_rss_mb = pg_idle_rss_kib as f64 / 1024.0;
+    let pg_idle_rss_mib = pg_idle_rss_kib as f64 / 1024.0;
     println!("metric pg_startup_to_ready: ms={pg_startup_ms:.2}");
-    println!("metric pg_rss_at_rest: rss_mb={pg_idle_rss_mb:.2} rss_kib={pg_idle_rss_kib}");
+    println!("metric pg_rss_at_rest: rss_mib={pg_idle_rss_mib:.2} rss_kib={pg_idle_rss_kib}");
 
     // Workload A: PostgreSQL token refresh rotation + AuditSink
-    let refresh_stats = run_refresh_rotation_workload(
-        pg_addr,
-        &pg_base_url,
-        &args.cert_path,
-        connector,
-        args.pg_target_rps,
-        args.pg_duration_secs,
-    )
-    .await?;
-    println!(
-        "metric pg_token_refresh_rotation: reqs={} errors={} rps={:.0} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3}",
-        refresh_stats.reqs,
-        refresh_stats.errors,
-        refresh_stats.rps,
-        refresh_stats.p50_ms,
-        refresh_stats.p95_ms,
-        refresh_stats.p99_ms,
-    );
-    if refresh_stats.errors > 0 || refresh_stats.reqs == 0 {
-        return Err(format!(
-            "PostgreSQL refresh rotation failed (reqs={}, errors={})",
-            refresh_stats.reqs, refresh_stats.errors
-        ));
-    }
+    let refresh_stats =
+        run_refresh_rotation_workload(pg_addr, &pg_base_url, &args.cert_path, connector, args.pg)
+            .await?;
+    refresh_stats.report_issuance("pg_token_refresh_rotation");
 
     // Prime an active DPoP-Nonce before driving concurrent PAR and client_credentials workloads.
     let token_uri = format!("{pg_base_url}/oauth2/token");
@@ -1178,25 +1270,10 @@ async fn run_pg_benchmarks(
         Arc::clone(&client_key),
         Arc::clone(&dpop_key),
         initial_nonce,
-        args.pg_target_rps,
-        args.pg_duration_secs,
+        args.pg,
     )
     .await?;
-    println!(
-        "metric pg_par_private_key_jwt_dpop: reqs={} errors={} rps={:.0} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3}",
-        par_stats.reqs,
-        par_stats.errors,
-        par_stats.rps,
-        par_stats.p50_ms,
-        par_stats.p95_ms,
-        par_stats.p99_ms,
-    );
-    if par_stats.errors > 0 || par_stats.reqs == 0 {
-        return Err(format!(
-            "PostgreSQL PAR workload failed (reqs={}, errors={})",
-            par_stats.reqs, par_stats.errors
-        ));
-    }
+    par_stats.report_issuance("pg_par_private_key_jwt_dpop");
 
     // Workload C: PostgreSQL client_credentials + private_key_jwt + DPoP + AuditSink
     let (cc_stats, _) = run_signed_dpop_workload(
@@ -1208,85 +1285,47 @@ async fn run_pg_benchmarks(
         Arc::clone(&client_key),
         Arc::clone(&dpop_key),
         next_nonce,
-        args.pg_target_rps,
-        args.pg_duration_secs,
+        args.pg,
     )
     .await?;
-    println!(
-        "metric pg_client_credentials_dpop: reqs={} errors={} rps={:.0} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3}",
-        cc_stats.reqs,
-        cc_stats.errors,
-        cc_stats.rps,
-        cc_stats.p50_ms,
-        cc_stats.p95_ms,
-        cc_stats.p99_ms,
-    );
-    if cc_stats.errors > 0 || cc_stats.reqs == 0 {
-        return Err(format!(
-            "PostgreSQL client_credentials workload failed (reqs={}, errors={})",
-            cc_stats.reqs, cc_stats.errors
-        ));
-    }
+    cc_stats.report_issuance("pg_client_credentials_dpop");
 
-    // AuditSink verification + loaded RSS check
     let loaded_rss_kib = process_rss_kib(pg_server.pid())?;
-    let loaded_rss_mb = loaded_rss_kib as f64 / 1024.0;
-    let total_page = query_admin_audit_records(&pg_admin_url, &args.cert_path, "limit=200").await?;
-    let refresh_audit = query_admin_audit_records(
-        &pg_admin_url,
-        &args.cert_path,
-        "event=refresh_token_rotated&limit=200",
-    )
-    .await?;
-    let par_audit = query_admin_audit_records(
-        &pg_admin_url,
-        &args.cert_path,
-        "event=par_request_pushed&limit=200",
-    )
-    .await?;
-    let cc_audit = query_admin_audit_records(
-        &pg_admin_url,
-        &args.cert_path,
-        "event=client_credentials_issued&limit=200",
-    )
-    .await?;
+    let loaded_rss_mib = loaded_rss_kib as f64 / 1024.0;
+    let page = audit_page(&pg_admin_url, &args.cert_path, "").await?;
+    let total_page = page["records"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or("empty audit page")?
+        .len();
+    for (event, client, count) in [
+        ("refresh_token_rotated", "load-client", refresh_stats.reqs),
+        ("par_request_pushed", PG_SERVICE_CLIENT, par_stats.reqs),
+        (
+            "client_credentials_issued",
+            PG_SERVICE_CLIENT,
+            cc_stats.reqs,
+        ),
+    ] {
+        verify_audit_records(&pg_admin_url, &args.cert_path, event, client, count).await?;
+    }
 
-    let metrics_req = Request::get().with_header(
-        AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {ADMIN_TOKEN}"))
-            .map_err(|e| format!("admin auth header: {e}"))?,
-    );
-    let metrics_resp = wire::send_async(
-        &format!("{pg_admin_url}/metrics"),
-        Some(&args.cert_path),
-        &metrics_req,
-    )
-    .await
-    .map_err(|e| format!("scrape postgres /metrics: {e}"))?;
-    if metrics_resp.status() != StatusCode::OK {
-        return Err(format!(
-            "postgres /metrics returned status {}",
-            metrics_resp.status()
-        ));
-    }
-    let metrics_text = String::from_utf8_lossy(metrics_resp.body());
-    let audit_sink_zero = metrics_text
-        .lines()
-        .any(|line| line.trim() == "persica_audit_sink_errors_total 0");
-    println!(
-        "metric pg_audit_sink_verification: page_records={total_page} refresh_token_rotated_sampled={refresh_audit} par_request_pushed_sampled={par_audit} client_credentials_issued_sampled={cc_audit} audit_sink_errors_zero={audit_sink_zero} loaded_rss_mb={loaded_rss_mb:.2} loaded_rss_kib={loaded_rss_kib}"
-    );
-    if total_page == 0 || refresh_audit == 0 || par_audit == 0 || cc_audit == 0 {
-        return Err(format!(
-            "expected non-zero persisted PostgreSQL audit records for all workloads \
-             (page={total_page}, refresh_token_rotated={refresh_audit}, \
-             par_request_pushed={par_audit}, client_credentials_issued={cc_audit})"
-        ));
-    }
-    if !audit_sink_zero {
+    let metrics = admin_get(&pg_admin_url, &args.cert_path, "/metrics").await?;
+    if metric(metrics.body(), "persica_audit_sink_errors_total ")?.parse::<u64>() != Ok(0) {
         return Err("expected persica_audit_sink_errors_total 0 in PostgreSQL /metrics".into());
     }
+    println!(
+        "metric pg_audit_sink_verification: page_records={total_page} refresh_token_rotated={} par_request_pushed={} client_credentials_issued={} audit_sink_errors_zero=true loaded_rss_mib={loaded_rss_mib:.2} loaded_rss_kib={loaded_rss_kib}",
+        refresh_stats.reqs, par_stats.reqs, cc_stats.reqs
+    );
 
+    if args.enforce_targets {
+        targets.under("pg_startup_to_ready", pg_startup_ms, 500.0, "ms");
+        targets.idle_rss("pg_rss_at_rest", pg_idle_rss_kib);
+        targets.issuance("pg_token_refresh_rotation", &refresh_stats);
+        targets.issuance("pg_par_private_key_jwt_dpop", &par_stats);
+        targets.issuance("pg_client_credentials_dpop", &cc_stats);
+    }
     pg_server.stop();
     Ok(())
 }
@@ -1396,15 +1435,21 @@ async fn run_rate_limit_benchmark(
     }
 
     for h in handles {
-        let _ = h.await;
+        h.await
+            .map_err(|e| format!("rate limit worker failed: {e}"))?;
     }
-    let elapsed = started.elapsed().as_secs_f64();
+    let elapsed = started.elapsed();
     let perm_count = permitted.load(Ordering::Relaxed);
     let lim_count = limited.load(Ordering::Relaxed);
     let miss_ra_count = missing_retry_after.load(Ordering::Relaxed);
     let err_count = errors.load(Ordering::Relaxed);
     let samples = latencies.lock().await.clone();
-    let stats = WorkloadStats::from_samples(samples, err_count, elapsed);
+    if err_count > 0 || miss_ra_count > 0 {
+        return Err(format!(
+            "rate-limit burst observed errors={err_count}, missing_retry_after={miss_ra_count}"
+        ));
+    }
+    let stats = WorkloadStats::from_samples("rate limit", total_expected, samples, elapsed)?;
 
     // Confirm server remains healthy and responsive after the concurrent burst.
     let (mut probe_send, probe_driver) = open_h2_client(rl_addr, connector).await?;
@@ -1430,11 +1475,6 @@ async fn run_rate_limit_benchmark(
             "rate-limit server /healthz returned {health_status} after concurrent burst"
         ));
     }
-    if err_count > 0 || miss_ra_count > 0 {
-        return Err(format!(
-            "rate-limit burst observed errors={err_count}, missing_retry_after={miss_ra_count}"
-        ));
-    }
     if perm_count != ceiling || lim_count != total_expected - ceiling {
         return Err(format!(
             "rate-limit ceiling violated under rotating X-Forwarded-For headers \
@@ -1446,28 +1486,150 @@ async fn run_rate_limit_benchmark(
     Ok(())
 }
 
-/// Parses `persica_http_request_duration_seconds_{sum,count}{surface="public"}`
-/// from Prometheus `/metrics` output to compute exact server-side mean handler
-/// latency in microseconds.
-fn scrape_public_handler_mean_us(metrics_text: &str) -> Option<(f64, u64)> {
-    let mut sum_secs = None;
-    let mut count = None;
-    for line in metrics_text.lines() {
-        if let Some(rest) =
-            line.strip_prefix("persica_http_request_duration_seconds_sum{surface=\"public\"} ")
-        {
-            sum_secs = rest.trim().parse::<f64>().ok();
-        } else if let Some(rest) =
-            line.strip_prefix("persica_http_request_duration_seconds_count{surface=\"public\"} ")
-        {
-            count = rest.trim().parse::<u64>().ok();
+/// Requires a unique sample from the Prometheus metrics endpoint.
+fn metric<'a>(body: &'a [u8], prefix: &str) -> Result<&'a str, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 in /metrics")?;
+    let mut samples = text.lines().filter_map(|line| line.strip_prefix(prefix));
+    match (samples.next(), samples.next()) {
+        (Some(value), None) => Ok(value.trim()),
+        _ => Err(format!(
+            "expected one /metrics sample for {}",
+            prefix.trim()
+        )),
+    }
+}
+
+/// Public requests include readiness probes and warmup traffic. Measure the
+/// difference between two snapshots while only the timed JWKS requests run.
+struct PublicHistogram {
+    count: usize,
+    sum: Duration,
+}
+
+impl PublicHistogram {
+    fn parse(body: &[u8]) -> Result<Self, String> {
+        let count = metric(
+            body,
+            "persica_http_request_duration_seconds_count{surface=\"public\"} ",
+        )?
+        .parse::<usize>()
+        .map_err(|_| "invalid public request count")?;
+        let seconds = metric(
+            body,
+            "persica_http_request_duration_seconds_sum{surface=\"public\"} ",
+        )?
+        .parse::<f64>()
+        .map_err(|_| "invalid public handler duration")?;
+        let sum =
+            Duration::try_from_secs_f64(seconds).map_err(|_| "invalid public handler duration")?;
+        if count == 0 || sum.is_zero() {
+            return Err("empty public handler histogram after warmup".into());
         }
+        Ok(Self { count, sum })
     }
-    let (sum, cnt) = (sum_secs?, count?);
-    if cnt == 0 {
-        return None;
+
+    fn mean_us_since(&self, before: &Self, expected: usize) -> Result<f64, String> {
+        if expected == 0 || self.count.checked_sub(before.count) != Some(expected) {
+            return Err(format!(
+                "expected {expected} JWKS observations, public count changed from {} to {}",
+                before.count, self.count
+            ));
+        }
+        let elapsed = self
+            .sum
+            .checked_sub(before.sum)
+            .filter(|d| !d.is_zero())
+            .ok_or("public handler duration did not increase during the JWKS workload")?;
+        Ok(elapsed.as_nanos() as f64 / expected as f64 / 1000.0)
     }
-    Some((sum * 1_000_000.0 / (cnt as f64), cnt))
+}
+
+async fn run_jwks(
+    addr: SocketAddr,
+    base_url: &str,
+    admin_url: &str,
+    connector: &TlsConnector,
+    args: &Args,
+) -> Result<f64, String> {
+    let pace = args.jwks;
+    let uri = format!("{base_url}/oauth2/jwks");
+    let mut warmed = Vec::with_capacity(pace.workers);
+    let mut document = Bytes::new();
+    for _ in 0..pace.workers {
+        let (mut send, driver) = open_h2_client(addr, connector).await?;
+        for _ in 0..16 {
+            let (status, body) =
+                h2_request(&mut send, Method::GET, &uri, None, Bytes::new()).await?;
+            if status != StatusCode::OK {
+                return Err(format!("JWKS warmup returned {status}"));
+            }
+            if document.is_empty() {
+                let json: Value =
+                    serde_json::from_slice(&body).map_err(|_| "invalid JWKS response")?;
+                if !json["keys"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|key| key["kid"] == "es256-fixture"))
+                {
+                    return Err("JWKS omits the fixture signing key".into());
+                }
+                document = body;
+            } else if body != document {
+                return Err("JWKS changed during warmup".into());
+            }
+        }
+        warmed.push((send, driver));
+    }
+
+    let before = PublicHistogram::parse(
+        admin_get(admin_url, &args.cert_path, "/metrics")
+            .await?
+            .body(),
+    )?;
+    let mut tasks = tokio::task::JoinSet::new();
+    let started = Instant::now();
+    for (idx, (mut send, driver)) in warmed.into_iter().enumerate() {
+        let uri = uri.clone();
+        let document = document.clone();
+        tasks.spawn(async move {
+            let mut local = Vec::new();
+            for step in pace.steps(idx) {
+                pace.wait(started, step).await;
+                let t0 = Instant::now();
+                let (status, body) =
+                    h2_request(&mut send, Method::GET, &uri, None, Bytes::new()).await?;
+                let latency = t0.elapsed();
+                if status != StatusCode::OK || body != document {
+                    return Err(format!(
+                        "JWKS request {step} failed or changed the document (status {status})"
+                    ));
+                }
+                local.push(latency.as_micros() as u64);
+            }
+            drop(send);
+            driver.abort();
+            Ok(local)
+        });
+    }
+    let mut samples = Vec::new();
+    while let Some(task) = tasks.join_next().await {
+        samples.extend(task.map_err(|e| format!("JWKS worker failed: {e}"))??);
+    }
+    let stats = WorkloadStats::from_samples("JWKS", pace.requests, samples, started.elapsed())?;
+    let after = PublicHistogram::parse(
+        admin_get(admin_url, &args.cert_path, "/metrics")
+            .await?
+            .body(),
+    )?;
+    let mean = after.mean_us_since(&before, stats.reqs)?;
+    println!(
+        "metric jwks_cache_hit: reqs={} errors=0 rps={:.0} server_handler_mean_us={mean:.2} client_rtt_p50_us={:.0} client_rtt_p95_us={:.0} client_rtt_p99_us={:.0} target_handler_us=<100",
+        stats.reqs,
+        stats.rps,
+        stats.p50_ms * 1000.0,
+        stats.p95_ms * 1000.0,
+        stats.p99_ms * 1000.0,
+    );
+    Ok(mean)
 }
 
 fn free_loopback_port() -> Result<u16, String> {
@@ -1608,8 +1770,8 @@ fn bench_crypto() {
         "metric es256_verify_per_core: mean_us={es256_mean_us:.2} ops_per_sec={es256_ops:.0} target_ops_per_sec=>1000"
     );
     assert!(
-        es256_ops > 1_000.0,
-        "ES256 verification throughput {es256_ops:.0} ops/s fell below 1000 ops/s target"
+        es256_ops.is_finite() && es256_ops > 1_000.0,
+        "ES256 verification measured {es256_ops:.2} ops/s, expected over 1000 ops/s"
     );
 
     // Ed25519 verification (single core, no IO)
@@ -1629,8 +1791,8 @@ fn bench_crypto() {
         "metric ed25519_verify_per_core: mean_us={ed25519_mean_us:.2} ops_per_sec={ed25519_ops:.0} target_ops_per_sec=>5000"
     );
     assert!(
-        ed25519_ops > 5_000.0,
-        "Ed25519 verification throughput {ed25519_ops:.0} ops/s fell below 5000 ops/s target"
+        ed25519_ops.is_finite() && ed25519_ops > 5_000.0,
+        "Ed25519 verification measured {ed25519_ops:.2} ops/s, expected over 5000 ops/s"
     );
 }
 
@@ -1638,7 +1800,16 @@ struct TempWorkDir(PathBuf);
 
 impl TempWorkDir {
     fn create(path: PathBuf) -> Result<Self, String> {
-        fs::create_dir_all(&path).map_err(|e| format!("mkdir: {e}"))?;
+        // Only the creator owns cleanup, even if a PID is reused.
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&path)
+            .map_err(|e| format!("mkdir {}: {e}", path.display()))?;
         Ok(Self(path))
     }
 
@@ -1728,123 +1899,17 @@ async fn run(args: Args) -> Result<(), String> {
 
     // Measure idle RSS right after readiness
     let idle_rss_kib = process_rss_kib(pid)?;
-    let idle_rss_mb = idle_rss_kib as f64 / 1024.0;
-    println!("metric rss_at_rest: rss_mb={idle_rss_mb:.2} rss_kib={idle_rss_kib} target_mb=<50");
+    let idle_rss_mib = idle_rss_kib as f64 / 1024.0;
+    println!("metric rss_at_rest: rss_mib={idle_rss_mib:.2} rss_kib={idle_rss_kib}");
 
-    // 4. Warm-cache GET /oauth2/jwks paced at 10,000 req/s (plus peak throughput)
-    let jwks_uri = Arc::new(format!("{base_url}/oauth2/jwks"));
-    let jwks_workers: usize = 8;
-    let per_worker = args.jwks_requests / jwks_workers;
-    let jwks_interval_us = (1_000_000.0 * (jwks_workers as f64) / 10_000.0) as u64;
-    let jwks_latencies = Arc::new(Mutex::new(Vec::<u64>::with_capacity(args.jwks_requests)));
-    let jwks_errors = Arc::new(AtomicUsize::new(0));
-    let mut jwks_handles = Vec::with_capacity(jwks_workers);
-    let jwks_start = Instant::now();
-    for idx in 0..jwks_workers {
-        let conn = connector.clone();
-        let uri = Arc::clone(&jwks_uri);
-        let lats = Arc::clone(&jwks_latencies);
-        let errs = Arc::clone(&jwks_errors);
-        jwks_handles.push(tokio::spawn(async move {
-            let (mut send, driver) = match open_h2_client(addr, &conn).await {
-                Ok(pair) => pair,
-                Err(_) => {
-                    errs.fetch_add(per_worker, Ordering::Relaxed);
-                    return;
-                }
-            };
-            // Warm TLS/h2 connection with 16 requests before timing.
-            for _ in 0..16 {
-                let _ = h2_request(&mut send, Method::GET, &uri, None, Bytes::new()).await;
-            }
-            let mut local = Vec::with_capacity(per_worker);
-            let stagger =
-                Duration::from_micros((jwks_interval_us / jwks_workers as u64) * idx as u64);
-            let worker_start = Instant::now() + stagger;
-            for step in 0..per_worker {
-                let target_time =
-                    worker_start + Duration::from_micros(jwks_interval_us * step as u64);
-                let now = Instant::now();
-                if target_time > now {
-                    tokio::time::sleep(target_time - now).await;
-                }
-                let t0 = Instant::now();
-                match h2_request(&mut send, Method::GET, &uri, None, Bytes::new()).await {
-                    Ok((StatusCode::OK, _)) => {
-                        local.push(t0.elapsed().as_micros() as u64);
-                    }
-                    _ => {
-                        errs.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            drop(send);
-            driver.abort();
-            lats.lock().await.extend_from_slice(&local);
-        }));
-    }
-    for h in jwks_handles {
-        let _ = h.await;
-    }
-    let jwks_elapsed = jwks_start.elapsed().as_secs_f64();
-    let jwks_err_count = jwks_errors.load(Ordering::Relaxed);
-    let mut jwks_sorted = jwks_latencies.lock().await.clone();
-    jwks_sorted.sort_unstable();
-    let jwks_rps = jwks_sorted.len() as f64 / jwks_elapsed;
-    let metrics_req = Request::get().with_header(
-        AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {ADMIN_TOKEN}"))
-            .map_err(|e| format!("admin auth header: {e}"))?,
-    );
-    let metrics_resp = wire::send_async(
-        &format!("{admin_url}/metrics"),
-        Some(&args.cert_path),
-        &metrics_req,
-    )
-    .await
-    .map_err(|e| format!("scrape metrics: {e}"))?;
-    let server_handler_mean_us =
-        scrape_public_handler_mean_us(&String::from_utf8_lossy(metrics_resp.body()))
-            .map(|(mean, _)| mean)
-            .unwrap_or(0.0);
-    println!(
-        "metric jwks_cache_hit: reqs={} errors={} rps={:.0} server_handler_mean_us={server_handler_mean_us:.2} client_rtt_p50_us={} client_rtt_p95_us={} client_rtt_p99_us={} target_handler_us=<100",
-        jwks_sorted.len(),
-        jwks_err_count,
-        jwks_rps,
-        percentile_us(&jwks_sorted, 50.0),
-        percentile_us(&jwks_sorted, 95.0),
-        percentile_us(&jwks_sorted, 99.0),
-    );
-    if jwks_err_count > 0 {
-        return Err(format!("jwks load test observed {jwks_err_count} errors"));
-    }
+    // 4. Warm-cache GET /oauth2/jwks paced at 10,000 req/s.
+    let server_handler_mean_us = run_jwks(addr, &base_url, &admin_url, &connector, &args).await?;
 
     // 5. Real ES256 token issuance at target RPS over TLS 1.3 / HTTP/2
-    let token_stats = run_refresh_rotation_workload(
-        addr,
-        &base_url,
-        &args.cert_path,
-        &connector,
-        args.token_target_rps,
-        args.token_duration_secs,
-    )
-    .await?;
-    println!(
-        "metric token_issuance_es256: reqs={} errors={} rps={:.0} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} target_p50_ms=<3 target_p99_ms=<15",
-        token_stats.reqs,
-        token_stats.errors,
-        token_stats.rps,
-        token_stats.p50_ms,
-        token_stats.p95_ms,
-        token_stats.p99_ms,
-    );
-    if token_stats.errors > 0 {
-        return Err(format!(
-            "token load test observed {} errors",
-            token_stats.errors
-        ));
-    }
+    let token_stats =
+        run_refresh_rotation_workload(addr, &base_url, &args.cert_path, &connector, args.token)
+            .await?;
+    token_stats.report_issuance("token_issuance_es256");
 
     // 6. Resident memory per idle keep-alive TLS 1.3 / HTTP/2 connection
     // Launch a fresh idle server so RSS delta reflects idle connections cleanly.
@@ -1896,16 +1961,24 @@ async fn run(args: Args) -> Result<(), String> {
             }
         }
     }
-    let open_count = held.len();
     let loaded_rss_kib = process_rss_kib(idle_pid)?;
-    let delta_kib = loaded_rss_kib.saturating_sub(base_idle_rss_kib);
-    let kib_per_conn = if open_count > 0 {
-        delta_kib as f64 / open_count as f64
-    } else {
-        0.0
-    };
+    let open_count = held
+        .iter()
+        .filter(|(_, driver)| !driver.is_finished())
+        .count();
+    if open_count != args.idle_connections {
+        return Err(format!(
+            "kept only {open_count} of {} requested idle connections open",
+            args.idle_connections
+        ));
+    }
+    let delta_kib = loaded_rss_kib
+        .checked_sub(base_idle_rss_kib)
+        .filter(|v| *v > 0)
+        .ok_or("resident memory did not increase with idle connections")?;
+    let kib_per_conn = delta_kib as f64 / open_count as f64;
     println!(
-        "metric rss_per_idle_connection: open_conns={open_count} base_kib={base_idle_rss_kib} loaded_kib={loaded_rss_kib} kib_per_conn={kib_per_conn:.2} target_kib=<64"
+        "metric rss_per_idle_connection: open_conns={open_count} base_kib={base_idle_rss_kib} loaded_kib={loaded_rss_kib} kib_per_conn={kib_per_conn:.2}"
     );
 
     for (send, driver) in held {
@@ -1917,51 +1990,55 @@ async fn run(args: Args) -> Result<(), String> {
     // 7. RateLimiter contention and unverified X-Forwarded-For refusal benchmark
     run_rate_limit_benchmark(&args, work_dir, &connector, &admin_verifier).await?;
 
+    let mut targets = Targets::default();
+    targets.under(
+        "jwks_cache_hit handler mean",
+        server_handler_mean_us,
+        100.0,
+        "us",
+    );
+    targets.issuance("token_issuance_es256", &token_stats);
+
+    // Keep the historical standalone checks. Release qualification uses the
+    // decimal MB and KB limits and covers every measured cold start.
+    if args.enforce_targets {
+        targets.under("startup_to_ready max", startup_samples_ms[2], 500.0, "ms");
+        targets.idle_rss("rss_at_rest", idle_rss_kib);
+        targets.under(
+            "rss_per_idle_connection",
+            kib_per_conn * 1024.0 / 1000.0,
+            64.0,
+            "KB",
+        );
+    } else {
+        targets.under(
+            "startup_to_ready median",
+            startup_samples_ms[1],
+            500.0,
+            "ms",
+        );
+        targets.under("rss_at_rest", idle_rss_mib, 50.0, "MiB");
+        targets.under("rss_per_idle_connection", kib_per_conn, 64.0, "KiB");
+    }
+
     // 8. Optional PostgreSQL 18 release load benchmarks
     if let Some(pg_url) = args.postgres_url.as_deref() {
-        run_pg_benchmarks(&args, work_dir, &connector, &admin_verifier, pg_url).await?;
+        run_pg_benchmarks(
+            &args,
+            work_dir,
+            &connector,
+            &admin_verifier,
+            pg_url,
+            &mut targets,
+        )
+        .await?;
     }
-
-    if open_count < args.idle_connections {
-        return Err(format!(
-            "opened only {open_count} of {} requested idle connections",
-            args.idle_connections
-        ));
-    }
-    if startup_samples_ms[1] >= 500.0 {
-        return Err(format!(
-            "startup median {:.2} ms exceeded 500 ms target",
-            startup_samples_ms[1]
-        ));
-    }
-    if idle_rss_mb >= 50.0 {
-        return Err(format!(
-            "idle RSS {idle_rss_mb:.2} MB exceeded 50 MB target"
-        ));
-    }
-    if server_handler_mean_us >= 100.0 {
-        return Err(format!(
-            "JWKS server handler mean {server_handler_mean_us:.2} us exceeded 100 us target"
-        ));
-    }
-    if token_stats.p50_ms >= 3.0 || token_stats.p99_ms >= 15.0 {
-        return Err(format!(
-            "token issuance p50={:.3} ms p99={:.3} ms exceeded <3 ms / <15 ms targets",
-            token_stats.p50_ms, token_stats.p99_ms
-        ));
-    }
-    if kib_per_conn >= 64.0 {
-        return Err(format!(
-            "idle connection RSS {kib_per_conn:.2} KiB/conn exceeded 64 KiB target"
-        ));
-    }
-
-    Ok(())
+    targets.finish()
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = match parse_args() {
+    let args = match parse_args(env::args().skip(1)) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("load-test: {err}");
@@ -1977,5 +2054,140 @@ async fn main() -> ExitCode {
             eprintln!("load-test: FAILED: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(extra: &[&str]) -> Result<Args, String> {
+        let paths = ["server", "cert", "key", "keys", "verifier"];
+        parse_args(
+            paths
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned),
+        )
+    }
+
+    #[test]
+    fn qualification_requires_postgres_and_valid_sample_sizes() {
+        assert!(!options(&[]).unwrap().enforce_targets);
+        assert!(options(&["--enforce-targets"]).is_err());
+        assert!(
+            options(&["--enforce-targets", "--postgres-url", "local"])
+                .unwrap()
+                .enforce_targets
+        );
+        for flag in [
+            "--idle",
+            "--token-rps",
+            "--token-secs",
+            "--jwks-reqs",
+            "--pg-rps",
+            "--pg-secs",
+        ] {
+            assert!(options(&[flag, "0"]).is_err(), "{flag}");
+        }
+        assert!(options(&["--idle", "16385"]).is_err());
+        assert!(options(&["--token-rps", &usize::MAX.to_string()]).is_err());
+    }
+
+    #[test]
+    fn workers_cover_the_requested_count_once_including_remainders() {
+        let args = options(&["--jwks-reqs", "9", "--token-rps", "1", "--token-secs", "1"]).unwrap();
+        for (pace, expected) in [(args.token, 1), (args.jwks, 9), (args.pg, 750)] {
+            let mut steps: Vec<_> = (0..pace.workers).flat_map(|i| pace.steps(i)).collect();
+            steps.sort_unstable();
+            assert_eq!(steps, (0..expected).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn incomplete_or_invalid_runs_cannot_supply_percentiles() {
+        let elapsed = Duration::from_secs(1);
+        for (expected, samples, time) in [
+            (0, vec![], elapsed),
+            (2, vec![1], elapsed),
+            (1, vec![0], elapsed),
+            (1, vec![1], Duration::ZERO),
+        ] {
+            assert!(WorkloadStats::from_samples("refresh", expected, samples, time).is_err());
+        }
+    }
+
+    #[test]
+    fn equality_fails_both_issuance_limits_and_decimal_memory_limits_apply() {
+        let samples = vec![15_000, 3_000, 2_999];
+        let stats = WorkloadStats::from_samples("PAR", 3, samples, Duration::from_secs(1)).unwrap();
+        let mut targets = Targets::default();
+        targets.issuance("PAR", &stats);
+        targets.idle_rss("small process", 48_828);
+        targets.idle_rss("large process", 48_829);
+        let failure = targets.finish().unwrap_err();
+        assert!(failure.contains("PAR p50") && failure.contains("PAR p99"));
+        assert!(failure.contains("large process") && !failure.contains("small process"));
+    }
+
+    fn histogram(count: usize, sum: &str) -> String {
+        format!(
+            "persica_http_request_duration_seconds_count{{surface=\"public\"}} {count}\n\
+                 persica_http_request_duration_seconds_sum{{surface=\"public\"}} {sum}\n"
+        )
+    }
+
+    #[test]
+    fn jwks_mean_excludes_warmup_and_requires_exact_counter_deltas() {
+        let before = PublicHistogram::parse(histogram(129, "0.001").as_bytes()).unwrap();
+        let after = PublicHistogram::parse(histogram(131, "0.001200000").as_bytes()).unwrap();
+        assert_eq!(after.mean_us_since(&before, 2).unwrap(), 100.0);
+        assert!(after.mean_us_since(&before, 3).is_err());
+        assert!(before.mean_us_since(&after, 2).is_err());
+        let stalled = PublicHistogram::parse(histogram(131, "0.001").as_bytes()).unwrap();
+        assert!(stalled.mean_us_since(&before, 2).is_err());
+    }
+
+    #[test]
+    fn invalid_or_duplicate_histograms_never_report_zero_latency() {
+        assert!(PublicHistogram::parse(b"").is_err());
+        assert!(PublicHistogram::parse(histogram(0, "0.01").as_bytes()).is_err());
+        assert!(PublicHistogram::parse(histogram(1, "1").repeat(2).as_bytes()).is_err());
+        for value in ["NaN", "inf", "0", "-1", "invalid"] {
+            assert!(PublicHistogram::parse(histogram(1, value).as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn audit_pages_require_complete_ordered_records_and_matching_cursors() {
+        let records = (1..=AUDIT_LIMIT)
+            .map(|seq| json!({"seq":seq,"event":"par_request_pushed","fields":{"client":"test"}}))
+            .collect::<Vec<_>>();
+        let mut page = json!({"records":records, "next_cursor":AUDIT_LIMIT});
+        let check = |page: &Value, after, remaining| {
+            check_audit_page(page, "par_request_pushed", "test", after, remaining)
+        };
+        let cursor = check(&page, 0, AUDIT_LIMIT + 1).unwrap();
+        assert!(check(&page, cursor, AUDIT_LIMIT + 1).is_err());
+        assert!(check(&page, 0, AUDIT_LIMIT).is_err());
+        page["next_cursor"] = Value::Null;
+        assert!(check(&page, 0, AUDIT_LIMIT + 1).is_err());
+        assert!(check(&page, 0, AUDIT_LIMIT).is_ok());
+        page["records"][1]["fields"]["client"] = json!("other");
+        assert!(check(&page, 0, AUDIT_LIMIT).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_creator_owns_the_private_work_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = env::temp_dir().join(format!("load-directory-test-{}", std::process::id()));
+        let guard = TempWorkDir::create(path.clone()).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(TempWorkDir::create(path.clone()).is_err());
+        assert!(path.exists());
+        drop(guard);
+        assert!(!path.exists());
     }
 }

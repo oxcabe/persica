@@ -44,7 +44,7 @@ use serde_json::Value;
 use crate::cargo_meta::workspace_bin;
 use crate::process::{
     DEFAULT_STARTUP_TIMEOUT, EphemeralPostgres, ManagedProcess, PersicaProcess, TempWorkDir,
-    has_tool, loopback_http_get, probe_free_ports, require_tool, run_checked, run_checked_async,
+    loopback_http_get, probe_free_ports, require_tool, run_checked, run_checked_async,
     run_streaming_async, run_with_stdin, set_mode,
 };
 
@@ -59,6 +59,7 @@ pub async fn run(root: &Path) -> Result<(), String> {
         "initdb",
         "pg_ctl",
         "createdb",
+        "kubectl",
         "otelcol",
         "promtool",
         "prometheus",
@@ -996,77 +997,16 @@ email_verified = true
 
 fn verify_k8s_manifests(root: &Path) -> Result<(), String> {
     let deploy = root.join("deploy/kubernetes");
-    let kubectl = has_tool("kubectl");
-    let base = render_manifests(&deploy.join("base"), None, kubectl)?;
-    validate_manifests(&base, false)?;
-    let managed = render_manifests(&deploy.join("managed"), Some(&base), kubectl)?;
-    validate_manifests(&managed, true)?;
-    let mode = if kubectl {
-        "kubectl kustomize"
-    } else {
-        "local resource lists"
-    };
-    println!(
-        "ok: verified Kubernetes base and managed resources with {mode} and no rendered Secrets"
-    );
-    Ok(())
-}
-
-/// Render offline. On hosts without kubectl, inspect only the local resources
-/// listed by these two Kustomizations and reuse the validated base.
-fn render_manifests(directory: &Path, base: Option<&str>, kubectl: bool) -> Result<String, String> {
-    if kubectl {
+    for (overlay, managed) in [("base", false), ("managed", true)] {
         let mut cmd = Command::new("kubectl");
         cmd.env("KUBECONFIG", "/dev/null")
-            .args(["kustomize"])
-            .arg(directory);
-        run_checked(&mut cmd, "kubectl kustomize")
-    } else {
-        let kust_path = directory.join("kustomization.yaml");
-        let text = fs::read_to_string(&kust_path)
-            .map_err(|e| format!("read {}: {e}", kust_path.display()))?;
-        let mut resources = Vec::new();
-        let mut in_resources = false;
-        for raw_line in text.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if trimmed == "resources:" {
-                in_resources = true;
-                continue;
-            }
-            if in_resources {
-                if raw_line.starts_with(' ') || raw_line.starts_with('-') {
-                    if let Some(item) = trimmed.strip_prefix("- ") {
-                        resources.push(item.trim().to_owned());
-                    }
-                } else {
-                    in_resources = false;
-                }
-            }
-        }
-        if resources.is_empty() {
-            return Err("kustomization.yaml declares no resources".to_owned());
-        }
-        let mut docs = Vec::new();
-        for rel in resources {
-            if rel == "../base"
-                && let Some(base) = base
-            {
-                docs.push(base.to_owned());
-                continue;
-            }
-            if rel.contains('/') || !rel.ends_with(".yaml") {
-                return Err(format!("unsupported local Kubernetes resource {rel}"));
-            }
-            let path = directory.join(&rel);
-            let doc = fs::read_to_string(&path)
-                .map_err(|e| format!("missing kustomize resource {}: {e}", path.display()))?;
-            docs.push(doc);
-        }
-        Ok(docs.join("\n---\n"))
+            .arg("kustomize")
+            .arg(deploy.join(overlay));
+        let rendered = run_checked(&mut cmd, "kubectl kustomize")?;
+        validate_manifests(&rendered, managed)?;
     }
+    println!("ok: rendered the Kubernetes base and managed overlay without Secrets");
+    Ok(())
 }
 
 /// Keep optional controllers out of the base and verify the rollout order,

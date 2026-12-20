@@ -1,18 +1,16 @@
-//! External-tool interoperability verification
-//! (`cargo xtask verify-interop [--pqc] [--grpc] [--prometheus] [--node]`).
+//! Interoperability checks for `cargo xtask verify-interop`.
 //!
-//! Exercises four real third-party client interop surfaces against live
-//! `persica` processes on ephemeral loopback ports:
-//! - `--pqc`: OpenSSL 3.5+ P-384 TLS leaf, ML-DSA-65 active and ES384
-//!   verify-only signing keys, `s_client` hybrid `X25519MLKEM768` and
-//!   `SecP384r1MLKEM1024` negotiation, and RFC 9964 `AKP` JWKS verification.
-//! - `--grpc`: `protoc` schema compilation, `grpcurl` driving
-//!   `grpc.health.v1.Health/Check`, reflection refusal, all 22
-//!   `persica.admin.v1.AdminService` unary RPCs, and `promtool` validation.
-//! - `--prometheus`: `promtool check metrics` and a live `prometheus` instance
-//!   scraping `/metrics` over TLS 1.3 and HTTP/2.
-//! - `--node`: `examples/browser-client/app.js` `verifyIdToken` cross-check
-//!   against a live passkey ID token when `node` is available on `PATH`.
+//! By default, the command runs every check against live `persica` processes
+//! on ephemeral loopback ports. Use one or more options to select checks.
+//! - `--pqc` checks hybrid TLS negotiation with OpenSSL 3.5 or later and
+//!   verifies the ML-DSA-65 and ES384 keys in the JSON Web Key Set (JWKS).
+//! - `--grpc` compiles the schemas with `protoc` and uses `grpcurl` to check
+//!   health, reflection refusal, and the administrative RPCs.
+//! - `--prometheus` validates metrics with `promtool` and verifies that
+//!   Prometheus scrapes `/metrics` over TLS 1.3 and HTTP/2.
+//! - `--client` verifies both discovery documents and the JWKS
+//!   with the independent `openidconnect` client.
+//! - `--node` runs the browser client in Node.js to verify a passkey ID token.
 //!
 //! # Security Invariant
 //!
@@ -21,12 +19,13 @@
 //! cleanly via RAII `Drop` guards.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use http::Method;
 use http::header::{AUTHORIZATION, HeaderValue};
+use persica_testkit::suites::interop;
 use persica_testkit::suites::mfa::{self, MfaConfig};
 use persica_testkit::suites::operations::{self, OperationsConfig};
 use persica_testkit::wire::{self, Request};
@@ -40,37 +39,47 @@ use crate::process::{
 
 const ADMIN_TOKEN: &str = "iam-dev-admin-token-for-local-testing";
 
-/// Runs selected (or all) external interoperability checks against `root`.
-///
-/// # Errors
-///
-/// Returns an error string when any required external tool is missing or any
-/// interoperability check fails.
-pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
-    let mut run_pqc = false;
-    let mut run_grpc = false;
-    let mut run_prom = false;
-    let mut run_node = false;
-    let mut explicit_node = false;
+struct Checks {
+    pqc: bool,
+    grpc: bool,
+    prometheus: bool,
+    client: bool,
+    node: bool,
+}
 
+/// Selects every check by default. Repeated options run the check once.
+fn selected_checks(args: &[String]) -> Result<Checks, String> {
+    let all = args.is_empty();
+    let mut checks = Checks {
+        pqc: all,
+        grpc: all,
+        prometheus: all,
+        client: all,
+        node: all,
+    };
     for arg in args {
         match arg.as_str() {
-            "--pqc" => run_pqc = true,
-            "--grpc" => run_grpc = true,
-            "--prometheus" => run_prom = true,
-            "--node" => {
-                run_node = true;
-                explicit_node = true;
-            }
+            "--pqc" => checks.pqc = true,
+            "--grpc" => checks.grpc = true,
+            "--prometheus" => checks.prometheus = true,
+            "--client" => checks.client = true,
+            "--node" => checks.node = true,
             other => return Err(format!("verify-interop: unrecognized argument '{other}'")),
         }
     }
+    Ok(checks)
+}
 
-    if !run_pqc && !run_grpc && !run_prom && !run_node {
-        run_pqc = true;
-        run_grpc = true;
-        run_prom = true;
-        run_node = true;
+/// Runs the selected checks against temporary loopback servers.
+///
+/// # Errors
+///
+/// Returns an error if an option is unknown, a required tool is missing,
+/// or a check fails.
+pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
+    let checks = selected_checks(args)?;
+    if checks.node {
+        require_tool("node")?;
     }
 
     let mut build = Command::new("cargo");
@@ -80,17 +89,17 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
     run_streaming_async(&mut build, "cargo build -p persica-server").await?;
     let server_bin = workspace_bin(root, "persica", false);
 
-    if run_pqc {
+    if checks.pqc {
         verify_pqc(root, &server_bin).await?;
     }
-    if run_grpc {
+    if checks.grpc {
         verify_grpc(root, &server_bin).await?;
     }
-    if run_prom {
+    if checks.prometheus {
         verify_prometheus(root, &server_bin).await?;
     }
-    if run_node {
-        verify_node(root, &server_bin, explicit_node).await?;
+    if checks.client || checks.node {
+        verify_clients(root, &server_bin, &checks).await?;
     }
 
     println!("verify-interop: ok: requested interoperability checks passed");
@@ -1166,31 +1175,16 @@ async fn verify_prometheus(root: &Path, server_bin: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Optional `node` verification of `examples/browser-client/app.js` `verifyIdToken`.
-async fn verify_node(root: &Path, server_bin: &Path, required: bool) -> Result<(), String> {
-    if !has_tool("node") {
-        if required {
-            return Err(
-                "verify-interop (--node): node is required on PATH when --node is passed"
-                    .to_owned(),
-            );
-        }
-        println!(
-            "note: node is not available on PATH; skipping browser-client verifier cross-check"
-        );
-        return Ok(());
-    }
-
-    let work = TempWorkDir::new("interop-node")?;
+/// Shares one temporary ES256 issuer between the two independent client checks.
+async fn verify_clients(root: &Path, server_bin: &Path, checks: &Checks) -> Result<(), String> {
     let cert_path = root.join("fixtures/tls/dev-certificate.pem");
-    let root_c = root.to_path_buf();
     let mut server = PersicaProcess::spawn_ephemeral(
         server_bin,
         root,
-        "node-mfa-srv",
+        "interop-clients",
         2,
         &[],
-        move |_dir, ports| {
+        |_dir, ports| {
             let public_port = ports[0];
             let admin_port = ports[1];
             Ok(format!(
@@ -1234,29 +1228,50 @@ async fn verify_node(root: &Path, server_bin: &Path, required: bool) -> Result<(
                  display_name = \"Demo User\"\n\
                  email = \"demo@example.test\"\n\
                  email_verified = true\n",
-                root_c.join("fixtures/keys").display(),
-                root_c.join("fixtures/tls/dev-certificate.pem").display(),
-                root_c.join("fixtures/tls/dev-key.pem").display(),
-                root_c
-                    .join("fixtures/credentials/admin-token.sha256")
+                root.join("fixtures/keys").display(),
+                cert_path.display(),
+                root.join("fixtures/tls/dev-key.pem").display(),
+                root.join("fixtures/credentials/admin-token.sha256")
                     .display(),
-                root_c.join("fixtures/credentials/demo.phc").display(),
+                root.join("fixtures/credentials/demo.phc").display(),
             ))
         },
     )?;
 
+    if checks.client {
+        let public_url = server.public_localhost_url();
+        let cert = cert_path.clone();
+        tokio::task::spawn_blocking(move || interop::run(&public_url, &cert))
+            .await
+            .map_err(|e| format!("OpenID Connect client task failed: {e}"))?
+            .map_err(|e| format!("verify-interop (--client): {e}"))?;
+        println!("ok: the independent OpenID Connect client verified discovery and JWKS");
+    }
+    if checks.node {
+        verify_node(root, &server, cert_path).await?;
+    }
+    server.stop();
+    Ok(())
+}
+
+/// Verifies a passkey ID token with the sample browser client in Node.js.
+async fn verify_node(
+    root: &Path,
+    server: &PersicaProcess,
+    cert_path: PathBuf,
+) -> Result<(), String> {
+    let work = TempWorkDir::new("interop-node")?;
     let public_url = server.public_localhost_url();
     let admin_url = server
         .admin_url()
-        .ok_or_else(|| "missing admin_url on node-mfa server".to_owned())?;
+        .ok_or_else(|| "the client test server has no administrative listener".to_owned())?;
     let artifact_path = work.path().join("passkey-id-token.json");
     let artifact_c = artifact_path.clone();
-    let cert_c = cert_path.clone();
     tokio::task::spawn_blocking(move || {
         mfa::run(&MfaConfig {
             public_base: &public_url,
             admin_base: &admin_url,
-            ca_cert: &cert_c,
+            ca_cert: &cert_path,
             admin_token: ADMIN_TOKEN,
             dump_passkey_id_token: Some(&artifact_c),
         })
@@ -1310,7 +1325,6 @@ const data = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
         .arg(&artifact_path);
     run_checked_async(&mut node_cmd, "node browser-client verifyIdToken").await?;
 
-    server.stop();
     println!("ok: sample browser client verifyIdToken verified server-minted passkey ID token");
     Ok(())
 }
@@ -1407,5 +1421,31 @@ fn assert_not_contains(haystack: &str, needle: &str, label: &str) -> Result<(), 
         Err(format!(
             "verify-interop ({label}): forbidden substring '{needle}' leaked in:\n{haystack}"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selected_checks;
+
+    #[test]
+    fn default_includes_both_clients_and_all_external_checks() {
+        let checks = selected_checks(&[]).unwrap();
+        assert!(checks.client && checks.node);
+        assert!(checks.pqc && checks.grpc && checks.prometheus);
+    }
+
+    #[test]
+    fn client_checks_can_run_separately_or_together() {
+        let client = selected_checks(&["--client".into()]).unwrap();
+        assert!(client.client && !client.node);
+        assert!(!client.pqc && !client.grpc && !client.prometheus);
+
+        let node = selected_checks(&["--node".into()]).unwrap();
+        assert!(node.node && !node.client);
+
+        let both = selected_checks(&["--node".into(), "--client".into()]).unwrap();
+        assert!(both.node && both.client);
+        assert!(!both.pqc && !both.grpc && !both.prometheus);
     }
 }

@@ -148,7 +148,7 @@ Sign-in submission enforces credential parity, multi-factor verification, and po
 - **Progressive passkey UI:** When `[webauthn]` is configured, `Page::SignIn` sets `autocomplete="username webauthn"` and renders a hidden `#passkey-section` revealed by `/assets/webauthn.js` (with Conditional UI and `AbortController` abort-and-await handoff). Password and TOTP sign-in keep working without JavaScript, and the standalone `GET /oauth2/webauthn/authenticate?handle=<handle>` ceremony page remains available.
 - **Success and failure responses:** Valid credentials answer `200` with the consent prompt, rotate `__Host-persica-correlator`, and set `__Host-persica-session`. Rejected credentials answer `400` with one uniform error page without disclosing which factor failed.
 - **Lockout policy:** Reaching `lockout.max_attempts` failures within `lockout.window_seconds` (5 failures in 60 seconds by default) engages a `lockout.lockout_seconds` cooldown (300 seconds by default) returning `429` with `Retry-After`.
-- **Argon2id pool cap:** Credential verification runs on a dedicated 4-permit blocking pool costing 11.557 ms and 19.14 MiB at the floor. Waiting more than 100 ms for a permit answers `429` with `Retry-After: 1`.
+- The server runs Argon2id checks on a blocking pool. If a request cannot obtain a permit within 100 ms, the server returns `429` with `Retry-After: 1`.
 
 ### Consent Decision Submission
 
@@ -465,7 +465,7 @@ Every network-reachable surface and in-memory adapter enforces explicit concurre
 | Request body size (`POST`) | 65,536 bytes | Returns `413` with no body; never buffers beyond the limit. |
 | Request body read deadline (`POST`) | 15 seconds | Returns `408` with no body and closes the connection. |
 | HTTP/2 connection parameters | 100 concurrent streams, 32 KiB max header list, 16 KiB max frame size | Fixed per-connection HTTP/2 limits (32 KiB header list accommodates `ML-DSA-87` DPoP headers) with 30-second keep-alive probe interval and 10-second keep-alive timeout. |
-| Argon2id credential pool | 4 permits, 100 ms permit wait | Runs on a blocking pool; returns `429` with `Retry-After: 1` when wait expires. Bounds peak Argon2 memory to 76.56 MiB at the 19.14 MiB floor (256 MiB at the 64 MiB ceiling) and 0 bytes while idle. |
+| Argon2id credential pool | 4 permits, 100 ms permit wait | Four simultaneous checks request 76 MiB of Argon2 memory at the 19 MiB floor or 256 MiB at the 64 MiB ceiling. Process memory also includes runtime and request state. |
 | Client registrations | 4,096 in memory or 12,800 in PostgreSQL, with at most 1,024 distinct scopes across all clients | The server rejects a registration or replacement that exceeds a limit with HTTP `503` and preserves the previous policies. Startup rejects an oversized registry. |
 | `MemoryAttemptLimiter` | 4,096 principal names | Sweeps expired windows periodically and under pressure; when full, evicts oldest non-exhausted window first (falling back to oldest window) so unknown-name floods never lock out valid principals. |
 | `MemorySessions` | 16,384 parked requests, 16,384 sessions | Sweep-then-refuse policy using explicit `now`; sweeps expired entries when full and returns `Unavailable` if live entries fill every slot, never evicting active flows or live sessions. |

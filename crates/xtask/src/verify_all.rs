@@ -44,8 +44,8 @@ pub async fn run(root: &Path) -> Result<(), String> {
             "verify-interop" => interop::run(root, &[]).await,
             "verify-cloud-scale" => cloud_scale::run(root).await,
             "package" => package::run(root, &[]).await,
-            "load" => load::run(root, &[]).await,
-            "fuzz" => fuzz::run(root, &[]).await,
+            "load" => load::run(root, &["--enforce-targets".into()]).await,
+            "fuzz" => fuzz::run(root, &["--cases".into(), fuzz::RELEASE_CASES.to_string()]).await,
             _ => unreachable!("unknown stage"),
         };
         let elapsed = started.elapsed();

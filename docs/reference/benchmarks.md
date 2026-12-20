@@ -1,74 +1,72 @@
 # Performance Benchmarks and Load-Test Results
 
-This reference records the reproducible release-mode load-test methodology, workstation hardware specifications, and observed performance results against every target declared in [System Architecture](../architecture/architecture.md). Every measurement executes against the compiled release binary (`cargo build --release --locked`) with zero C or assembly dependencies in the default build and zero external load-testing tools.
+Two of three runs on each platform met every [numeric performance target](../architecture/architecture.md#quality-requirements-and-performance-targets). PostgreSQL refresh rotation reached 43.606 ms at p99 on macOS. PostgreSQL client credentials reached 80.378 ms at p99 in a Linux virtual machine. Both exceeded the 15 ms limit. All six runs completed the requested traffic without request errors or missing audit events.
 
-## Measurement Environment and Method
+## Reproducing the Measurements
 
-All results below reflect local measurements collected on 5 December 2026 using `cargo xtask load` (`crates/persica-testkit/src/bin/load-test.rs`, also exposed as `nix run .#check-load`):
-
-- **Host hardware:** `aarch64-darwin` (`Apple M3 Pro`, 11 CPU cores, 18 GiB RAM).
-- **Toolchain and services:** Rust `1.94.1` (Edition 2024, release profile, `--locked`), PostgreSQL `18.7`, `otelcol 0.155.0`, and `prometheus 3.16.0`.
-- **Transport:** Pure-Rust TLS 1.3 (`rustls` and `persica-tls`) with RFC 10024 hybrid key exchange and ALPN `h2` over loopback TCP (`127.0.0.1`).
-- **Commands:**
+Run the following command on an idle host with the [verification tools](../how-to/verify-and-rollback.md#entering-the-development-environment).
 
 ```sh
-cargo xtask load
-nix run .#check-load
+cargo xtask load --enforce-targets
 ```
 
-The runner executes both an in-memory suite and a live PostgreSQL 18 suite sequentially:
+The [load runner](../../crates/xtask/src/load.rs) builds the server and [benchmark](../../crates/persica-testkit/src/bin/load-test.rs) in release mode with the committed lockfile. It starts PostgreSQL 18 on a private Unix socket, migrates an empty database, and runs both storage modes. The client connects over loopback with TLS 1.3 and HTTP/2. A missed target causes a nonzero exit even when every request succeeds.
 
-1. **Isolated cryptographic verification:** Runs single-threaded pure-Rust `Es256PublicKey::verify` (2,000 iterations) and `Ed25519PublicKey::verify` (10,000 iterations) with zero IO.
-2. **Cold startup to ready:** Runs three fresh launches of `target/release/persica serve`, timing from `Command::spawn()` until the first HTTP `200` on `GET /readyz` over TLS 1.3 and HTTP/2.
-3. **Resident memory at rest:** Measures process RSS (`ps -o rss= -p <pid>`) immediately after `/readyz` returns `200` on an idle release process.
-4. **Warm-cache `GET /oauth2/jwks` at 10,000 req/s:** Paces 20,000 requests across 8 persistent HTTP/2 connections (`0` errors). The runner reports server-side mean handler latency from `persica_http_request_duration_seconds` on `/metrics` and client-observed loopback TLS 1.3 and HTTP/2 round-trip percentiles.
-5. **In-memory token issuance (`POST /oauth2/token`, ES256) at 1,000 req/s:** Pre-seeds 16 independent OAuth 2.1 refresh-token families through `/oauth2/authorize`, then paces 1,000 req/s across 16 persistent HTTP/2 connections executing atomic `Grants::rotate` transitions, ES256 `at+jwt` signings, and audit emissions (`0` errors).
-6. **Resident memory per idle keep-alive connection:** Compares baseline idle RSS against loaded RSS with 1,000 simultaneously open TLS 1.3 and HTTP/2 connections, each verified with one `GET /healthz`.
-7. **Multi-threaded `RateLimiter` contention:** Drives 1,600 concurrent requests across worker tasks while rotating untrusted `X-Forwarded-For` headers to verify lock contention latency and socket-IP keying.
-8. **Live PostgreSQL 18 release suite:** Starts a fresh PostgreSQL `18.7` cluster, runs `persica migrate`, and measures cold startup, idle RSS, sustained `POST /oauth2/token` refresh rotation, `POST /oauth2/par` with `private_key_jwt` and DPoP, `POST /oauth2/token` `client_credentials` with DPoP, loaded RSS, and `/admin/v1/audit` plus `persica_audit_sink_errors_total` integrity.
+The macOS measurements are from 20 December 2026 on an Apple M3 Pro with 11 CPU cores and 18 GiB of RAM, running `aarch64-darwin`, Rust 1.94.1, and PostgreSQL 18.7. Each column represents one complete run. The workloads are short, local checks. Repeat them with the intended hardware, database storage, and operating system before sizing a deployment.
 
-## In-Memory Release Results
+## macOS Request Latency
 
-Every target in [System Architecture](../architecture/architecture.md) passes on the reference workstation without weakening any security invariant:
+Each cell gives p50, p95, and p99 in milliseconds. The client measures each HTTP exchange, including a nonce challenge retry when required. It computes nearest-rank percentiles from the complete set of requested operations. It excludes connection setup, initial credential acquisition, and pacing delays.
 
-| Measurement | Architecture target | Measured result | Margin and notes |
+| Workload | Requests per run | Run 1 | Run 2 | Run 3 |
+| --- | ---: | --- | --- | --- |
+| In-memory ES256 refresh rotation | 3,000 | 0.420 / 0.751 / 0.914 | 0.470 / 0.780 / 0.942 | 0.469 / 0.746 / 0.914 |
+| PostgreSQL refresh rotation | 750 | 2.004 / 3.057 / 3.586 | 2.006 / 3.024 / 3.404 | 2.089 / 3.853 / **43.606** |
+| PostgreSQL pushed authorization with `private_key_jwt` and DPoP | 750 | 2.104 / 3.076 / 3.524 | 1.920 / 2.948 / 3.582 | 2.102 / 3.068 / 3.952 |
+| PostgreSQL client credentials with DPoP | 750 | 1.761 / 3.702 / 5.193 | 1.948 / 3.376 / 3.964 | 1.945 / 3.351 / 3.896 |
+
+Each workload runs for a scheduled three seconds over 16 persistent connections. The recorded rates rounded to 1,000 requests per second in memory and 250 per second with PostgreSQL. The runner follows audit cursors and checks the event, client, sequence, and count for all 2,250 PostgreSQL operations. The audit sink error counter stayed at zero. The timing includes audit work and excludes the subsequent audit queries.
+
+## macOS Startup, Memory, and Cached Responses
+
+| Measurement | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| In-memory startup, median of three launches (ms) | 36.64 | 36.59 | 36.23 |
+| In-memory startup, slowest launch (ms) | 61.56 | 62.60 | 56.51 |
+| PostgreSQL startup after migration (ms) | 50.19 | 50.13 | 49.86 |
+| In-memory idle RSS (MiB) | 24.11 | 24.16 | 24.09 |
+| PostgreSQL idle RSS (MiB) | 26.28 | 26.27 | 26.31 |
+| PostgreSQL RSS after the three workloads (MiB) | 48.25 | 48.16 | 48.95 |
+| Additional RSS per idle connection (KiB) | 51.14 | 51.17 | 51.15 |
+| In-memory JWKS handler mean (µs) | 1.59 | 1.64 | 1.64 |
+| JWKS client p99 (µs) | 535 | 615 | 638 |
+| JWKS requests per second | 9,998 | 9,991 | 9,997 |
+| ES256 verifications per second on one thread | 5,976 | 5,929 | 5,916 |
+| Ed25519 verifications per second on one thread | 35,551 | 35,459 | 35,347 |
+
+Startup timing begins before spawning the server and ends with the first successful readiness response. Every measured launch must meet the startup target. The runner reads resident set size (RSS) from `ps` on macOS and `/proc/<pid>/smaps_rollup` on Linux. It measures the increase on a fresh process with 1,000 open connections. The release checks convert the readings to decimal MB and KB before comparing them to the limits. The idle limit applies only to idle RSS.
+
+The JWKS run warms eight connections, sends 20,000 requests, and checks each response against the original key set. The server mean uses the change in the public histogram sum and count across just those requests. The client p99 includes the network round trip. A separate rate-limit run admitted 120 requests and limited 1,480 in each run.
+
+## Linux ARM64 Measurements
+
+The same Mac ran three additional workloads in a Rancher Desktop virtual machine with two virtual CPUs, 4.8 GiB of RAM, and Linux 6.18.60. The server and load client used the release profile from the Nix flake. The benchmark ran directly in the Linux container with `--enforce-targets` and a separate empty database for each run on one PostgreSQL 18.7 cluster. Both `fsync` and `synchronous_commit` were on.
+
+Each cell gives p50, p95, and p99 in milliseconds for the same request counts as the macOS runs.
+
+| Workload | Run 1 | Run 2 | Run 3 |
 | --- | --- | --- | --- |
-| Token issuance latency, p50 | Under 3 ms | `0.833 ms` (`999 req/s`, `0` errors) | 3.6x under budget over real TLS 1.3 (`persica-tls`) and HTTP/2 with `Grants::rotate` and ES256 signing |
-| Token issuance latency, p99 | Under 15 ms | `1.310 ms` (`p95 = 1.188 ms`) | 11.5x under budget under the same 1,000 req/s load |
-| ES256 verification | Over 1,000 ops/s per core | `6,164 ops/s` (`162.24 µs` mean) | 6.2x headroom in pure-Rust `p256` 0.14.0 without `std` |
-| Ed25519 verification | Over 5,000 ops/s per core | `36,730 ops/s` (`27.23 µs` mean) | 7.3x headroom in pure-Rust `ed25519-dalek` 3.0.0 |
-| Argon2id verification | Bounded concurrency and memory | `11.557 ms` p50, `19.14 MiB` at OWASP floor | 4-permit blocking pool (`76.56` to `256` MiB peak, `0` idle) |
-| Decision audit overhead | Negligible relative to crypto | `0.167 µs` p50 for three-event `Decision` | Over 900x smaller than one ES256 signature |
-| JWKS response latency, cache hit | Under 100 µs | `1.11 µs` server handler mean at `9,954 req/s` (`0` errors) | 90x under budget inside server; client-observed loopback TLS 1.3 and HTTP/2 RTT is `308 µs` p50, `636 µs` p95, `933 µs` p99 |
-| Resident memory at rest | Under 50 MB | `11.72 MB` (`12,000 KiB`) | 4.3x under budget on release binary |
-| Resident memory per idle connection | Under 64 KB | `50.51 KiB` per connection at `1,000` open connections | 21.1% under budget (`11,920 KiB` baseline to `62,432 KiB`) |
-| Startup to ready | Under 500 ms | `9.07 ms` median (`30.97 ms` max across 3 cold starts) | 55.1x under budget |
-| `RateLimiter` contention | Bounded latency, zero header spoofing | `66,747 req/s`, `0.193 ms` p50, `0.381 ms` p95, `0.501 ms` p99 | `1,600` requests (`120` permitted, `1,480` limited, `0` errors); rotating `X-Forwarded-For` headers ignored |
+| In-memory ES256 refresh rotation | 0.571 / 0.928 / 1.461 | 0.564 / 0.856 / 1.183 | 0.519 / 0.818 / 1.339 |
+| PostgreSQL refresh rotation | 1.971 / 3.070 / 4.450 | 1.922 / 3.097 / 4.490 | 1.881 / 2.712 / 3.978 |
+| PostgreSQL pushed authorization with `private_key_jwt` and DPoP | 1.882 / 2.736 / 4.512 | 1.826 / 2.476 / 4.213 | 1.856 / 2.858 / 4.104 |
+| PostgreSQL client credentials with DPoP | 2.453 / 24.358 / **80.378** | 2.025 / 3.045 / 5.275 | 2.090 / 3.246 / 7.770 |
 
-## Live PostgreSQL 18 Release Results
+All three runs matched 2,250 PostgreSQL audit events each. Additional RSS per idle connection ranged from 45.50 to 48.89 KiB. The measurements do not establish the cause of the two latency spikes across the two platforms.
 
-The durable suite runs `persica` against live PostgreSQL `18.7` over a local socket with full row-locked transactions, `ReplayStore` single-use checks, and append-only `AuditSink` writes:
+The Linux ARM64 server executable measured 19,650,224 bytes. The compressed OCI archive measured 24,550,849 bytes. Docker reported 164,121,150 bytes for the loaded image.
 
-| PostgreSQL 18 workload | Measured throughput and volume | Latency percentiles | Notes |
-| --- | --- | --- | --- |
-| Cold startup to ready (`pg_startup_to_ready`) | 1 cold start to `200` on `/readyz` | `14.38 ms` | Includes migration version verification, issuer check, and live `SELECT 1` probe |
-| Resident memory at rest (`pg_rss_at_rest`) | Idle release server with `sqlx` pool | `13.66 MB` (`13,984 KiB`) | 3.7x under the 50 MB budget |
-| Refresh token rotation (`pg_token_refresh_rotation`) | `250 req/s` (`736` requests, `0` errors) | `1.864 ms` p50, `3.076 ms` p95, `3.555 ms` p99 | Atomic `FOR UPDATE` row lock, ES256 signing, and `audit_event` insert per request |
-| PAR with `private_key_jwt` and DPoP (`pg_par_private_key_jwt_dpop`) | `250 req/s` (`736` requests, `0` errors) | `1.773 ms` p50, `2.166 ms` p95, `3.389 ms` p99 | Verifies asymmetric assertion, DPoP proof, `replay_jti` upsert, and `par_request` insert |
-| Service `client_credentials` with DPoP (`pg_client_credentials_dpop`) | `250 req/s` (`736` requests, `0` errors) | `1.829 ms` p50, `2.073 ms` p95, `3.238 ms` p99 | Verifies `private_key_jwt`, DPoP proof, `cnf.jkt` access-token signing, and `grant_token` insert |
-| Audit sink integrity and loaded RSS (`pg_audit_sink_verification`) | `200` sampled records each across `refresh_token_rotated`, `par_request_pushed`, and `client_credentials_issued` | `persica_audit_sink_errors_total == 0` | Loaded RSS after all three sustained PostgreSQL workloads: `35.64 MB` (`36,496 KiB`) |
+## Local Workload Controls
 
-## Linux Artifact Verification and Host Transparency
+For a custom run, use `cargo xtask load`. Set `LOAD_TOKEN_RPS` and `LOAD_TOKEN_SECS` for in-memory refresh rotation, `LOAD_PG_RPS` and `LOAD_PG_SECS` for the PostgreSQL workloads, `LOAD_JWKS_REQS` for JWKS requests, and `LOAD_IDLE_CONNECTIONS` for the connection count. Use `--skip-postgres` or `LOAD_SKIP_POSTGRES=1` for an in-memory run.
 
-The reproducible Linux release artifacts build cleanly from the committed `Cargo.lock` through `nix build .#packages.aarch64-linux.persica-oci`:
-
-- **`aarch64-linux` release binary (`persica`):** `16 MB`
-- **`aarch64-linux` OCI container image (`persica-oci`):** `22 MB`
-
-The live latency, throughput, and RSS tables above reflect measurements on `aarch64-darwin` (`Apple M3 Pro`, PostgreSQL `18.7`). Running `cargo xtask load` or `nix run .#check-load` on a Linux host reproduces the identical in-memory and PostgreSQL 18 benchmark suite directly on that target platform.
-
-## Operational Notes and Caveats
-
-- **Client RTT versus server handler time on `/oauth2/jwks`:** At `9,954 req/s` over TLS 1.3 (`persica-tls`), server handler execution (`Arc<PublishedMetadata>` byte clone) averages `1.11 µs`. Client-observed round-trip time (`308 µs` p50) reflects pure-Rust TLS 1.3 AEAD encryption and decryption on both sides plus loopback TCP kernel scheduling.
-- **File descriptor limits for high idle-connection counts:** Default shell soft limits on macOS (`ulimit -Sn = 256`) restrict single-process socket creation. Raising `ulimit -n` and setting `server.max_connections` (up to `16,384`) scales idle keep-alive connections linearly at approximately `50.5 KiB` per TLS 1.3 and HTTP/2 connection.
-- **PostgreSQL transaction overhead:** Moving from in-memory adapters to live PostgreSQL `18.7` adds approximately `1.0 ms` at p50 (`0.833 ms` to `1.864 ms`) and keeps p99 under `3.6 ms` across refresh rotation, `private_key_jwt` plus DPoP PAR, and DPoP-bound `client_credentials` issuance while recording every audit event durably.
+Custom runs check response integrity and the in-memory baseline. They report PostgreSQL latency without enforcing its limits. Both `--enforce-targets` and `cargo xtask verify-all` use the standard workload regardless of these variables.
