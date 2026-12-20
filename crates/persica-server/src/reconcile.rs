@@ -18,7 +18,7 @@
 
 use core::fmt;
 use core::time::Duration;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read as _};
@@ -94,7 +94,7 @@ pub struct ReconcileOptions {
     pub admin_token_file: PathBuf,
     /// Optional PEM CA certificate bundle for verifying the admin TLS server.
     pub ca_bundle: Option<PathBuf>,
-    /// Whether to delete clients and principals absent from `file`.
+    /// Whether to delete unlisted entries from collections declared in `file`.
     pub prune: bool,
 }
 
@@ -267,12 +267,9 @@ impl Error for ReconcileError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReconcileState {
-    #[serde(default)]
-    trusted_issuers: Vec<RawReconcileTrustedIssuer>,
-    #[serde(default)]
-    clients: Vec<RawReconcileClient>,
-    #[serde(default)]
-    principals: Vec<RawReconcilePrincipal>,
+    trusted_issuers: Option<Vec<RawReconcileTrustedIssuer>>,
+    clients: Option<Vec<RawReconcileClient>>,
+    principals: Option<Vec<RawReconcilePrincipal>>,
 }
 
 /// One `[[trusted_issuers]]` table in the declarative state TOML file.
@@ -825,8 +822,8 @@ impl AdminHttpClient {
 ///
 /// Loads and validates the entire declarative state file and all referenced
 /// mode-`0600`/`0400` secret files before issuing any mutating HTTP request,
-/// applies every client and principal via idempotent `PUT`, and optionally
-/// prunes unlisted entries when `options.prune` is `true`.
+/// applies every desired resource via idempotent `PUT`, and prunes only
+/// after all writes succeed. Each request commits independently.
 ///
 /// # Security invariant
 ///
@@ -842,128 +839,17 @@ impl AdminHttpClient {
 pub async fn run(options: &ReconcileOptions) -> Result<ReconcileSummary, ReconcileError> {
     let origin = AdminOrigin::parse(&options.admin_url)?;
     let token = read_private_secret(&options.admin_token_file, "administrative token")?;
-    let (trusted_issuers, clients, principals) = load_and_prepare_state(&options.file)?;
-
+    let state = load_and_prepare_state(&options.file)?;
     let mut http = AdminHttpClient::new(origin, options.ca_bundle.as_deref(), token)?;
     let mut summary = ReconcileSummary::default();
+    let plan = if options.prune {
+        PrunePlan::collect(&mut http, &state).await?
+    } else {
+        PrunePlan::default()
+    };
 
-    let desired_trusted_issuers: HashSet<String> = trusted_issuers
-        .iter()
-        .map(|issuer| issuer.id.as_str().to_owned())
-        .collect();
-    let desired_clients: HashSet<String> = clients
-        .iter()
-        .map(|client| client.id.as_str().to_owned())
-        .collect();
-    let desired_principals: HashSet<String> = principals
-        .iter()
-        .map(|principal| principal.subject.as_str().to_owned())
-        .collect();
-
-    // When `--prune` is enabled, delete stale resources in reverse dependency
-    // order before upserting desired entries so replacing a principal subject
-    // with the same unique name or replacing a trusted issuer identifier with
-    // the same unique issuer_url does not collide with HTTP 409 conflicts.
-    let mut deferred_issuer_deletes = Vec::new();
-    if options.prune {
-        let existing_principals = list_all_ids(
-            &mut http,
-            "/admin/v1/principals",
-            "principal",
-            |page: PrincipalListPage| {
-                (
-                    page.principals
-                        .into_iter()
-                        .map(|item| item.subject)
-                        .collect(),
-                    page.next_cursor,
-                )
-            },
-        )
-        .await?;
-        for subject in existing_principals {
-            if !desired_principals.contains(&subject) {
-                let validated = PrincipalId::parse(&subject).map_err(|_| {
-                    ReconcileError::Transport("admin API returned an invalid subject".to_owned())
-                })?;
-                let path = format!("/admin/v1/principals/{}", validated.as_str());
-                let (status, resp_body) = http.send_json(Method::DELETE, &path, None).await?;
-                match status {
-                    StatusCode::NO_CONTENT => summary.principals_deleted += 1,
-                    StatusCode::NOT_FOUND => {}
-                    _ => return Err(api_error(format!("DELETE {path}"), status, &resp_body)),
-                }
-            }
-        }
-
-        let existing_clients = list_all_ids(
-            &mut http,
-            "/admin/v1/clients",
-            "client",
-            |page: ClientListPage| {
-                (
-                    page.clients
-                        .into_iter()
-                        .map(|item| item.identifier)
-                        .collect(),
-                    page.next_cursor,
-                )
-            },
-        )
-        .await?;
-        for client_id in existing_clients {
-            if !desired_clients.contains(&client_id) {
-                let validated = ClientId::parse(&client_id).map_err(|_| {
-                    ReconcileError::Transport("admin API returned an invalid client_id".to_owned())
-                })?;
-                let path = format!("/admin/v1/clients/{}", validated.as_str());
-                let (status, resp_body) = http.send_json(Method::DELETE, &path, None).await?;
-                match status {
-                    StatusCode::NO_CONTENT => summary.clients_deleted += 1,
-                    StatusCode::NOT_FOUND => {}
-                    _ => return Err(api_error(format!("DELETE {path}"), status, &resp_body)),
-                }
-            }
-        }
-
-        let existing_issuers = list_all_ids(
-            &mut http,
-            "/admin/v1/trusted-issuers",
-            "trusted issuer",
-            |page: TrustedIssuerListPage| {
-                (
-                    page.trusted_issuers
-                        .into_iter()
-                        .map(|item| item.id)
-                        .collect(),
-                    page.next_cursor,
-                )
-            },
-        )
-        .await?;
-        for issuer_id in existing_issuers {
-            if !desired_trusted_issuers.contains(&issuer_id) {
-                let validated = TrustedIssuerId::parse(&issuer_id).map_err(|_| {
-                    ReconcileError::Transport(
-                        "admin API returned an invalid trusted_issuer id".to_owned(),
-                    )
-                })?;
-                let path = format!("/admin/v1/trusted-issuers/{}", validated.as_str());
-                let (status, resp_body) = http.send_json(Method::DELETE, &path, None).await?;
-                match status {
-                    StatusCode::NO_CONTENT => summary.trusted_issuers_deleted += 1,
-                    StatusCode::NOT_FOUND => {}
-                    StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => {
-                        deferred_issuer_deletes.push(validated);
-                    }
-                    _ => return Err(api_error(format!("DELETE {path}"), status, &resp_body)),
-                }
-            }
-        }
-    }
-
-    for issuer in trusted_issuers {
-        let path = format!("/admin/v1/trusted-issuers/{}", issuer.id.as_str());
+    for issuer in state.trusted_issuers.unwrap_or_default() {
+        let path = format!("{ISSUERS}/{}", issuer.id);
         let body = Zeroizing::new(serde_json::to_vec(&issuer.payload).map_err(|e| {
             ReconcileError::InvalidState(format!("cannot encode trusted issuer payload: {e}"))
         })?);
@@ -977,8 +863,8 @@ pub async fn run(options: &ReconcileOptions) -> Result<ReconcileSummary, Reconci
         }
     }
 
-    for client in clients {
-        let path = format!("/admin/v1/clients/{}", client.id.as_str());
+    for client in state.clients.unwrap_or_default() {
+        let path = format!("{CLIENTS}/{}", client.id);
         let body = Zeroizing::new(serde_json::to_vec(&client.payload).map_err(|e| {
             ReconcileError::InvalidState(format!("cannot encode client payload: {e}"))
         })?);
@@ -992,18 +878,8 @@ pub async fn run(options: &ReconcileOptions) -> Result<ReconcileSummary, Reconci
         }
     }
 
-    for issuer_id in deferred_issuer_deletes {
-        let path = format!("/admin/v1/trusted-issuers/{}", issuer_id.as_str());
-        let (status, resp_body) = http.send_json(Method::DELETE, &path, None).await?;
-        match status {
-            StatusCode::NO_CONTENT => summary.trusted_issuers_deleted += 1,
-            StatusCode::NOT_FOUND => {}
-            _ => return Err(api_error(format!("DELETE {path}"), status, &resp_body)),
-        }
-    }
-
-    for principal in principals {
-        let path = format!("/admin/v1/principals/{}", principal.subject.as_str());
+    for principal in state.principals.unwrap_or_default() {
+        let path = format!("{PRINCIPALS}/{}", principal.subject);
         let body = Zeroizing::new(serde_json::to_vec(&principal.payload).map_err(|e| {
             ReconcileError::InvalidState(format!("cannot encode principal payload: {e}"))
         })?);
@@ -1017,20 +893,157 @@ pub async fn run(options: &ReconcileOptions) -> Result<ReconcileSummary, Reconci
         }
     }
 
+    plan.apply(&mut http, &mut summary).await?;
     Ok(summary)
 }
 
-async fn list_all_ids<P, F>(
+/// Only identifiers read from a complete inventory can reach the delete phase.
+#[derive(Default)]
+struct PrunePlan {
+    principals: BTreeSet<PrincipalId>,
+    clients: BTreeSet<ClientId>,
+    trusted_issuers: BTreeSet<TrustedIssuerId>,
+}
+
+const PRINCIPALS: &str = "/admin/v1/principals";
+const CLIENTS: &str = "/admin/v1/clients";
+const ISSUERS: &str = "/admin/v1/trusted-issuers";
+
+impl PrunePlan {
+    /// Leave omitted collections unchanged. An explicit empty list requests
+    /// deletion of every existing entry in that collection.
+    async fn collect(
+        http: &mut AdminHttpClient,
+        state: &PreparedState,
+    ) -> Result<Self, ReconcileError> {
+        if let (Some(issuers), Some(clients)) = (&state.trusted_issuers, &state.clients) {
+            let desired: HashSet<_> = issuers.iter().map(|issuer| issuer.id.as_str()).collect();
+            for client in clients {
+                let delegated = client
+                    .payload
+                    .delegation_policy
+                    .iter()
+                    .flat_map(|policy| &policy.allowed_subject_issuers);
+                for issuer in client.payload.federated_issuer_id.iter().chain(delegated) {
+                    if !desired.contains(issuer.as_str()) {
+                        return Err(ReconcileError::InvalidState(format!(
+                            "client {} requires trusted issuer {issuer} in the desired state",
+                            client.id
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut plan = Self::default();
+        if let Some(principals) = &state.principals {
+            plan.principals = list_all_ids(
+                http,
+                PRINCIPALS,
+                PrincipalId::parse,
+                |page: PrincipalListPage| {
+                    (
+                        page.principals
+                            .into_iter()
+                            .map(|item| item.subject)
+                            .collect(),
+                        page.next_cursor,
+                    )
+                },
+            )
+            .await?;
+            for principal in principals {
+                if !plan.principals.remove(&principal.subject)
+                    && principal.payload.verifier.is_none()
+                {
+                    return Err(ReconcileError::InvalidState(format!(
+                        "new principal {} requires a verifier file",
+                        principal.subject
+                    )));
+                }
+            }
+        }
+        if let Some(clients) = &state.clients {
+            plan.clients = list_all_ids(http, CLIENTS, ClientId::parse, |page: ClientListPage| {
+                (
+                    page.clients
+                        .into_iter()
+                        .map(|item| item.identifier)
+                        .collect(),
+                    page.next_cursor,
+                )
+            })
+            .await?;
+            for client in clients {
+                plan.clients.remove(&client.id);
+            }
+        }
+        if let Some(issuers) = &state.trusted_issuers {
+            plan.trusted_issuers = list_all_ids(
+                http,
+                ISSUERS,
+                TrustedIssuerId::parse,
+                |page: TrustedIssuerListPage| {
+                    (
+                        page.trusted_issuers
+                            .into_iter()
+                            .map(|item| item.id)
+                            .collect(),
+                        page.next_cursor,
+                    )
+                },
+            )
+            .await?;
+            for issuer in issuers {
+                plan.trusted_issuers.remove(&issuer.id);
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Remove referencing clients first and principals with dependent
+    /// credentials last. A failed PUT must never reach this phase.
+    async fn apply(
+        self,
+        http: &mut AdminHttpClient,
+        summary: &mut ReconcileSummary,
+    ) -> Result<(), ReconcileError> {
+        summary.clients_deleted = delete_ids(http, CLIENTS, self.clients).await?;
+        summary.trusted_issuers_deleted = delete_ids(http, ISSUERS, self.trusted_issuers).await?;
+        summary.principals_deleted = delete_ids(http, PRINCIPALS, self.principals).await?;
+        Ok(())
+    }
+}
+
+async fn delete_ids(
     http: &mut AdminHttpClient,
     endpoint: &str,
-    resource_label: &str,
+    ids: BTreeSet<impl fmt::Display>,
+) -> Result<usize, ReconcileError> {
+    let mut deleted = 0;
+    for id in ids {
+        let path = format!("{endpoint}/{id}");
+        let (status, body) = http.send_json(Method::DELETE, &path, None).await?;
+        match status {
+            StatusCode::NO_CONTENT => deleted += 1,
+            StatusCode::NOT_FOUND => {}
+            _ => return Err(api_error(format!("DELETE {path}"), status, &body)),
+        }
+    }
+    Ok(deleted)
+}
+
+async fn list_all_ids<P, F, Id: Ord, E>(
+    http: &mut AdminHttpClient,
+    endpoint: &str,
+    parse: fn(&str) -> Result<Id, E>,
     extract: F,
-) -> Result<Vec<String>, ReconcileError>
+) -> Result<BTreeSet<Id>, ReconcileError>
 where
     P: for<'de> Deserialize<'de>,
     F: Fn(P) -> (Vec<String>, Option<String>),
 {
-    let mut ids = Vec::new();
+    let mut ids = BTreeSet::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PRUNE_PAGES {
         let path = match cursor.as_deref() {
@@ -1043,18 +1056,34 @@ where
         }
         let page: P = serde_json::from_slice(&body).map_err(|e| {
             ReconcileError::Transport(format!(
-                "malformed {resource_label} list JSON from admin API: {e}"
+                "malformed {endpoint} list JSON from admin API: {e}"
             ))
         })?;
         let (page_ids, next_cursor) = extract(page);
-        ids.extend(page_ids);
-        match next_cursor {
-            Some(next) if !next.is_empty() => cursor = Some(next),
-            _ => return Ok(ids),
+        if page_ids.len() > usize::from(MAX_LIST_LIMIT)
+            || (next_cursor.is_some() && next_cursor.as_ref() != page_ids.last())
+        {
+            return Err(ReconcileError::Transport(format!(
+                "invalid pagination for {endpoint}"
+            )));
         }
+        for raw in page_ids {
+            let id = parse(&raw).map_err(|_| {
+                ReconcileError::Transport(format!("invalid identifier in {endpoint}"))
+            })?;
+            if !ids.insert(id) {
+                return Err(ReconcileError::Transport(format!(
+                    "duplicate identifier in {endpoint}"
+                )));
+            }
+        }
+        if next_cursor.is_none() {
+            return Ok(ids);
+        }
+        cursor = next_cursor;
     }
     Err(ReconcileError::Transport(format!(
-        "{resource_label} pagination exceeded maximum page count during prune"
+        "{endpoint} pagination exceeded maximum page count during prune"
     )))
 }
 
@@ -1234,21 +1263,31 @@ fn delegation_policy_to_draft(policy: &DelegationPolicyJson) -> DelegationPolicy
     }
 }
 
-type PreparedState = (
-    Vec<PreparedTrustedIssuer>,
-    Vec<PreparedClient>,
-    Vec<PreparedPrincipal>,
-);
+struct PreparedState {
+    trusted_issuers: Option<Vec<PreparedTrustedIssuer>>,
+    clients: Option<Vec<PreparedClient>>,
+    principals: Option<Vec<PreparedPrincipal>>,
+}
 
 fn load_and_prepare_state(path: &Path) -> Result<PreparedState, ReconcileError> {
     let text = read_state_file(path)?;
     let raw: RawReconcileState = toml::from_str(&text)
         .map_err(|e| ReconcileError::InvalidState(format!("{}: {e}", path.display())))?;
 
-    let mut seen_issuers = HashSet::with_capacity(raw.trusted_issuers.len());
-    let mut seen_issuer_urls = HashSet::with_capacity(raw.trusted_issuers.len());
-    let mut prepared_issuers = Vec::with_capacity(raw.trusted_issuers.len());
-    for entry in raw.trusted_issuers {
+    Ok(PreparedState {
+        trusted_issuers: raw.trusted_issuers.map(prepare_issuers).transpose()?,
+        clients: raw.clients.map(prepare_clients).transpose()?,
+        principals: raw.principals.map(prepare_principals).transpose()?,
+    })
+}
+
+fn prepare_issuers(
+    entries: Vec<RawReconcileTrustedIssuer>,
+) -> Result<Vec<PreparedTrustedIssuer>, ReconcileError> {
+    let mut seen_issuers = HashSet::with_capacity(entries.len());
+    let mut seen_issuer_urls = HashSet::with_capacity(entries.len());
+    let mut prepared_issuers = Vec::with_capacity(entries.len());
+    for entry in entries {
         let id = TrustedIssuerId::parse(&entry.id).map_err(|e| {
             ReconcileError::InvalidState(format!("invalid trusted issuer identifier: {e}"))
         })?;
@@ -1350,9 +1389,15 @@ fn load_and_prepare_state(path: &Path) -> Result<PreparedState, ReconcileError> 
         });
     }
 
-    let mut seen_clients = HashSet::with_capacity(raw.clients.len());
-    let mut prepared_clients = Vec::with_capacity(raw.clients.len());
-    for entry in raw.clients {
+    Ok(prepared_issuers)
+}
+
+fn prepare_clients(
+    entries: Vec<RawReconcileClient>,
+) -> Result<Vec<PreparedClient>, ReconcileError> {
+    let mut seen_clients = HashSet::with_capacity(entries.len());
+    let mut prepared_clients = Vec::with_capacity(entries.len());
+    for entry in entries {
         let id = ClientId::parse(&entry.identifier)
             .map_err(|e| ReconcileError::InvalidState(format!("invalid client identifier: {e}")))?;
         if !seen_clients.insert(id.as_str().to_owned()) {
@@ -1485,10 +1530,16 @@ fn load_and_prepare_state(path: &Path) -> Result<PreparedState, ReconcileError> 
         });
     }
 
-    let mut seen_subjects = HashSet::with_capacity(raw.principals.len());
-    let mut seen_names = HashSet::with_capacity(raw.principals.len());
-    let mut prepared_principals = Vec::with_capacity(raw.principals.len());
-    for entry in raw.principals {
+    Ok(prepared_clients)
+}
+
+fn prepare_principals(
+    entries: Vec<RawReconcilePrincipal>,
+) -> Result<Vec<PreparedPrincipal>, ReconcileError> {
+    let mut seen_subjects = HashSet::with_capacity(entries.len());
+    let mut seen_names = HashSet::with_capacity(entries.len());
+    let mut prepared_principals = Vec::with_capacity(entries.len());
+    for entry in entries {
         let subject = PrincipalId::parse(&entry.subject)
             .map_err(|e| ReconcileError::InvalidState(format!("invalid principal subject: {e}")))?;
         if !seen_subjects.insert(subject.as_str().to_owned()) {
@@ -1550,7 +1601,7 @@ fn load_and_prepare_state(path: &Path) -> Result<PreparedState, ReconcileError> 
         });
     }
 
-    Ok((prepared_issuers, prepared_clients, prepared_principals))
+    Ok(prepared_principals)
 }
 
 #[cfg(test)]
@@ -1726,7 +1777,7 @@ email_verified = true
     }
 
     #[tokio::test]
-    async fn prune_deletes_stale_entries_in_dependency_order_and_retries_deferred_issuers() {
+    async fn prune_checks_creations_and_finishes_upserts_before_deleting() {
         use std::sync::Mutex;
 
         use http::Response;
@@ -1771,12 +1822,8 @@ email_verified = true
             .expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
 
-        // Simulate a server enforcing unique principal names, unique issuer URLs,
-        // and a retained client holding a reference to `idp-busy` until updated.
         let ops = Arc::new(Mutex::new(Vec::<String>::new()));
-        let client_updated = Arc::new(core::sync::atomic::AtomicBool::new(false));
         let ops_srv = Arc::clone(&ops);
-        let client_updated_srv = Arc::clone(&client_updated);
 
         let server = tokio::spawn(async move {
             loop {
@@ -1785,14 +1832,12 @@ email_verified = true
                 };
                 let acceptor = acceptor.clone();
                 let ops_srv = Arc::clone(&ops_srv);
-                let client_updated_srv = Arc::clone(&client_updated_srv);
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else {
                         return;
                     };
                     let service = service_fn(move |req: Request<Incoming>| {
                         let ops_srv = Arc::clone(&ops_srv);
-                        let client_updated_srv = Arc::clone(&client_updated_srv);
                         async move {
                             let method = req.method().clone();
                             let path = req.uri().path().to_owned();
@@ -1802,7 +1847,7 @@ email_verified = true
                                 ("GET", "/admin/v1/principals") => Response::builder()
                                     .status(StatusCode::OK)
                                     .body(Full::new(Bytes::from_static(
-                                        br#"{"principals":[{"subject":"sub-old"}]}"#,
+                                        br#"{"principals":[{"subject":"sub-old"},{"subject":"sub-keep"}]}"#,
                                     )))
                                     .unwrap(),
                                 ("GET", "/admin/v1/clients") => Response::builder()
@@ -1817,30 +1862,11 @@ email_verified = true
                                         br#"{"trusted_issuers":[{"id":"idp-old"},{"id":"idp-busy"}]}"#,
                                     )))
                                     .unwrap(),
-                                ("DELETE", "/admin/v1/trusted-issuers/idp-busy") => {
-                                    if client_updated_srv
-                                        .load(core::sync::atomic::Ordering::SeqCst)
-                                    {
-                                        Response::builder()
-                                            .status(StatusCode::NO_CONTENT)
-                                            .body(Full::new(Bytes::new()))
-                                            .unwrap()
-                                    } else {
-                                        Response::builder()
-                                            .status(StatusCode::CONFLICT)
-                                            .body(Full::new(Bytes::from_static(
-                                                br#"{"error":"issuer_in_use"}"#,
-                                            )))
-                                            .unwrap()
-                                    }
-                                }
                                 ("DELETE", _) => Response::builder()
                                     .status(StatusCode::NO_CONTENT)
                                     .body(Full::new(Bytes::new()))
                                     .unwrap(),
-                                ("PUT", "/admin/v1/clients/keep-client") => {
-                                    client_updated_srv
-                                        .store(true, core::sync::atomic::Ordering::SeqCst);
+                                ("PUT", "/admin/v1/clients/keep-client" | "/admin/v1/principals/sub-keep") => {
                                     Response::builder()
                                         .status(StatusCode::OK)
                                         .body(Full::new(Bytes::from_static(b"{}")))
@@ -1901,54 +1927,67 @@ name = "alice"
         )
         .expect("write state.toml");
 
-        let summary = run(&ReconcileOptions {
-            file: state_path,
+        let options = ReconcileOptions {
+            file: state_path.clone(),
             admin_url: format!("https://127.0.0.1:{port}"),
             admin_token_file: token_path,
             ca_bundle: Some(cert_path),
             prune: true,
-        })
-        .await
-        .expect("prune reconcile succeeds cleanly");
+        };
+        let invalid = run(&options)
+            .await
+            .expect_err("creation requires a verifier");
+        assert!(matches!(invalid, ReconcileError::InvalidState(_)));
+        assert!(
+            ops.lock()
+                .unwrap()
+                .drain(..)
+                .all(|op| op.starts_with("GET "))
+        );
 
+        let state = fs::read_to_string(&state_path).unwrap();
+        fs::write(&state_path, state.replace("sub-new", "sub-keep")).unwrap();
+        let summary = run(&options)
+            .await
+            .expect("existing subject can omit verifier");
         assert_eq!(summary.principals_deleted, 1);
-        assert_eq!(summary.principals_created, 1);
+        assert_eq!(summary.principals_updated, 1);
         assert_eq!(summary.clients_deleted, 1);
         assert_eq!(summary.clients_updated, 1);
         assert_eq!(summary.trusted_issuers_deleted, 2);
         assert_eq!(summary.trusted_issuers_created, 1);
-
-        let recorded = ops.lock().unwrap().clone();
-        let pos = |needle: &str| {
-            recorded
-                .iter()
-                .position(|op| op == needle)
-                .unwrap_or_else(|| panic!("missing op {needle} in {recorded:?}"))
-        };
-        assert!(
-            pos("DELETE /admin/v1/principals/sub-old") < pos("PUT /admin/v1/principals/sub-new"),
-            "stale principal must be pruned before upserting replacement subject"
-        );
-        assert!(
-            pos("DELETE /admin/v1/clients/drop-client")
-                < pos("DELETE /admin/v1/trusted-issuers/idp-old"),
-            "stale clients must be pruned before pruning stale trusted issuers"
-        );
-        assert!(
-            pos("DELETE /admin/v1/trusted-issuers/idp-old")
-                < pos("PUT /admin/v1/trusted-issuers/idp-new"),
-            "unreferenced stale trusted issuer must be pruned before upserting replacement ID"
-        );
-        let put_keep = pos("PUT /admin/v1/clients/keep-client");
-        let last_del_busy = recorded
-            .iter()
-            .rposition(|op| op == "DELETE /admin/v1/trusted-issuers/idp-busy")
-            .expect("deferred delete retried");
-        assert!(
-            last_del_busy > put_keep,
-            "busy trusted issuer delete must be retried after retained client update"
+        assert_eq!(
+            *ops.lock().unwrap(),
+            [
+                "GET /admin/v1/principals",
+                "GET /admin/v1/clients",
+                "GET /admin/v1/trusted-issuers",
+                "PUT /admin/v1/trusted-issuers/idp-new",
+                "PUT /admin/v1/clients/keep-client",
+                "PUT /admin/v1/principals/sub-keep",
+                "DELETE /admin/v1/clients/drop-client",
+                "DELETE /admin/v1/trusted-issuers/idp-busy",
+                "DELETE /admin/v1/trusted-issuers/idp-old",
+                "DELETE /admin/v1/principals/sub-old",
+            ]
         );
 
+        ops.lock().unwrap().clear();
+        fs::write(&state_path, "# No managed collections").unwrap();
+        assert_eq!(run(&options).await.unwrap(), ReconcileSummary::default());
+        assert!(ops.lock().unwrap().is_empty());
+
+        fs::write(&state_path, "principals = []").unwrap();
+        let summary = run(&options).await.expect("explicit empty collection");
+        assert_eq!(summary.principals_deleted, 2);
+        assert_eq!(
+            *ops.lock().unwrap(),
+            [
+                "GET /admin/v1/principals",
+                "DELETE /admin/v1/principals/sub-keep",
+                "DELETE /admin/v1/principals/sub-old",
+            ]
+        );
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
