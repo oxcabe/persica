@@ -13,8 +13,8 @@ The table describes a complete outage. During a read-only transition, reads can 
 | Surface | Behavior during store loss | Security and availability rationale |
 | --- | --- | --- |
 | `GET /healthz` | Returns HTTP `200` (`{"status":"ok"}`) | Process liveness stays decoupled from downstream database health so orchestrators do not crash-loop healthy instances. |
-| `GET /readyz` | Returns HTTP `503` (`{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`) after the next failed probe | The probe checks transaction mode and recovery state. It has a 2-second timeout and shares cached results for 500 ms. |
-| `GET /.well-known/*` and `GET /oauth2/jwks` | Returns HTTP `200` from atomic in-memory `PublishedMetadata` | Resource servers and relying parties continue verifying already-issued JWTs offline without interruption. |
+| `GET /readyz` | Returns HTTP `503` (`{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`) after the next failed probe | The probe checks transaction mode and recovery state. Each probe checks the publication revisions within the same 2-second timeout. |
+| `GET /.well-known/*` and `GET /oauth2/jwks` | Returns HTTP `503` with an empty body | The replica cannot confirm the current publication. Offline verification can continue with public keys that the verifier already cached. |
 | `POST /oauth2/par`, `GET` and `POST /oauth2/authorize`, `POST /oauth2/token`, `POST /oauth2/revoke`, `POST /oauth2/introspect`, `GET` and `POST /oauth2/userinfo`, `GET` and `POST /oauth2/session/end`, `/oauth2/totp/*`, and `/oauth2/webauthn/*` | Returns HTTP `503` with an empty body | Every storage failure returns `Fault::Unavailable` in `carozo`. No `Fault` ever degrades to `200`, `400`, or `{"active":false}`, preventing fail-open acceptance or silent bypass of revocation and lockout checks. |
 | Isolated `[admin]` entity, lockout, and audit routes | Returns HTTP `503` with an empty body | Mutating and audit query routes fail closed until PostgreSQL recovers. |
 | `AuditSink::record` write failure after a protocol decision | Protocol response proceeds unchanged; structured JSON stdout audit still emits | `diagnostics::persist_audit` logs an operational error and increments `persica_audit_sink_errors_total` so transient audit-table contention never blocks already-decided denials or grants. |
@@ -44,8 +44,8 @@ Key loss covers missing or corrupted signing key files, accidental deletion of a
 
 | Scenario | Behavior at startup | Behavior during live operation |
 | --- | --- | --- |
-| Active or verify-only signing key file deleted, corrupted, or mode `!= 0600` | Startup refuses and exits with status `1`, naming the file path and reason without printing key bytes. | Live `SIGHUP` or `POST /admin/v1/keys/stage` fails closed (`400 invalid_key_file` or warning log) and preserves the previously loaded `Arc<KeyRingSnapshot>` with zero dropped token signings. |
-| Premature removal of a rotated signing key | `PostgresStore::sync_signing_keys` refuses startup if a retired `kid` is reactivated or if a `kid` public key changes. | `POST /admin/v1/keys/retire` and `SIGHUP` refuse retirement (`409 retention_not_elapsed`) until `retire_at = deactivated_at + longest_token_lifetime` elapses, preventing premature verification outages for in-flight tokens. |
+| Required local key missing, inconsistent, or accessible to other users | Startup refuses the local key. PostgreSQL requires private files for active and staged keys. | A refused local proposal preserves the last valid publication. A replica that cannot adopt a committed change returns `503` for readiness and key-dependent routes until it can load the correct files. |
+| Premature removal of a rotated signing key | PostgreSQL restores the committed ring and its original retirement deadlines. | The server refuses early retirement on `SIGHUP` or through the admin API (`409 retention_not_elapsed`). A stale configuration cannot reactivate a deactivated key. |
 | Signing private key compromised | Not detectable by file checks alone. | Operator must stage and promote a fresh `kid` immediately (see [Rotate Signing Keys](../how-to/rotate-signing-keys.md)). Because retired keys cannot be reactivated, the compromised `kid` remains permanently blocked after retirement; revoke active grants via `/oauth2/revoke` or wait for `access_token_lifetime_seconds` to expire offline tokens. |
 | TLS transport key or certificate missing, mismatched, mode `!= 0600`, or expired | Startup refuses and exits with status `1`. | Live `SIGHUP` or `POST /admin/v1/tls/reload` fails closed (`400 invalid_tls_certificate` or warning log) and keeps the previously active `CertifiedKey` serving both public and `[admin]` listeners. |
 | Active TLS certificate expires while running | Startup refuses an expired certificate immediately. | Existing HTTP/2 connections continue until `MAX_CONNECTION_LIFETIME` (1,800 seconds), while new clients reject the expired leaf certificate during TLS 1.3 handshake until an operator replaces the files and triggers `SIGHUP` or `POST /admin/v1/tls/reload`. |
@@ -62,7 +62,7 @@ Monitor the following gauges and structured log warnings to detect key and certi
 
 Follow these steps to recover from key or certificate failures:
 
-1. **Corrupted or missing key during live rotation:** Restore the intact mode-`0600` PEM file and re-run `SIGHUP`, `POST /admin/v1/keys/stage`, or `POST /admin/v1/tls/reload`. Because live reloads fail closed, the process continues serving unaffected while the operator fixes the files.
+1. **Missing key during rotation.** Restore the correct mode-`0600` file on the affected replica. If the change already committed, check `/readyz` again to join the publication. If the original proposal failed, correct it and resubmit it once.
 2. **Compromised signing key:** Generate a new `P-256`, `P-384`, `Ed25519`, or `ML-DSA` PKCS#8 key (`chmod 600`), then stage and promote it immediately via `/admin/v1/keys/{stage,promote}`. Force re-authentication or revoke affected grants, and retire the compromised `kid` as soon as the emergency window permits.
 3. **Lost TLS private key:** Mint a replacement TLS certificate and mode-`0600` key pair, place both at `tls.certificate` and `tls.key`, and trigger `SIGHUP` or `POST /admin/v1/tls/reload`.
 
@@ -86,7 +86,7 @@ Every request handler reads the system clock once (`Timestamp` in Unix milliseco
 
 Enforce the following host clock bounds and alerts across all nodes:
 
-- Synchronize every `persica` host with monotonic slewing NTP (`chrony` or `systemd-timesyncd`) and alert if host offset exceeds `500 ms`. Never step system clocks backward across active authorization windows.
+- Synchronize the PostgreSQL primary and every `persica` host with monotonic slewing NTP (`chrony` or `systemd-timesyncd`) and alert if host offset exceeds `500 ms`. Never step system clocks backward across active authorization windows.
 - Monitor spikes in `persica_audit_events_total{event="code_expired"}`, `persica_audit_events_total{event="refresh_token_expired"}`, and `persica_audit_events_total{event="userinfo_denied"}`, which signal time divergence between `persica` and relying parties.
 - Monitor failed `SIGHUP` or `POST /admin/v1/tls/reload` events reporting `"the leaf certificate is not valid yet"` or `"the leaf certificate has expired"`.
 

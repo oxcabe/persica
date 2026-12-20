@@ -184,13 +184,13 @@ Exactly one caller succeeds and receives tokens. Every losing caller on code rep
 
 ### Startup Fail-Closed Checks, Readiness, Pruning, and Shutdown
 
-At startup, `persica serve` parses configuration strictly, checks mode-`0600` permissions on all secret files, and verifies TLS certificate-to-key pairing. It runs one startup signing self-check, caches the verdict, and renders discovery and JWKS bytes once. When `[store]` is present, startup connects to PostgreSQL, verifies the migration versions, checksums, success flags, and recorded schema version without running DDL, serializes initial signing-key metadata synchronization on the single-row `instance` lock across concurrent replicas, and confirms that `instance.issuer` equals `server.issuer`. Startup also spawns a supervised 60-second background pruning task for expired ephemeral rows while retaining authorization-code `"grant"`, `grant_code`, and refresh-token replay history.
+At startup, `persica serve` parses configuration strictly, checks mode-`0600` permissions on all secret files, and verifies TLS certificate-to-key pairing. It checks the signer and renders discovery and JWKS for each publication. When `[store]` is present, startup connects to PostgreSQL, verifies the migration versions, checksums, success flags, and recorded schema version without running DDL, joins the issuer's signing ring or initializes it under the `instance` row lock, and confirms that `instance.issuer` equals `server.issuer`. Startup also spawns a supervised 60-second background pruning task for expired ephemeral rows while retaining authorization-code `"grant"`, `grant_code`, and refresh-token replay history.
 
-During service, `/healthz` reports process liveness only, while `/readyz` combines the cached signing verdict with a [PostgreSQL transaction mode and recovery check](../adr/0016-require-writable-postgresql-and-ordered-audit-commits.md) that times out after 2 seconds and caches the result for 500 ms. On `SIGINT` or `SIGTERM`, the process stops accepting connections, drains in-flight requests for up to 5 seconds, cancels and awaits the pruning task, closes the PostgreSQL pool, and exits with status 0.
+During service, `/healthz` reports process liveness. The [readiness probe](../reference/http-endpoints.md) checks the signing generation and the writable primary within 2 seconds. On `SIGINT` or `SIGTERM`, the process stops accepting connections, drains in-flight requests for up to 5 seconds, cancels and awaits the pruning task, closes the PostgreSQL pool, and exits with status 0.
 
 ## Deployment Topology and Infrastructure
 
-Each deployment runs one `persica` binary per trust domain and issuer.
+Each process serves one trust domain and issuer. Multiple processes can serve the same issuer through a shared PostgreSQL primary.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/deployment-dark.svg">
@@ -206,7 +206,7 @@ Each deployment runs one `persica` binary per trust domain and issuer.
 Four infrastructure boundaries shape production deployments:
 
 - **Inbound TLS 1.3 and HTTP/2:** The listener terminates TLS 1.3 with ALPN `h2` directly via `rustls` and pure-Rust `persica-tls` ([ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md)), preferring RFC 10024 hybrid post-quantum key exchange ahead of classical groups. Operators select one closed mode: `files` (live reload via `SIGHUP`, `/admin/v1/tls/reload`, or file-mtime polling), `internal` (embedded pure-Rust local PKI), or `acme` (pure-Rust `TLS-ALPN-01` and ARI with local disk or encrypted PostgreSQL HA coordination per [ADR 0005](../adr/0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md)).
-- **Packaging, Compose, and Kubernetes manifests:** The repository ships a shell-free distroless `Containerfile` (UID `65532`), a reproducible Linux Nix OCI image (`nix build .#persica-oci`), a Compose stack (`deploy/compose/compose.yaml`), and a hardened Kustomize base (`deploy/kubernetes/base/`) enforcing Restricted Pod Security Standards, mode-`0400` Secrets, `cert-manager` P-384 certificates, Kubernetes 1.29 native `pg-tls-sidecar` mTLS, `persica migrate` and `persica reconcile` Jobs, `NetworkPolicy`, `PodDisruptionBudget`, and Prometheus `ServiceMonitor`.
+- **Packaging and deployment.** The nonroot container and the Linux Nix image include `persica probe` for HTTP/2 health checks. See the [Compose deployment](../../deploy/compose/README.md) and [Kubernetes deployment](../how-to/deploy-on-kubernetes.md) for the PostgreSQL transport, file staging, and migration procedures.
 - **Database transport (`tls-none`) and loopback guard:** To keep the default build free of C, `sqlx` disables native TLS. Both `persica serve` and `persica migrate` refuse non-loopback cleartext TCP PostgreSQL URIs unless `store.allow_insecure_tcp = true` is configured explicitly ([ADR 0003](../adr/0003-persist-state-in-postgresql-with-explicit-migrations-and-loopback-guard.md)), keeping production connections on Unix sockets, loopback, a pod-local mTLS sidecar (`pg-tls-sidecar`), or an encrypted service mesh.
 - **Database provisioning:** Operators run `persica migrate --config <path>` before starting `persica serve`. The `migrate` subcommand serializes concurrent runs. It verifies the migration history and issuer before applying pending DDL and commits the schema and issuer binding in one transaction.
 
@@ -260,9 +260,9 @@ Verification produces closed witness structs and enforces canonical base64url se
 
 ### Persistence and Schema Model
 
-PostgreSQL persistence is owned exclusively by `crates/persica-server/src/postgres/` and embedded runtime migrations (`Migrator::with_migrations` with `include_str!`, avoiding `sqlx` procedural macros), reaching `schema_version = 12` with migration `0012_hardening_indexes_and_scopes.sql`. Embedded SQL migrations define the following tables:
+PostgreSQL persistence is owned exclusively by `crates/persica-server/src/postgres/` and embedded runtime migrations (`Migrator::with_migrations` with `include_str!`, avoiding `sqlx` procedural macros), reaching `schema_version = 13` with migration `0013_publication_revisions.sql`. Embedded SQL migrations define the following tables:
 
-- `instance`: Single-row table (`CHECK (id = 1)`) pinning `issuer` to enforce one store per trust domain.
+- `instance`: Single-row table (`CHECK (id = 1)`) that pins the issuer and records the signing revision, client revision, and maximum signing lifetime.
 - `parked_request`, `par_request`, and `session`: Backing tables for `Sessions` and `ParStore`, storing SHA-256 `SessionHash` and `ParHandleHash` digests alongside OIDC `nonce`, `auth_time`, `acr`, `amr`, optional `required_acr`, optional `authorization_details_json`, optional `dpop_jkt`, and optional `requested_audience`.
 - `auth_challenge`: Backing table for short-lived single-use TOTP enrollment and WebAuthn ceremony challenges (`ChallengeStore`).
 - `attempt_window`: Backing table for `AttemptLimiter` with atomic upsert window evaluation and `locked_until` cooldown deadlines.
@@ -283,12 +283,14 @@ Access tokens are signed JWTs (`ES256`, `Ed25519`, `ES384`, or `ML-DSA`) tracked
 
 ### Key Management Model
 
-`FileKeys` loads unencrypted PKCS#8 `P-256` (`ES256`), `Ed25519` (RFC 9864), `P-384` (`ES384`), and RFC 9881 `ML-DSA` (`ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87`) PEM files for `keys.active` and optional `keys.verify_only` (up to 16 entries). It enforces mode `0600` (waiving only the committed fixture thumbprint when `keys.accept_fixture_key = true`), maintains an atomic `RwLock<Arc<KeyRingSnapshot>>`, and reloads atomically on Unix `SIGHUP` or `/admin/v1/keys/*` while enforcing `retire_at = deactivated_at + longest_token_lifetime` in memory and PostgreSQL ([ADR 0006](../adr/0006-sign-tokens-with-ecdsa-ed25519-and-ml-dsa-using-atomic-key-rotation.md)).
+`FileKeys` validates mode-0600 PKCS#8 files and derives the public keys for the active and staged identifiers. PostgreSQL stores the public ring, including verification-only keys and retirement deadlines. A token request pins the signing and verification capabilities of the generation that admitted it. See [ADR 0017](../adr/0017-coordinate-signing-and-discovery-through-postgresql.md) for the consistency guarantees and [Configuration Reference](../reference/configuration.md#signing-key-startup-refusals) for the supported file formats.
+
+A replica checks both revisions before using its cached publication. It reloads files only when the signing revision changes and reads the client registry when the client revision changes. It checks the revisions again after collecting the registry pages. Three consecutive changes during refresh cause the request to fail with HTTP `503`. The next request retries. This also covers client changes made by another process or by reconciliation.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Staged : Stage key in JWKS
-    [*] --> Active : Load keys.active at startup
+    [*] --> Active : Bootstrap an empty ring
     Staged --> Active : Promote via SIGHUP or admin API
     Staged --> Retired : Retire unused staged key
     Active --> VerifyOnly : Demote on replacement (sets retire_at)

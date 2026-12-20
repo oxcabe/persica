@@ -39,7 +39,7 @@ psql -X --single-transaction -v ON_ERROR_STOP=1 -d persica_restored -f persica-b
 psql -X -d persica_restored -c "SELECT id, issuer, schema_version FROM instance;"
 ```
 
-Verify that the query returns one row with `id = 1`, the configured issuer, and the schema version for your binary. This release expects version `12`. Startup checks the complete migration history, including each checksum. If verification fails, check the backup and binary version. Do not edit `instance` or `_sqlx_migrations`.
+Verify that the query returns one row with `id = 1`, the configured issuer, and the schema version for your binary. This release expects version `13`. Startup checks the complete migration history, including each checksum. If verification fails, check the backup and binary version. Do not edit `instance` or `_sqlx_migrations`.
 
 3. Point `PERSICA_DATABASE_URL` or your mode-`0600` `store.url_file` to the restored database and start `persica`:
 
@@ -47,6 +47,8 @@ Verify that the query returns one row with `id = 1`, the configured issuer, and 
 export PERSICA_DATABASE_URL="postgres:///persica_restored?host=/var/run/postgresql"
 cargo run -p persica-server --locked -- serve --config config/postgres.example.toml
 ```
+
+Restart every replica against the restored database. A restored revision can refer to an older publication. Keep the matching active and staged private files with the backup under separate access controls. Verify the restored key identifiers and retirement deadlines before resuming issuance.
 
 ## Verifying Readiness and Grant Continuity
 

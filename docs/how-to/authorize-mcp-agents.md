@@ -13,7 +13,7 @@ Before you configure MCP or enterprise agent authorization, verify that the foll
 
 - A running `persica` deployment configured with TLS 1.3 and HTTP/2 (`h2`) under `[server]` and `[tls]`.
 - An isolated `[admin]` TLS 1.3 and HTTP/2 listener with a mode-`0600` Bearer token verifier (`admin.token_verifier`) for querying audit records and managing clients or trusted issuers at runtime.
-- PostgreSQL 18 migrated to schema version `12` with `persica migrate --config <path>` when grants, parked step-up requirements, and `authorization_details` must persist across restarts. See [Deploying with PostgreSQL Persistence](deploy-with-postgresql.md) for migration commands.
+- PostgreSQL 18 migrated to schema version `13` with `persica migrate --config <path>` when grants, parked step-up requirements, and `authorization_details` must persist across restarts. See [Deploying with PostgreSQL Persistence](deploy-with-postgresql.md) for migration commands.
 
 Four architectural controls govern agent and MCP authorization (see [System Architecture](../architecture/architecture.md) and [Domain Model](../architecture/domain-model.md)):
 
@@ -168,7 +168,7 @@ Run the automated end-to-end MCP and agent authorization test suite against the 
 cargo nextest run -p persica-server --test e2e_mcp_agents --locked
 ```
 
-To also verify PostgreSQL 18 (schema version `12`) persistence across all end-to-end suites, run the PostgreSQL verification runner:
+To also verify PostgreSQL 18 (schema version `13`) persistence across all end-to-end suites, run the PostgreSQL verification runner:
 
 ```sh
 cargo xtask verify-postgres
