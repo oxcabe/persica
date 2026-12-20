@@ -1,28 +1,23 @@
-Third-Party Visual Assets and Font Notices (docs/assets/)
-=========================================================
+Third-party assets in Persica diagrams
+======================================
 
-The diagram assets in this directory incorporate open-source icons and
-subsetted webfonts under permissive licenses compatible with Apache-2.0:
+The SVG files in this directory include icons and subsets of the fonts
+listed below. The license paths are relative to this notice.
 
-1. Lucide Icons (https://lucide.dev, https://github.com/lucide-icons/lucide)
-   License: ISC License (with portions derived from Feather under the MIT License)
-   Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part
-   of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
-   Contributors 2026.
+Lucide icons
+    The files in icons/light and icons/dark with the lucide- prefix and
+    the embedded diagrams use Lucide icons. The ISC license covers Lucide
+    contributions. The MIT license covers icons derived from Feather.
+    Source: https://github.com/lucide-icons/lucide/blob/main/LICENSE
+    Copyright and license terms: licenses/lucide.txt
 
-   Permission to use, copy, modify, and/or distribute this software for any
-   purpose with or without fee is hereby granted, provided that the above
-   copyright notice and this permission notice appear in all copies.
+PostgreSQL mark
+    Simple Icons distributes the PostgreSQL mark under CC0 1.0.
+    Trademarks remain the property of their respective owners.
+    Source: https://simpleicons.org/
 
-2. Simple Icons — PostgreSQL mark (https://simpleicons.org,
-   https://github.com/simple-icons/simple-icons)
-   License: CC0 1.0 Universal (Public Domain Dedication).
-   Brand trademarks remain the property of their respective owners.
-
-3. IBM Plex Sans & IBM Plex Mono (https://github.com/IBM/plex)
-   License: SIL Open Font License 1.1 (OFL-1.1).
-   Copyright (c) 2017 IBM Corp.
-
-4. Cormorant Garamond (https://github.com/CatharsisFonts/Cormorant)
-   License: SIL Open Font License 1.1 (OFL-1.1).
-   Copyright (c) 2015 The Cormorant Project Authors.
+IBM Plex Sans, IBM Plex Mono, and Cormorant Garamond
+    The embedded font subsets use the SIL Open Font License 1.1.
+    Sources: https://github.com/IBM/plex/blob/master/LICENSE.txt
+             https://github.com/CatharsisFonts/Cormorant/blob/master/OFL.txt
+    Copyright and license terms: licenses/fonts.txt
