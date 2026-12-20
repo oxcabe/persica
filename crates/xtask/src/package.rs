@@ -85,7 +85,7 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "ok: carozo and carozo-crypto are publishable and persica-tls, persica-server, persica-testkit, and xtask keep publish = false"
     );
 
-    package_libraries(root, &meta).await?;
+    package_libraries(Command::new("cargo").current_dir(root), &meta).await?;
     println!("ok: cargo package verified carozo-crypto and carozo offline");
 
     // 2. Verify zero C or assembly crates in persica-server default build graph.
@@ -290,15 +290,13 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
 }
 
 /// Replaces each library archive only after Cargo verifies both packages offline.
-async fn package_libraries(root: &Path, meta: &WorkspaceMetadata) -> Result<(), String> {
+async fn package_libraries(cmd: &mut Command, meta: &WorkspaceMetadata) -> Result<(), String> {
     let output = meta.target_directory.join("package");
     fs::create_dir_all(&output).map_err(|err| format!("create {}: {err}", output.display()))?;
     // Cargo 1.94.1 can leave old bytes at the end of a shorter archive in
     // both the temporary registry and the output directory. Isolate both.
     let work = TempWorkDir::new_in(&output, "libraries")?;
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        .env("CARGO_BUILD_BUILD_DIR", work.path())
+    cmd.env("CARGO_BUILD_BUILD_DIR", work.path())
         .args([
             "package",
             "--locked",
@@ -312,7 +310,7 @@ async fn package_libraries(root: &Path, meta: &WorkspaceMetadata) -> Result<(), 
         cmd.arg("-p").arg(&lib.name);
         archives.push(format!("{}-{}.crate", lib.name, lib.version));
     }
-    run_checked_async(&mut cmd, "cargo package carozo-crypto carozo").await?;
+    run_checked_async(cmd, "cargo package carozo-crypto carozo").await?;
     for name in archives {
         fs::rename(work.path().join("package").join(&name), output.join(&name))
             .map_err(|err| format!("replace {name}: {err}"))?;
@@ -323,6 +321,16 @@ async fn package_libraries(root: &Path, meta: &WorkspaceMetadata) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Both crates are local. An empty Cargo home keeps the build's vendored
+    // registry from replacing the temporary registry that Cargo creates here.
+    fn fixture_cargo(root: &Path) -> Command {
+        let mut cargo = Command::new("cargo");
+        cargo
+            .current_dir(root)
+            .env("CARGO_HOME", root.join("cargo-home"));
+        cargo
+    }
 
     // Keep the path dependency so Cargo must verify the temporary registry.
     async fn libraries() -> Result<(TempWorkDir, WorkspaceMetadata), String> {
@@ -357,10 +365,11 @@ carozo-crypto = { path = "../carozo-crypto", version = "1.2.3" }
             project.write_file(&format!("{name}/src/lib.rs"), "", 0o600)?;
         }
         let root = project.path();
-        let mut lock = Command::new("cargo");
-        lock.current_dir(root)
-            .args(["generate-lockfile", "--offline"]);
-        run_checked_async(&mut lock, "generate test lockfile").await?;
+        run_checked_async(
+            fixture_cargo(root).args(["generate-lockfile", "--offline"]),
+            "generate test lockfile",
+        )
+        .await?;
         let mut meta = load_workspace_metadata(root)?;
         // A shared target directory must never receive the test archives.
         meta.target_directory = root.join("isolated-target");
@@ -372,7 +381,7 @@ carozo-crypto = { path = "../carozo-crypto", version = "1.2.3" }
         let (project, meta) = libraries().await?;
         let root = project.path();
         let package = meta.target_directory.join("package");
-        package_libraries(root, &meta).await?;
+        package_libraries(&mut fixture_cargo(root), &meta).await?;
         let registry = package.join("tmp-registry/carozo-crypto-1.2.3.crate");
         fs::create_dir_all(package.join("tmp-registry")).unwrap();
         let stale = vec![0; 8192];
@@ -381,7 +390,7 @@ carozo-crypto = { path = "../carozo-crypto", version = "1.2.3" }
         let expected = fs::read(&archive).unwrap();
         assert!(!expected.is_empty());
         fs::write(&archive, vec![0; expected.len() + 100]).unwrap();
-        package_libraries(root, &meta).await?;
+        package_libraries(&mut fixture_cargo(root), &meta).await?;
         let actual = fs::read(&archive).unwrap();
         assert_eq!(actual.len(), expected.len());
         assert_eq!(actual, expected);
@@ -403,7 +412,9 @@ carozo-crypto = { path = "../carozo-crypto", version = "1.2.3" }
             r#"compile_error!("verification sentinel");"#,
             0o600,
         )?;
-        let error = package_libraries(project.path(), &meta).await.unwrap_err();
+        let error = package_libraries(&mut fixture_cargo(project.path()), &meta)
+            .await
+            .unwrap_err();
         assert!(error.contains("verification sentinel"), "{error}");
         for name in archives {
             assert_eq!(fs::read_to_string(package.join(name)).unwrap(), name);
