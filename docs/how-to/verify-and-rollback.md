@@ -1,182 +1,164 @@
 # Verify a Persica Build
 
-Use this guide to select and run checks from a source checkout. If you need to stop a running server or recover an earlier deployment, [roll back a deployment](roll-back-a-deployment.md).
+Run the [per-change checks](#running-per-change-verification-gates) before requesting review. When a change affects runtime behavior, select [the suites that cover it](#selecting-the-checks-to-repeat). Before publication, also run the [full pipeline](#running-runtime-verification-suites), [dependency checks](#running-release-dependency-checks), and [history scan](#checking-the-publication-history).
+
+For an existing deployment, see [Roll Back a Deployment](roll-back-a-deployment.md).
 
 ## Entering the Development Environment
 
-From the repository root, enter the [development shell](../../flake.nix). It supplies the pinned compiler, build tools, PostgreSQL 18, OpenSSL, Prometheus, the OpenTelemetry Collector, gRPC tools, Node.js, and kubectl.
+From the repository root, [enter the Nix shell](../../CONTRIBUTING.md#development-environment). Check the available commands.
 
 ```sh
-nix develop
+cargo xtask --help
 ```
 
-Verify that `command -v cargo` resolves under `libexec/mbx`, and run `mbx doctor` to check local build cache health.
+Match the options to the [commands in this checkout](../../crates/xtask/src/main.rs). Run checks as a user who can start a private PostgreSQL cluster. On Linux, keep `ps` and `kill` on `PATH`.
 
-If your editor needs `rust-src`, `rust-analyzer`, and `RUST_SRC_PATH`, use the IDE shell.
-
-```sh
-nix develop .#ide
-```
-
-To load the shell automatically with `direnv`, add the following lines to an untracked `.envrc` at the repository root. Review the file, then run `direnv allow`.
+For automatic shell loading with `direnv`, put the following lines in an untracked `.envrc` at the repository root. Review the file before running `direnv allow`.
 
 ```sh
 watch_file rust-toolchain.toml
 use flake
 ```
 
-Without Nix, use Rust 1.94.1 with `rustfmt` and `clippy`. Install cargo-nextest and cargo-deny for the workspace gate. For the full runtime checks, also install PostgreSQL 18 (`initdb`, `pg_ctl`, `createdb`, `pg_dump`, and `psql`), OpenSSL 3.5 or later, Node.js, kubectl with Kustomize, `protoc`, `grpcurl`, `otelcol`, `prometheus`, and `promtool`. Run the checks as a user who can start a private PostgreSQL cluster. On Linux, provide `ps` and `kill` on `PATH`.
-
-## Running Hermetic Flake Checks
-
-Run the hermetic Nix flake checks from the repository root to validate Nix formatting, Rust formatting, Clippy lints, workspace tests, doc tests, offline dependency policy, core purity, and living documentation:
-
-```sh
-nix flake check
-```
-
-[flake.nix](../../flake.nix) defines the hermetic checks.
-
-- **`nixfmt`:** Runs `nixfmt --check flake.nix`.
-- **`fmt`:** Runs `cargo fmt --all --check` through Crane.
-- **`clippy`** runs workspace `cargo clippy --all-targets -- -D warnings`.
-- **`rustdoc`** builds workspace API documentation with `--no-deps` and treats warnings as errors.
-- **`nextest`:** Runs `cargo nextest` across the workspace with `--profile ci`.
-- **`doctest`:** Runs workspace Rust documentation tests.
-- **`deny`:** Runs offline `cargo deny --locked --offline` for `bans`, `licenses`, and `sources` against [deny.toml](../../deny.toml).
-- **`gate-deps`:** Runs `xtask gate-deps --root .` offline.
-- **`docs`:** Runs `xtask docs --root .` against all living Markdown files and Architecture Decision Records.
+Without Nix, use the [pinned compiler](../../rust-toolchain.toml) with `rustfmt` and `clippy`. Install cargo-nextest and cargo-deny for the workspace gate. For the full runtime checks, also install PostgreSQL 18 (`initdb`, `pg_ctl`, `createdb`, `pg_dump`, and `psql`), OpenSSL 3.5 or later, Node.js, kubectl with Kustomize, `protoc`, `grpcurl`, `otelcol`, `prometheus`, and `promtool`.
 
 ## Running Per-Change Verification Gates
 
-Run the per-change verification gate from the repository root before reporting any change as complete:
+During development, repeat the smallest check that exercises your change. For example, run `cargo xtask docs` for a Markdown correction or [a shared port suite](../../crates/persica-testkit/README.md) for a storage adapter.
+
+Before review, run the workspace gate.
 
 ```sh
 cargo xtask gate
 ```
 
-On a Nix host, you can run the same gate with one flake application:
+Look for `gate: ok`. The [gate](../../crates/xtask/src/gate.rs) stops on the first failure. Fix that failure and repeat the gate.
+
+1. Formatting, Clippy, and Rustdoc check the workspace. Warnings fail the Clippy and Rustdoc builds.
+2. Nextest runs workspace tests. Cargo runs the doctests separately. If Nextest is unavailable, the gate uses `cargo test --workspace --locked`.
+3. Cargo Deny checks bans, licenses, and sources offline. The [dependency gate](../reference/dependencies.md#core-dependency-allowlist-gate) checks workspace boundaries.
+4. The [documentation check](../../CONTRIBUTING.md#documentation-changes) validates Markdown and architecture decision records.
+
+The workspace gate skips tests that need a live PostgreSQL server. Use [the database suite](#database-and-replica-changes) for those tests.
+
+## Running Hermetic Flake Checks
+
+On a Nix host, also run the following command. Include new files in Git first so that the flake can see them.
 
 ```sh
-nix run .#gate
+nix flake check
 ```
 
-`cargo xtask gate` runs the following checks in fail-fast order:
-
-1. `cargo fmt --all --check`
-2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-3. `cargo doc --workspace --no-deps --locked` with warnings as errors
-4. `cargo nextest run --workspace --locked` followed by `cargo test --workspace --doc --locked`. If `cargo-nextest` is unavailable, the gate runs `cargo test --workspace --locked`.
-5. `cargo deny --locked --offline check bans licenses sources` against [deny.toml](../../deny.toml)
-6. `cargo xtask gate-deps` for the [workspace dependency and architecture checks](../reference/dependencies.md#core-dependency-allowlist-gate)
-7. `cargo xtask docs` for links, headings, style, attribution, and Architecture Decision Records
+Check the exit status and the systems listed in the output. The [flake](../../flake.nix) checks Nix and Rust formatting, Clippy, Rustdoc, Nextest, doctests, offline dependency policy, workspace boundaries, and documentation for the native system. A cached result can reduce the number of builds. A skipped platform still needs its own verification.
 
 ## Running Runtime Verification Suites
 
-Run the full pipeline on a clean checkout before publishing or after a change to runtime behavior, storage, or packaging. Use an otherwise idle machine. A competing build can affect latency and resident memory.
+Before publication, use a clean checkout on an otherwise idle machine. Competing builds can affect latency and resident memory.
 
 ```sh
 cargo xtask verify-all
 ```
 
-The full run stops at the first failing stage and prints elapsed times. It runs the workspace gate, PostgreSQL tests, interoperability checks, operational checks, packaging, load tests with the [architecture targets](../architecture/architecture.md), and both property suites. It uses the default load and 2,000 cases per property even when the shell sets `LOAD_*` or `FUZZ_CASES`. Run the [release dependency checks](#running-release-dependency-checks) and [history scan](#checking-the-publication-history) separately.
+The [pipeline](../../crates/xtask/src/verify_all.rs) runs the workspace gate, PostgreSQL, interoperability, operational checks, packaging, strict load tests, and parser tests in order. It uses the standard workload and 2,000 cases per property even when the shell sets `LOAD_*` or `FUZZ_CASES`.
 
-To repeat a single stage, run the corresponding command.
-
-```sh
-cargo xtask verify-postgres
-cargo xtask verify-interop
-cargo xtask verify-cloud-scale
-cargo xtask package
-cargo xtask load --enforce-targets
-cargo xtask fuzz
-```
-
-The flake exposes the same checks as Nix applications. Build `persica-oci` on a Linux host or with a Linux builder.
-
-```sh
-nix build .#persica
-nix build .#persica-oci
-nix run .#verify-all
-nix run .#verify-postgres
-nix run .#verify-interop
-nix run .#verify-cloud-scale
-nix run .#check-package
-nix run .#check-load
-nix run .#check-fuzz
-```
+Read the stage summary. A failure stops the sequence. **If a load target fails, the parser tests have yet to run.** Run any remaining stages separately and record their results alongside the original failure. The [recorded measurements](../reference/benchmarks.md) include runs that exceeded the latency budget.
 
 ### Selecting the Checks to Repeat
 
-- `verify-postgres` creates a PostgreSQL 18 cluster on a private Unix socket. It runs the six live test binaries, checks signing and discovery across two replicas, restores a backup, and tests readiness during read-only operation and shutdown.
-- `verify-interop` runs all five checks by default. The independent OpenID Connect client checks discovery and JWKS (`--client`). Node.js runs the sample browser verifier against a passkey ID token (`--node`). The remaining options check hybrid TLS and published keys with OpenSSL (`--pqc`), administrative RPCs (`--grpc`), and a live metrics scrape (`--prometheus`). Combine options to run a subset.
-- `verify-cloud-scale` uses `kubectl kustomize` to render the Kubernetes base and managed overlay offline. It also checks local readiness, reconciliation and pruning, credential and TLS rotation, branding, traces, and Prometheus metrics. For live cluster checks, follow [Deploying Persica on Kubernetes](deploy-on-kubernetes.md).
-- `package` checks the [crate publication policy](../reference/dependencies.md#workspace-crate-publishability-policy) and packages both libraries offline. It builds the server with Nix when available. Use `--cargo-only` for a Cargo release build. It checks health and readiness, HTTP/1.1 refusal, live TLS rotation, and clean shutdown.
-- `load --enforce-targets` checks both storage modes at the standard load. Use `load` for local measurements or `load --skip-postgres` for in-memory checks alone. See [Performance Benchmarks](../reference/benchmarks.md) for the controls and units.
-- `fuzz` runs the parser property tests and fixed regression cases in both `fuzz_targets` binaries. Set a positive count with `--cases` or `FUZZ_CASES`. The command-line option takes precedence. The summary counts required target names separately from other tests.
+Choose the section for the behavior you changed. Repeat related checks if the change crosses boundaries.
 
-For local MCP walkthroughs, `cargo xtask serve-cimd --listen <addr> --cert <path> --key <path>` also serves a local TLS 1.3 HTTP/2 Client ID Metadata Document host.
+#### Database and Replica Changes
+
+```sh
+cargo xtask verify-postgres
+```
+
+The [database runner](../../crates/xtask/src/postgres.rs) starts PostgreSQL 18 on a private Unix socket. It runs the live test binaries, checks signing and discovery across replicas, and restores a backup. It also checks readiness when the database becomes read-only or stops. For a manual exercise, [start two replicas](deploy-with-postgresql.md).
+
+#### Client and Transport Changes
+
+```sh
+cargo xtask verify-interop
+```
+
+The [interoperability runner](../../crates/xtask/src/interop.rs) checks five interfaces. Combine flags to run a subset. For example, `cargo xtask verify-interop --client --node` checks the OpenID Connect client and browser verifier.
+
+- `--client` checks discovery and signing keys with an independent OpenID Connect client.
+- `--node` runs the [browser example](../../examples/browser-client/README.md) verifier on a passkey ID token.
+- `--pqc` checks hybrid TLS and published keys with OpenSSL.
+- `--grpc` exercises administrative calls.
+- `--prometheus` checks a live scrape.
+
+For an interactive check, [sign in with Firefox](../tutorials/first-sign-in.md) using the browser shell. For delegated calls, the [MCP example](../../examples/mcp-agent-client/README.md) includes the `serve-cimd` command that hosts the client's metadata.
+
+#### Operations and Deployment Changes
+
+```sh
+cargo xtask verify-cloud-scale
+```
+
+The [operations runner](../../crates/xtask/src/cloud_scale.rs) checks readiness, reconciliation, pruning, credential and TLS rotation, branding, traces, and Prometheus metrics. It renders the Kubernetes base and managed overlay with `kubectl kustomize` offline. To check a running cluster, follow [the Kubernetes guide](deploy-on-kubernetes.md).
+
+#### Packaging Changes
+
+```sh
+cargo xtask package
+```
+
+The [packaging check](../../crates/xtask/src/package.rs) verifies [which crates can publish](../reference/dependencies.md#workspace-crate-publishability-policy), packages both libraries offline, and checks the server dependency tree. It builds the server with Nix when available. Use `--cargo-only` for a Cargo release build. It checks health and readiness, HTTP/1.1 refusal, live TLS rotation, and clean shutdown. It uploads nothing.
+
+If Cargo reports `no hash listed` while checking a local package, repeat the check in a clean checkout with a fresh build directory. Reusing the same version after a package changes can leave stale files in `target/package/tmp-registry`. Keep the original error for comparison. A failure with fresh artifacts warrants checking the package contents and lockfile.
+
+Use `nix build .#persica` to build the server alone. Building `.#persica-oci` requires Linux or a Linux builder.
+
+#### Latency and Memory Changes
+
+```sh
+cargo xtask load --enforce-targets
+```
+
+Compare the output with the [architecture targets](../architecture/architecture.md#quality-requirements-and-performance-targets). For custom traffic, use [local workload controls](../reference/benchmarks.md#local-workload-controls). A custom run can succeed without checking every release target.
+
+#### Parser Changes
+
+```sh
+cargo xtask fuzz --cases 2000
+```
+
+The [parser runner](../../crates/xtask/src/fuzz.rs) runs property tests and fixed regression cases in both `fuzz_targets` binaries. A positive `--cases` count overrides `FUZZ_CASES`. The summary distinguishes required target names from other tests.
 
 ## Running Release Dependency Checks
 
-Run `cargo xtask release` in addition to `cargo xtask verify-all` before publishing. The release check requires network access to the RustSec advisory database. It runs `gate-deps` before `cargo deny --locked check` and `cargo audit`.
-
-Run the check through `cargo xtask` or the Nix flake application:
+Run this check separately before publishing. It requires network access to the RustSec advisory database.
 
 ```sh
 cargo xtask release
 ```
 
-```sh
-nix run .#check-release
-```
+The [release check](../../crates/xtask/src/release.rs) verifies workspace dependency boundaries first. It then reports results from both `cargo deny --locked check` and `cargo audit`. Review the [two advisory exceptions](../reference/dependencies.md#release-dependency-policy) for the verification tools when changing the client or its dependencies.
 
-On a bare host without Nix, install the pinned tools before running `cargo xtask release`:
+Without Nix, install the release tools with the pinned compiler.
 
 ```sh
 cargo install --locked cargo-deny --version 0.21.0
 cargo install --locked cargo-audit --version 0.22.2
-cargo xtask release
 ```
-
-Use the pinned tools with Rust `1.94.1`. The [release dependency policy](../reference/dependencies.md#release-dependency-policy) describes the two advisory exceptions for verification tools.
 
 ## Checking the Publication History
 
-From a full Git checkout, scan the history of the commit that you intend to publish. The command redacts matched values from the report.
+From a full Git checkout at the intended commit, scan its history. The command redacts matches in the report.
 
 ```sh
 gitleaks git --log-opts=HEAD --redact=100 .
 ```
 
-Review every new finding. The [.gitleaksignore](../../.gitleaksignore) file identifies individual findings by commit, path, rule, and line. A new commit that changes a fixture or example requires a fresh review. Keep production credentials out of examples, tests, and reports.
+Review every new finding. [The ignore file](../../.gitleaksignore) identifies individual findings by commit, path, rule, and line. Review the final history again after a squash changes the commit IDs. Keep real credentials out of fixtures and examples.
 
 ## Updating the Internal TLS 1.3 Provider
 
-When you change `persica-tls` or its cryptographic dependencies, review the [transport provider policy](../reference/dependencies.md#transport-security-provider-policy). Run the full verification suite, release dependency checks, and hermetic flake checks from the repository root.
-
-```sh
-cargo xtask verify-all
-cargo xtask release
-nix flake check
-```
-
-Confirm that every command exits with status `0` before deploying or merging the upgrade.
+Review the [provider policy](../reference/dependencies.md#transport-security-provider-policy) when changing `persica-tls` or its cryptographic dependencies. Run `cargo xtask verify-all`, `cargo xtask release`, and `nix flake check`. Check each exit status before merging an upgrade.
 
 ## Reclaiming Local Build Storage
 
-The root [Cargo.toml](../../Cargo.toml) configures `[profile.dev]` with `debug = "line-tables-only"` for workspace crates and `debug = false` for dependencies, preserving file-and-line panic backtraces while reducing debug artifact size. Because Cargo does not automatically delete superseded dependency fingerprints across sessions, prune stale build artifacts periodically:
-
-```sh
-nix run .#sweep
-```
-
-By default, `nix run .#sweep` runs `cargo sweep --time 7` to remove artifacts untouched for more than 7 days. Pass custom flags after `--` (for example, `nix run .#sweep -- --time 1` or `nix run .#sweep -- --installed`), or run `cargo sweep --time 7` directly inside `nix develop`. On Nix hosts, run `nix store gc` periodically to reclaim unreferenced package derivations built by `cargo xtask package`.
-
-## Stopping the Server Cleanly
-
-[Drain and stop a replica](roll-back-a-deployment.md#contain-the-change) before replacing the process.
-
-## Reversing Configuration and Binary Changes
-
-[Choose the recovery steps](roll-back-a-deployment.md#reverse-the-affected-change) for the settings, stored registrations, keys, or binary that changed.
+If old artifacts fill the build directory, `nix run .#sweep` removes Cargo artifacts untouched for more than seven days. The next build can take longer. Use `nix run .#sweep -- --help` to inspect the available options first.

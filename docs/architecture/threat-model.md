@@ -1,113 +1,115 @@
 # Threat Model
 
-This document defines the trust boundaries, protected assets, adversary model, implemented security controls, and residual risks for Persica (`persica-server` and `persica-tls`) and its pure protocol core (`carozo` and `carozo-crypto`). Every control listed here reflects implemented, test-verified behavior. See [System Architecture](architecture.md) for deployment topology, [Domain Model](domain-model.md) for invariants and audit events, [Ports and Adapters](ports-and-adapters.md) for capability isolation, and [Security Policy](../../SECURITY.md) for vulnerability disclosure procedures.
+A valid signature answers only part of an authorization question.
+
+*Who issued the token? Was it meant for this API? Does the caller still hold the required key? Has the grant changed since issuance?*
+
+Persica, the client, the resource server, and the operator each have a role in answering those questions.
+
+**Persica 0.1.0 is for evaluation only.** This model describes the intended protections and where they end. Read the [security policy](../../SECURITY.md) for review status and private reporting.
+
+- **Deploying a trial?** Review [administrative access](#administrative-access), [database contents](#database-and-backups), and [outbound connections](#outbound-connections).
+- **Integrating a client or API?** Check [sign-in](#browser-sign-in-and-consent), [token use](#tokens-and-replay), and [workload identity](#workload-identity-and-delegation).
+- **Changing the implementation?** Trace the [trust boundaries](#trust-boundaries-and-attack-surface) and [concurrent operations](#concurrent-requests-and-retries).
 
 ## Trust Boundaries and Attack Surface
 
-One `persica` process serves one trust domain and one `https` issuer across seven explicit trust boundaries. Every untrusted byte enters through bounded linear parsers in `persica-server` or `carozo` before reaching protocol state machines.
+A [server process](architecture.md#system-context-and-scope) serves one issuer. It accepts requests from browsers, ordinary clients, and resource servers. Workloads with client certificates and operators use separate listeners. Each replica reads its own private files. In PostgreSQL mode, replicas share durable state and the public signing key set.
 
-```mermaid
-flowchart TB
-    PublicCaller["Untrusted Browsers, OAuth Clients, and Resource Servers"]
-    MtlsCaller["RFC 8705 mTLS and SPIFFE Workloads"]
-    AdminCaller["Operators, Reconciler, and Prometheus"]
-    RemoteOrigins["External JWKS, CIMD, ACME, and OTLP Endpoints"]
-    Disk["Mode-0600 Secrets and Config Files"]
-    Db["PostgreSQL (Unix Socket or Loopback mTLS Sidecar)"]
+### Adversary Model
 
-    subgraph Process["persica Process (unsafe_code = forbid)"]
-        PublicListener["1. Public TLS 1.3 h2 Listener"]
-        MtlsListener["2. Dedicated mTLS TLS 1.3 h2 Listener"]
-        AdminListener["3. Isolated Admin TLS 1.3 h2 Listener"]
-        Outbound["4. SSRF-Pinned Outbound TLS 1.3 Client"]
-        PgAdapter["5. PostgresStore (Loopback Guard)"]
-        FileLoader["7. PrivateFile Single-FD Loader"]
-        subgraph PureCore["6. Pure Core (carozo and carozo-crypto: Zero IO, Zero Entropy)"]
-            CoreLogic["Protocol State Machines, JOSE Witnesses, Linear Decoders"]
-        end
-    end
+Assume a network peer can observe traffic, a browser can arrive from an untrusted site, and a client can submit arbitrary input. An authenticated client can request more authority than it has. A credential can leak. Requests can arrive concurrently at different replicas, and any response can be lost after a write commits.
 
-    PublicCaller -->|"TLS 1.3 h2 + Rate Limit"| PublicListener
-    MtlsCaller -->|"TLS 1.3 mTLS h2 + CertTrust"| MtlsListener
-    AdminCaller -->|"TLS 1.3 h2 + Constant-Time Bearer"| AdminListener
-    PublicListener --> CoreLogic
-    MtlsListener --> CoreLogic
-    AdminListener --> CoreLogic
-    CoreLogic --> Outbound
-    Outbound -->|"DNS-Pinned Public Unicast Only"| RemoteOrigins
-    CoreLogic --> PgAdapter
-    PgAdapter -->|"No Statement Logging"| Db
-    FileLoader -->|"Mode 0600 Check on Open FD"| Disk
-```
+The operator controls configuration, the host, the database, and the trust anchors. The deployment relies on their integrity, on a reliable clock, and on the operating system's randomness. A compromised host or database administrator falls outside the protection a protocol check can provide.
 
-The following table summarizes the entry conditions and enforcement mechanisms at each trust boundary. Exact numeric caps live in [Runtime Connection and Memory Bounds](../reference/http-endpoints.md#runtime-connection-and-memory-bounds) and [Configuration Reference](../reference/configuration.md).
+The [pure core](ports-and-adapters.md) limits which operations a use case can request. The core and the adapters run in one address space. A Rust trait restricts which methods the caller can use. It provides no process isolation.
 
-| Boundary | Exposure | Enforced guardrails |
-| --- | --- | --- |
-| Public TLS 1.3 `h2` listener (`[server].listen`) | Internet or intranet browsers, OAuth clients, and resource servers | Pure-Rust `persica-tls` TLS 1.3 with hybrid ML-KEM preferred, strict ALPN `h2` (zero inbound HTTP/1.1; `acme-tls/1` closed before `hyper`), connection and body deadlines, and sharded socket-IP `[rate_limit]` ignoring `X-Forwarded-For`. Exact caps live in [Runtime Connection and Memory Bounds](../reference/http-endpoints.md#runtime-connection-and-memory-bounds). |
-| Dedicated mutual TLS listener (optional `[mtls].listen`) | RFC 8705 confidential and SPIFFE workload clients | Separate listener prevents browser `CertificateRequest` prompts on `[server].listen`. `MtlsClientCertVerifier` enforces TLS 1.3 `CertificateVerify`, leaf size, validity, EKU, and non-CA bounds, rejects multi-SPIFFE leaves, and isolates per-domain SPIFFE bundles from general PKI CAs inside `CertTrust` ([ADR 0010](../adr/0010-terminate-mtls-on-dedicated-listener-with-exclusive-binding-and-live-reload.md)). See [Configuration Reference](../reference/configuration.md). |
-| Isolated administrative listener (optional `[admin].listen`) | Operator automation, `persica reconcile`, and Prometheus scrapers | Separate zero-CORS TLS 1.3 `h2` socket enforcing dedicated per-peer rate limits and constant-time SHA-256 Bearer verification against live-reloading `AdminTokenRing`. Dispatches HTTP/JSON and opt-in bounded Proto3 unary gRPC (zero reflection) through `AdminControl` ([ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)). |
-| Outbound SSRF-pinned `outbound_http` client | Server-initiated HTTPS fetches to external JWKS, CIMD, and ACME hosts | Resolves DNS once, rejects non-globally-routable IPs (including cloud IMDS and IPv4-mapped IPv6), dials the pinned IP with TLS 1.3 SNI and WebPKI validation, refuses all `3xx` redirects, and enforces strict timeout, concurrency, and body caps ([ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md), [ADR 0011](../adr/0011-federate-cloud-workloads-with-ssrf-pinned-jwks-and-post-auth-quotas.md), [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md)). See [Runtime Connection and Memory Bounds](../reference/http-endpoints.md#runtime-connection-and-memory-bounds). |
-| PostgreSQL loopback and mTLS boundary (`[store]`) | Relational persistence via `sqlx` (`tls-none`) | Refuses non-loopback cleartext TCP URIs at startup unless `store.allow_insecure_tcp = true`, requiring Unix sockets, loopback, or a local mTLS sidecar. Disables SQL statement logging, applies `statement_timeout`, refuses unmigrated schemas during `serve`, and verifies `instance.issuer` ([ADR 0003](../adr/0003-persist-state-in-postgresql-with-explicit-migrations-and-loopback-guard.md)). |
-| Pure protocol core boundary (`carozo` and `carozo-crypto`) | Internal domain and cryptographic engine | Compiler lints and `cargo xtask gate-deps` forbid `unsafe`, IO, clocks, entropy crates, `regex`, C, and assembly while pinning [core-deps.allow](../../crates/xtask/core-deps.allow). Driving ports receive narrow `Copy` capability contexts and return `#[must_use]` `Decision<T>` separating `Outcome<T>` from `Fault` ([ADR 0001](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md), [ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md)). |
-| Mode-`0600` filesystem boundary (`PrivateFile` and `secret_file`) | Signing keys, TLS keys, verifiers, DB URLs, ACME master key, and DPoP secret | Opens each regular file once, rejects FIFOs, devices, and oversized files, reads into a zeroizing `Secret<String>`, and checks zero `0o077` mode bits on that same file descriptor to prevent check-then-use swaps. Fixture waivers apply only to exact committed fixture digests. |
+### Network and Resource Limits
+
+The [TLS provider](../../crates/persica-tls/src/lib.rs) requires TLS 1.3. It prefers hybrid key exchange and also accepts classical groups. The negotiated group depends on the peer. HTTP listeners require HTTP/2. With automatic certificate management, the special validation handshake ends before HTTP routing.
+
+[Connection limits](../reference/runtime-limits.md) and request deadlines bound work in a process. They cannot preserve upstream bandwidth. The [peer limiter](../how-to/configure-lockout-and-rate-limits.md) uses the socket peer address. Several users behind one proxy can share a limit. Adding a replica adds another set of local counters.
 
 ## Protected Assets
 
-The table below inventories the security-critical assets managed by Persica, their storage and memory protections, and the impact of compromise.
+Treat a backup, a mounted credential directory, and an administrative token as separate sources of authority. Protect all three.
 
-| Asset | Storage and memory protection | Compromise impact |
-| --- | --- | --- |
-| First-party token signing private keys (`ES256`, `Ed25519`, `ES384`, `ML-DSA`) | Mode-`0600` PKCS#8 PEM files on disk, never stored in PostgreSQL (`signing_key` stores public JWKs only). Zeroized on drop in `FileKeys` and `carozo-crypto` ([ADR 0006](../adr/0006-sign-tokens-with-ecdsa-ed25519-and-ml-dsa-using-atomic-key-rotation.md)). | Forgery of arbitrary access tokens, ID tokens, and ID-JAG assertions for this issuer until the key is rotated and retired. |
-| Signing and discovery revisions | Replicas verify the issuer, writable primary, schema, and current revisions before using the publication. Missing or inconsistent local active or staged material prevents readiness. See [ADR 0017](../adr/0017-coordinate-signing-and-discovery-through-postgresql.md). | A compromised database can suppress publication or substitute public verification keys. Restrict writes and protect backups. |
-| Principal password verifiers | Bounded Argon2id PHC strings in `credential` table or mode-`0600` startup files; submitted passwords move in zeroizing `Secret` buffers and cap at 512 bytes ([ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md)). | Offline dictionary cracking against stored verifiers if database or verifier files leak. |
-| TOTP shared secrets and WebAuthn passkeys | TOTP secrets (20 to 64 bytes) wrap in zeroizing `Secret<Vec<u8>>` in memory and persist in `principal_totp` without application-layer AEAD; passkeys store strictly public `COSE_Key` material and monotonic `sign_count` in `principal_passkey`. | Database read disclosure of `principal_totp` enables forging future TOTP codes for affected principals; passkey table disclosure leaks no signing keys. |
-| Hashed bearer, session, code, PAR, recovery, and replay artifacts | Authorization codes, refresh tokens, access token `jti` values, browser session cookies, PAR handles, 80-bit recovery codes, and `replay_jti` entries persist strictly as domain-separated SHA-256 digests (`BYTEA`), never plaintext. | Read-only database disclosure cannot replay active sessions, codes, PAR handles, refresh tokens, or recovery codes. |
-| ACME account, leaf, and challenge private keys | In single-node mode, mode-`0700` directory with atomic mode-`0600` files; in PostgreSQL HA mode, application-layer `AES-256-GCM` with `HKDF-SHA256` table-scoped subkeys, fresh 96-bit OS nonces, and `(issuer, table, record_key)` AAD derived from a mandatory mode-`0600` 32-byte `tls.storage_key_file` ([ADR 0005](../adr/0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md)). | Compromise of the active TLS leaf private key enables TLS impersonation for the issuer hostname until revoked and reissued. |
-| Administrative Bearer token verifier and `dpop.nonce_secret` | Mode-`0600` `admin.token_verifier` holds a SHA-256 `AdminTokenHash` compile-time distinct from `ClientSecretHash` and verified in constant time; `dpop.nonce_secret` holds a 256-bit zeroizing `DpopNonceKey`. | Administrative token compromise grants full client, trusted-issuer, principal, key, and TLS control; `dpop.nonce_secret` compromise enables forging `DPoP-Nonce` timestamps without forging DPoP key proofs. |
-| Append-only security audit trail | Persisted in `audit_event` with monotonic identity sequences and a PostgreSQL `BEFORE UPDATE OR DELETE` immutability trigger; closed `AuditEvent` variants carry zero raw attacker strings ([ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)). | Tampering or loss degrades incident forensics, though protocol enforcement does not depend on audit-sink writes. |
+### Administrative Access
 
-## Adversary Model
+The [administrative listener](../reference/admin-api.md) checks a bearer token before processing requests. This credential permits registration changes, key operations, audit queries, and metrics collection. **A metrics collector that holds this token has administrative authority.**
 
-Persica designs its controls against seven concrete adversary classes operating across network, browser, protocol, workload, and concurrency surfaces:
+Restrict the listener and access to the token. The server stores a verifier. Operators and collectors need the raw token. [Replace the verifier](../how-to/manage-keys-and-tls.md#replace-the-administrative-token) on every replica and update all consumers when rotating it. An administrative change can affect the entire issuer even when the request goes to one replica.
 
-1. **Network eavesdropper and Harvest-Now-Decrypt-Later (HNDL) attacker:** Observes or intercepts TLS traffic or database connections to steal credentials, session cookies, authorization codes, or tokens immediately, or archives classical handshakes and long-lived signatures for future quantum cryptanalysis.
-2. **Phishing, CSRF, clickjacking, and XSS browser attacker:** Operates a malicious web origin or frames interactive issuer pages to harvest passwords, forge sign-in, consent, MFA enrollment, or logout submissions, inject scripts or external CSS, or hijack authorization redirects.
-3. **Token thief, replayer, and algorithm-confusion attacker:** Acquires a leaked authorization code, bearer token, refresh token, `private_key_jwt`, DPoP proof, external federated JWT, or ID-JAG assertion and attempts replay, cross-protocol `typ` confusion, `alg: none` or embedded-key substitution, RSA key-type confusion, signature malleability, or sender-binding downgrade.
-4. **Credential-stuffing, brute-force, and enumeration attacker:** Launches automated high-rate sign-in attempts to enumerate valid principal names, exhaust Argon2id memory and CPU permits, replay TOTP codes or recovery codes, or use cloned hardware authenticators.
-5. **Compromised OAuth client, cloud workload, or MCP resource server:** Uses valid client credentials, a dynamic CIMD origin, a SPIFFE X.509-SVID, or a federated JWT to escalate scopes or RFC 9396 `authorization_details`, impersonate principals across trust domains, probe or revoke other clients' tokens, flood token issuance, or strip RFC 8693 `act` delegation chains.
-6. **SSRF, open-redirect, and DNS-rebinding attacker:** Supplies malicious `jwks_uri` or CIMD URLs pointing at cloud instance metadata (`169.254.169.254`), loopback, private cluster networks, `3xx` redirects, DNS-rebinding records, slow-drip servers, or oversized JSON bodies to exfiltrate internal data or exhaust outbound workers.
-7. **Concurrent race attacker:** Fires parallel HTTP/2 streams against one or more stateless replicas to double-redeem authorization codes, race single-use refresh tokens, double-consume PAR handles or ceremony challenges, bypass sign-in lockout thresholds, or race TOTP step consumption.
+### Private Files and Signing Keys
 
-## Security Control Matrix
+The [private file loader](../../crates/persica-server/src/file_mode.rs) checks the opened file, including its type, size, and permissions. [Fixture exceptions](../reference/configuration.md#private-files-and-fixture-exceptions) exist for public test material. Keep them out of deployments that carry private data.
 
-The following matrix maps each threat class to the primary controls implemented in the workspace and their governing architecture decision records:
+- **Token signing keys** stay on the host. A replica joining the [shared publication](architecture.md#key-management-model) must have matching private material for the active and staged keys. The public key set cannot restore those files.
+- **TLS identity** depends on the selected [certificate mode](../reference/configuration.md#transport-security). Protect the private CA in internal mode. With automatic certificate management and PostgreSQL, Persica encrypts private ACME keys using a separate storage key. Keep that key with the recovery materials.
+- **Proof nonces** rely on a shared [DPoP secret](../reference/configuration.md#dpop-nonces). A difference between replicas can lead to repeated challenges.
 
-| Threat class | Implemented controls | Governing decisions |
-| --- | --- | --- |
-| Transport downgrade and HNDL eavesdropping | TLS 1.3-only `persica-tls` provider (`tls12` disabled), RFC 10024 hybrid ML-KEM preferred ahead of classical ECDHE, FIPS 204 `ML-DSA` token signing, and pure-Rust ACME `TLS-ALPN-01` with ARI over zero port-80 cleartext listeners. | [ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md), [ADR 0005](../adr/0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md), [ADR 0006](../adr/0006-sign-tokens-with-ecdsa-ed25519-and-ml-dsa-using-atomic-key-rotation.md) |
-| Authorization code interception and open redirect | Mandatory PKCE `S256` with constant-time verification, exact `RegisteredRedirects::matches` (loopback port wildcard for native clients only), optional mandatory PAR with single-use hashed `request_uri`, and RFC 9207 `iss` parameter on redirects. | [ADR 0009](../adr/0009-enforce-pkce-par-private-key-jwt-and-dpop-sender-binding.md), [ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md) |
-| XSS, clickjacking, CSS exfiltration, phishing, and browser CSRF | Unconditional HTML escaping at `Page::render`, universal `Referrer-Policy: no-referrer`, static CSP (`style-src 'self'`, zero inline scripts, `script-src 'self'` only on WebAuthn pages), cookie-bound `GET /oauth2/authorize/consent`, CIMD origin and Punycode warnings, HTML-escaped RAR cards, startup CSS sanitization, and `__Host-` double-submit cookies. | [ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md), [ADR 0015](../adr/0015-serve-static-ui-assets-conditional-passkeys-and-anti-phishing-consent.md) |
-| JWT algorithm, type, audience, and key confusion | Closed witness structs (`VerifiedAccessToken`, `VerifiedClientAssertion`, `VerifiedDpopProof`, `VerifiedIdJagAssertion`), canonical base64url and duplicate-key-free JSON parsing, embedded-key refusal, isolated verify-only external RSA, RFC 10070 sole-issuer `aud`, cross-protocol `typ` denylist, and per-JWK `nbf`/`exp` enforcement. | [ADR 0006](../adr/0006-sign-tokens-with-ecdsa-ed25519-and-ml-dsa-using-atomic-key-rotation.md), [ADR 0007](../adr/0007-enforce-witness-typed-jwt-verification-refresh-rotation-and-isolated-external-rsa.md), [ADR 0009](../adr/0009-enforce-pkce-par-private-key-jwt-and-dpop-sender-binding.md), [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md) |
-| Stolen token reuse and refresh token replay | Single-use refresh-token rotation with atomic family revocation on replay, mutually exclusive `ConfirmationClaim` sender binding (`cnf.jkt` DPoP with stateless HMAC-SHA256 `DPoP-Nonce` and `replay_jti`, or `cnf.x5t#S256` mTLS), Bearer downgrade refusal at `/oauth2/userinfo`, and per-token `jti` tracking. | [ADR 0007](../adr/0007-enforce-witness-typed-jwt-verification-refresh-rotation-and-isolated-external-rsa.md), [ADR 0009](../adr/0009-enforce-pkce-par-private-key-jwt-and-dpop-sender-binding.md), [ADR 0010](../adr/0010-terminate-mtls-on-dedicated-listener-with-exclusive-binding-and-live-reload.md) |
-| Credential stuffing, Argon2id exhaustion, and account enumeration | Pre-lookup atomic `AttemptLimiter::attempt`, sharded socket-IP `[rate_limit]` ignoring `X-Forwarded-For`, 4-permit `BlockingCredentialCheck` pool, dummy Argon2id checks on unknown principals, 512-byte password cap, TOTP check before Argon2id permits, and one uniform refusal page. | [ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md) |
-| MFA bypass, TOTP replay, and cloned passkeys | Monotonic TOTP `last_used_step` CAS, single-use recovery code consumption after password verification, bounded linear CBOR and `COSE_Key` decoders with strict DER verification, monotonic WebAuthn `sign_count` clone rejection (`PasskeyCloned`), and atomic RFC 9470 `required_acr` enforcement inside `Sessions::admit`. | [ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md), [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md) |
-| Cross-trust-domain mTLS and SPIFFE forgery | Dedicated `[mtls]` listener, mandatory TLS 1.3 `CertificateVerify`, CA-leaf and multi-SPIFFE leaf rejection, per-trust-domain `[mtls.spiffe_trust_bundles]` isolation inside closed `CertTrust`, opt-in `self_signed_tls_client_auth` thumbprint pinning, and atomic live trust reloads. | [ADR 0010](../adr/0010-terminate-mtls-on-dedicated-listener-with-exclusive-binding-and-live-reload.md) |
-| Outbound SSRF, DNS rebinding, redirect abuse, and fetch storms | Single-resolution DNS pinning, `is_globally_routable_ip` filtering, direct pinned-IP TLS 1.3 with SNI and WebPKI validation, unconditional `3xx` refusal, strict timeouts and body caps, positive and negative caching, singleflight coalescing, per-host CIMD circuit breakers, and pre-dial host policy filtering. | [ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md), [ADR 0011](../adr/0011-federate-cloud-workloads-with-ssrf-pinned-jwks-and-post-auth-quotas.md), [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md) |
-| Compromised workload, token flooding, and delegation impersonation | Instant client suspension paired with atomic `Grants::revoke_by_client`, ephemeral `expires_at` enforcement, post-authentication per-client `QuotaLimiter`, delegation-only RFC 8693 exchanges preserving nested `act` chains, strict RFC 8707 `resource` narrowing, exact-extension RAR downscoping, and single-use `VerifiedIdJagAssertion` validation. | [ADR 0011](../adr/0011-federate-cloud-workloads-with-ssrf-pinned-jwks-and-post-auth-quotas.md), [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md) |
-| Administrative takeover, CORS abuse, and audit tampering | Isolated zero-CORS `[admin]` listener, constant-time `AdminTokenRing` with `SIGHUP` rotation, zero gRPC reflection, bounded linear Proto3 decoding, database-free `persica reconcile`, closed `AdminError` codes, and append-only PostgreSQL `audit_event` immutability trigger. | [ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md), [ADR 0014](../adr/0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md) |
-| Concurrent races and cross-issuer store contamination | Single-aggregate atomic port methods backed by `SELECT ... FOR UPDATE`, partial unique indexes on active refresh tokens, single-statement `DELETE ... RETURNING` PAR consumption, atomic `replay_jti` and `attempt_window` upserts, startup `instance.issuer` verification, and remote cleartext TCP refusal. | [ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md), [ADR 0003](../adr/0003-persist-state-in-postgresql-with-explicit-migrations-and-loopback-guard.md) |
-| Supply chain, ReDoS, and memory-safety defects | `#![forbid(unsafe_code)]`, zero C, assembly, or `regex` crates in default builds, bounded linear wire scanners, pinned [core-deps.allow](../../crates/xtask/core-deps.allow), offline `cargo deny`, `cargo xtask gate-deps`, and property tests and fixed regression cases (`cargo xtask fuzz`). | [ADR 0001](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md), [ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md), [ADR 0014](../adr/0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md) |
+File permissions and clearing secret buffers on drop reduce exposure. A host administrator with access to process memory can still read live credentials.
+
+### Database and Backups
+
+The PostgreSQL driver connects without TLS. Use a protected local socket or a [local proxy with mutual TLS](../how-to/deploy-on-kubernetes.md). Allowing remote cleartext TCP in configuration adds no transport protection.
+
+**A database copy can expose one-time password secrets.** The server stores the shared secret in [pending enrollment data](../../crates/persica-server/src/postgres/sessions.rs) and the [enrolled factor](../../crates/persica-server/src/postgres/principals.rs) without application-level encryption. Restrict database reads and protect snapshots, dumps, and restored test systems. See [RFC 6238, section 5.1](https://www.rfc-editor.org/rfc/rfc6238.html#section-5.1).
+
+Other records have different requirements.
+
+- The store holds password verifiers, recovery code digests, and passkey public credentials. The authenticator retains the passkey's private key.
+- Authorization codes, refresh tokens, and session handles use digests for lookup. Their associated records still contain sensitive information about principals and permissions.
+- Registration and grant state controls access. Restoring an older snapshot can restore older permissions or undo later revocations. [Check the restored state](../how-to/backup-and-restore.md#check-the-restored-state) before using it.
+
+### Audit Evidence
+
+The [PostgreSQL adapter](../../crates/persica-server/src/postgres/audit_sink.rs) orders audit writes. A [database trigger](../../crates/persica-server/migrations/0004_admin_and_audit.sql) rejects row updates and deletes. This relies on the database owner preserving those controls.
+
+A missing record does not establish that an operation failed. [Audit writes](../reference/observability.md#security-audit-events) can fail after a change commits. Preserve structured logs separately. Limit access to both sources because they can identify users and clients.
+
+## Protocol Controls and Their Limits
+
+Check which party can enforce a rule. The issuer validates a redirect, for example, but only the application knows which browser session started the request.
+
+### Browser Sign-In and Consent
+
+Persica checks registered redirects and requires PKCE with `S256`. The [web application](../how-to/connect-a-web-app.md) must keep its verifier private, match the returned `state` and `iss`, and validate the ID token and nonce.
+
+The [issuer's pages](../reference/http-endpoints.md#compiled-html-pages-branding-and-security-headers) escape values and restrict script, style, and framing sources. A cookie correlates form submissions with pending requests. Consent identifies the requesting client and the requested permissions. An allowed metadata origin can still host an application the user does not intend to authorize. Review who can publish to each allowed host.
+
+The password flow counts attempts before looking up an account, uses a dummy verifier for unknown accounts, and limits concurrent password checks. Different refusals can still take different amounts of time. For an enrolled account the server can reject an invalid second factor before a password comparison.
+
+Persica accepts a TOTP time step or a recovery code only once. Passkey checks require user presence. User verification affects [sign-in strength](domain-model.md#closed-authentication-strength-mapping). An authenticator that always reports a zero counter provides no counter-based signal of reuse.
+
+### Tokens and Replay
+
+[Separate verifiers](../reference/specifications.md#signing-and-verification) check different token types and purposes. A protected API must still check its audience, the requested action, and the caller. A matching subject string alone cannot establish [who is acting](domain-model.md#core-domain-terms).
+
+A bearer token depends on secrecy. For a sender-bound token, the API must [verify the DPoP proof](../how-to/verify-dpop-requests.md) or match the presented certificate to the token's confirmation claim. A DPoP nonce does not replace the API's replay check.
+
+[Revoking a grant](../how-to/revoke-and-introspect-tokens.md) changes the result of a current state check. Offline verification can continue to succeed until the token expires. A shorter lifetime reduces that window. Use introspection when the API needs the current state.
+
+### Workload Identity and Delegation
+
+[Mutual TLS](../../crates/persica-server/src/mtls.rs) establishes possession of a certificate key. The server also checks the registered identity. For SPIFFE, the trust bundle must belong to the identity's trust domain. [SPIRE](../how-to/integrate-spire.md) remains responsible for attestation and credential delivery.
+
+For [workload assertions](../how-to/federate-cloud-workloads.md), the operator chooses trusted issuers, keys, subjects, audiences, and permissions. Replay checks depend on [issuer policy](../reference/configuration.md#assertion-and-replay-policy). Delegated tokens can carry an actor chain in addition to the subject. An API that needs to restrict the acting service must check both.
+
+### Outbound Connections
+
+The destination determines which checks apply.
+
+- **Client metadata and external keys.** The [fetcher](../../crates/persica-server/src/outbound_http.rs) checks resolved addresses, connects to a selected address, validates TLS for the original host, and refuses redirects. Keep the [test-only address exceptions](../reference/configuration.md#outbound-fetches) disabled. Limit which issuers and metadata hosts the server trusts.
+- **Certificate renewal.** The [ACME client](../../crates/persica-server/src/acme/client.rs) uses the configured HTTPS directory and confines endpoints to that origin. The operator chooses the certificate authority and trust roots.
+- **Trace export.** The operator selects an [OTLP collector](../reference/configuration.md#trace-export). By default the exporter allows cleartext HTTP only on loopback. Restrict access to traces and use a protected connection for a remote collector.
+
+### Concurrent Requests and Retries
+
+The store enforces [single-use transitions](domain-model.md#aggregate-state-lifecycles) across callers. Replaying a code or refresh token can revoke the grant. Administrative operations can span several commits. After a lost response, [check which writes completed](../reference/admin-api.md#partial-writes-and-retries) before deciding whether to retry.
 
 ## Residual Risks and Explicit Non-Goals
 
-No identity server eliminates every threat on its own. Operators must account for the following accepted residual risks and explicit architectural boundaries when deploying Persica:
+Persica depends on the security of client applications, authenticators, identity providers, infrastructure, and the software supply chain. A change to any of those assumptions warrants another review.
 
-- **Independent review.** Persica has not undergone an independent cryptographic or penetration audit. The [verification suites](../how-to/verify-and-rollback.md) cover published test vectors, randomized properties, protocol regressions, local OpenID Connect flows, and concurrent PostgreSQL operations. Review the [Security Policy](../../SECURITY.md) before deployment.
-- **Host, kernel, and root compromise:** A privileged local attacker with root access or memory inspection on the `persica` host can read active signing private keys, `dpop.nonce_secret`, `tls.storage_key_file`, and PostgreSQL credentials. Mode-`0600` file verification and zeroization on drop narrow exposure windows and block unprivileged local accounts, not root compromise.
-- **TOTP shared secrets at rest in PostgreSQL:** The `principal_totp` table stores enrolled TOTP shared secrets without application-layer AEAD (unlike `acme_*` private keys, which encrypt with `AES-256-GCM`). Database read compromise therefore discloses enrolled TOTP secrets unless operators enforce PostgreSQL disk encryption, least-privilege database roles, encrypted transport (Unix socket or `pg-tls-sidecar`), and mode-`0600` encrypted backups. Passkeys store only public keys, and recovery codes store only SHA-256 digests.
-- **TOTP-before-Argon2id latency signal:** Verifying TOTP before acquiring an Argon2id permit prevents credential-stuffing pool exhaustion on MFA-enrolled accounts while introducing a measurable latency difference between invalid TOTP and password checks ([ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md)). Unified pre-lookup `AttemptLimiter` lockouts, per-peer `[rate_limit]`, and a uniform refusal page limit practical exploitation.
-- **Volumetric L3 and L4 DDoS and WAF scrubbing:** Process-level connection caps (`max_connections`), handshake deadlines, and per-peer socket-IP rate limits protect memory and CPU, not upstream bandwidth exhaustion or TCP SYN floods. Internet-facing deployments require edge DDoS mitigation and TLS-preserving load balancers.
-- **Workload node attestation:** Persica verifies SPIFFE X.509-SVID chains and external federated JWTs against configured trust bundles and trusted-issuer policies. Node attestation, workload identity minting, and local SVID rotation belong strictly to SPIRE or the cloud platform identity provider.
-- **Offline access-token revocation window:** Resource servers verifying self-contained `at+jwt` tokens offline via `/oauth2/jwks` do not observe revocation until `access_token_lifetime_seconds` expires. Workloads requiring immediate revocation must call `/oauth2/introspect` or configure short access-token lifetimes.
-- **Deliberate omission of an admin web GUI:** Persica intentionally omits any browser-based administrative dashboard, removing privileged browser XSS, CSRF, session-fixation, and frontend dependency supply-chain risks in favor of authenticated headless APIs and declarative `persica reconcile` ([ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)).
+The [dependency checks](../reference/dependencies.md) constrain what enters a build. The [verification suites](../how-to/verify-and-rollback.md#selecting-the-checks-to-repeat) exercise selected behaviors. Neither establishes that the implementation is free of defects or certified for production.

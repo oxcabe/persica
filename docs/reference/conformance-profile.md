@@ -30,15 +30,17 @@ Persica has no [OpenID Foundation certification](https://openid.net/certificatio
 The [protocol tests](../../crates/persica-server/tests/e2e_protocols.rs) start a server and run the [conformance suite](../../crates/persica-testkit/src/suites/conformance.rs). An independent `openidconnect` client parses discovery and keys and verifies selected ID tokens. The [service tests](../../crates/persica-server/tests/e2e_services_dpop.rs) exercise PAR and Demonstrating Proof of Possession (DPoP).
 
 ```sh
-cargo nextest run --locked -p persica-server \
-  --test e2e_protocols --test e2e_services_dpop
+cargo nextest run --locked \
+  -p persica-server \
+  --test e2e_protocols \
+  --test e2e_services_dpop
 ```
 
 The workspace gate also runs [workload tests](../../crates/persica-server/tests/e2e_workloads.rs) for federation, mutual TLS, and token exchange and [agent tests](../../crates/persica-server/tests/e2e_mcp_agents.rs) for delegated access and step-up authentication. The [verification guide](../how-to/verify-and-rollback.md#selecting-the-checks-to-repeat) covers additional checks that require PostgreSQL or external tools.
 
 ### Discovery and Authorization
 
-These checks follow an application from discovery to a validated ID token.
+These checks follow an application from discovery to a validated ID token. Requesting an ID token directly from the authorization endpoint produces `unsupported_response_type`.
 
 | Local assertion | Expected result |
 | --- | --- |
@@ -46,7 +48,7 @@ These checks follow an application from discovery to a validated ID token.
 | `oidcc-jwks-endpoint` | The client parses a nonempty public key set. |
 | `oidcc-ensure-registered-redirect-uri` | An unregistered redirect returns `400` without a redirect. |
 | `oidcc-response-type-missing` | The redirect includes `invalid_request`, `state`, and `iss`. |
-| `oidcc-unsupported-response-type` | An implicit ID token request returns `unsupported_response_type`. |
+| `oidcc-unsupported-response-type` | Persica refuses the implicit flow. |
 | `oidcc-pkce-mandatory-s256` | A missing PKCE challenge returns `invalid_request`. |
 | `oidcc-ensure-request-with-unknown-parameter-succeeds` | An unknown parameter leaves the authorization redirect intact. |
 | `oidcc-server` | The client verifies the ES256 ID token and nonce. The suite checks `sub`, `auth_time`, and `at_hash`. |

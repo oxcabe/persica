@@ -184,17 +184,18 @@ pub enum PrincipalPutResult {
 ///
 /// # Security invariant
 ///
-/// Reports the committed status and count of atomically revoked grants without
-/// exposing any client credentials or grant identifiers.
+/// Reports the committed status and the number of grants revoked in a
+/// separate operation. Neither credentials nor grant identifiers appear
+/// in the result.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ClientStatusUpdateResult {
-    /// The client existed, its status updated atomically, and all active
-    /// grants were revoked when transitioning to [`ClientStatus::Suspended`].
+    /// The client existed and the status write succeeded. For
+    /// [`ClientStatus::Suspended`], bulk revocation also succeeded.
     Updated {
         /// The committed lifecycle status.
         status: ClientStatus,
-        /// Number of active grants revoked during this transition.
+        /// Number of active grants revoked by this call, zero for activation.
         revoked_grants: u64,
     },
     /// No registered client matched the requested identifier.
@@ -225,12 +226,18 @@ pub enum TrustedIssuerPutResult {
     IssuerUrlConflict,
 }
 
-/// Registers a new OAuth client atomically and emits [`AuditEvent::AdminClientRegistered`].
+/// Registers a new OAuth client atomically.
+///
+/// # Security invariant
+///
+/// Only creation returns [`AuditEvent::AdminClientRegistered`]. A duplicate
+/// leaves the registration intact and returns an empty audit trail.
 ///
 /// # Faults
 ///
 /// Returns [`Fault::Unavailable`] with capability name `client_admin` when the
-/// administrative client store is unreachable.
+/// administrative client store is unreachable. Returns [`Fault::Invariant`]
+/// if the client lacks a registered identifier.
 pub async fn register_client(
     caps: &AdminClientsCaps<'_>,
     client: Client,
@@ -258,26 +265,24 @@ pub async fn register_client(
     }
 }
 
-/// Creates a new OAuth client or replaces an existing OAuth client atomically.
+/// Creates or replaces one OAuth client and revokes its grants if suspended.
 ///
-/// Emits [`AuditEvent::AdminClientRegistered`] when a new client is created
-/// and [`AuditEvent::AdminClientUpdated`] when an existing client is replaced.
-/// When the persisted client carries [`ClientStatus::Suspended`], immediately
-/// revokes every active grant belonging to that client via
-/// [`crate::Grants::revoke_by_client`] and emits
-/// [`AuditEvent::ClientStatusChanged`] alongside the write event.
+/// The returned trail starts with [`AuditEvent::AdminClientRegistered`] or
+/// [`AuditEvent::AdminClientUpdated`]. A suspended registration also returns
+/// [`AuditEvent::ClientStatusChanged`] with the revocation count.
 ///
 /// # Security invariant
 ///
-/// Commits [`crate::ClientAdmin::put`] before
-/// [`crate::Grants::revoke_by_client`] so no new grant can be minted while
-/// active grants are revoked, and keeps suspension and bulk revocation
-/// idempotent across retries.
+/// [`crate::ClientAdmin::put`] commits the registration atomically. For
+/// [`ClientStatus::Suspended`], [`crate::Grants::revoke_by_client`] runs
+/// next, even if the client was already suspended. A revocation fault
+/// leaves the registration in place and returns no decision.
 ///
 /// # Faults
 ///
 /// Returns [`Fault::Unavailable`] with capability name `client_admin` or
-/// `grants` when the corresponding store is unreachable.
+/// `grants` when the corresponding store is unreachable. Returns
+/// [`Fault::Invariant`] if the client lacks a registered identifier.
 pub async fn put_client(
     caps: &AdminClientsCaps<'_>,
     client: Client,
@@ -319,18 +324,15 @@ pub async fn put_client(
     Ok(Decision::granted(result, audit))
 }
 
-/// Deletes a registered OAuth client atomically, revokes every active grant
-/// belonging to that client, and emits [`AuditEvent::AdminClientDeleted`] when
-/// a client was removed.
+/// Deletes a registered OAuth client and then revokes its active grants.
 ///
 /// # Security invariant
 ///
-/// Commits [`crate::ClientAdmin::delete`] before
-/// [`crate::Grants::revoke_by_client`] so no new grant can be minted while
-/// active grants are revoked. Invokes [`crate::Grants::revoke_by_client`]
-/// unconditionally even when the store reports [`Deletion::Unknown`] so
-/// retrying after a transient revocation fault cleans up orphaned grants, while
-/// emitting [`AuditEvent::AdminClientDeleted`] only on [`Deletion::Deleted`].
+/// [`crate::ClientAdmin::delete`] commits before
+/// [`crate::Grants::revoke_by_client`]. A revocation fault leaves the deletion
+/// in place. A retry still revokes grants when deletion returns
+/// [`Deletion::Unknown`]. Only a completed call that observed
+/// [`Deletion::Deleted`] returns [`AuditEvent::AdminClientDeleted`].
 ///
 /// # Faults
 ///
@@ -512,21 +514,22 @@ pub async fn put_principal(
     }
 }
 
-/// Deletes a principal and its credential verifier atomically, destroys every
-/// session belonging to that principal, revokes every active grant belonging
-/// to that principal, and emits [`AuditEvent::AdminPrincipalDeleted`] when a
-/// principal was removed.
+/// Deletes a principal, destroys its sessions, and revokes its active grants.
 ///
 /// # Security invariant
 ///
-/// Commits [`crate::PrincipalAdmin::delete`] before
-/// [`crate::Sessions::destroy_by_principal`] and
-/// [`crate::Grants::revoke_by_principal`] so no new session or grant can be
-/// minted while existing sessions and grants are invalidated. Invokes session
-/// destruction and grant revocation unconditionally even when the store
-/// reports [`Deletion::Unknown`] so retrying after a transient failure cleans
-/// up orphaned state, while emitting [`AuditEvent::AdminPrincipalDeleted`] only
-/// on [`Deletion::Deleted`].
+/// Three atomic operations commit independently in this order.
+///
+/// 1. [`crate::PrincipalAdmin::delete`] removes the identity, credentials,
+///    and enrolled factors together.
+/// 2. [`crate::Sessions::destroy_by_principal`] removes the sessions.
+/// 3. [`crate::Grants::revoke_by_principal`] revokes grants whose subject
+///    is the principal.
+///
+/// A fault stops the sequence and leaves completed operations in place.
+/// A retry still runs both cleanup steps after [`Deletion::Unknown`].
+/// Only a completed call that observed [`Deletion::Deleted`] returns
+/// [`AuditEvent::AdminPrincipalDeleted`].
 ///
 /// # Faults
 ///
@@ -627,16 +630,18 @@ pub async fn query_audit(caps: &AdminAuditCaps<'_>, query: AuditQuery) -> Result
         .map_err(|_| Fault::unavailable("audit_sink"))
 }
 
-/// Updates a registered client's operational lifecycle status (`Active` or
-/// `Suspended`), revoking every active grant belonging to that client when
-/// suspending, and emits [`AuditEvent::ClientStatusChanged`].
+/// Sets a registered client's status and revokes its active grants on suspension.
 ///
 /// # Security invariant
 ///
-/// Calls [`crate::ClientAdmin::set_status`] before
-/// [`crate::Grants::revoke_by_client`] so no new grant can be minted while
-/// active grants are revoked, and keeps suspension and bulk revocation
-/// idempotent across retries.
+/// [`crate::ClientAdmin::set_status`] commits first. Setting
+/// [`ClientStatus::Suspended`] on an existing client then calls
+/// [`crate::Grants::revoke_by_client`], including on retries. A revocation
+/// fault leaves the client suspended and returns no decision. Activation
+/// leaves revoked grants inactive.
+///
+/// A completed update returns [`AuditEvent::ClientStatusChanged`]. An
+/// unknown client skips revocation and returns an empty audit trail.
 ///
 /// # Faults
 ///
