@@ -86,10 +86,12 @@ Apply the [Deployment](../../deploy/kubernetes/base/deployment.yaml) only after 
 kubectl --context "$context" apply -k "$manifest" -l persica.io/phase=serve
 kubectl --context "$context" -n persica-system rollout status deployment/persica --timeout=300s
 kubectl --context "$context" -n persica-system get pods -l app.kubernetes.io/component=server
-kubectl --context "$context" -n persica-system get endpointslices
+kubectl --context "$context" -n persica-system get endpointslices -o yaml
 ```
 
-Expect two ready server pods and endpoints for both Services. Each pod runs `persica probe` against loopback with the public Service DNS name for certificate verification. Startup and liveness check `/healthz`. Readiness checks signing and database access at `/readyz`.
+Expect two ready server pods. In the [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions), check that each Service has an endpoint with `conditions.ready: true` for each pod. A terminating pod can still appear during a rollout.
+
+Each pod runs `persica probe` against loopback with the public Service DNS name for certificate verification. Startup and liveness check `/healthz`. Readiness checks signing and database access at `/readyz`.
 
 To check one replica directly, set `pod` to its name and forward the public listener from a terminal with port-forward permission.
 
