@@ -10,12 +10,13 @@
 //!
 //! # Security Invariant
 //!
-//! Connects exclusively over an owner-only Unix domain socket and trusts only
-//! the explicit development certificate path over TLS 1.3 with ALPN `h2`.
+//! Connects to PostgreSQL over an owner-only Unix socket. Uses separate
+//! migration and application logins. Both server runs use the same issuer,
+//! signing key and internal CA over TLS 1.3 with ALPN `h2`.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,10 +46,11 @@ const PG_TEST_BINARIES: &[&str] = &[
     "e2e_mcp_agents",
 ];
 
-const ADMIN_TOKEN: &str = "iam-dev-admin-token-for-local-testing";
 const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const PKCE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 const REDIRECT_URI: &str = "http://127.0.0.1:5173/callback";
+const LOGOUT_URI: &str = "http://127.0.0.1:5173/signed-out";
+const BOOTSTRAP_SCOPES: &[&str] = &["openid", "profile", "email"];
 const FORM_CT: &str = "application/x-www-form-urlencoded";
 const JSON_CT: &str = "application/json";
 
@@ -116,22 +118,29 @@ pub async fn run(root: &Path) -> Result<(), String> {
     }
 
     // 2. End-to-end pg_dump -> psql restore verification across grants, MFA, PAR, and service accounts.
-    let live_url = pg.create_db("iam_backup_live")?;
-    let restored_url = pg.create_db("iam_backup_restored")?;
+    let socket = pg.socket_dir();
+    psql_scalar(
+        socket,
+        "postgres",
+        "CREATE ROLE persica_migrator LOGIN; CREATE ROLE persica_app LOGIN",
+    )?;
+    create_owned_database(socket, "iam_backup_live")?;
+    let migration_url = format!(
+        "postgres:///iam_backup_live?host={}&user=persica_migrator",
+        socket.display()
+    );
     let work = TempWorkDir::new("pg-backup")?;
-    let ports = probe_free_ports(2)?;
-    let public_port = ports[0];
-    let admin_port = ports[1];
-    let public_url = format!("https://127.0.0.1:{public_port}");
-    let admin_url = format!("https://127.0.0.1:{admin_port}");
-    let cert_path = root.join("fixtures/tls/dev-certificate.pem");
-
-    let cfg_path = write_pg_config(root, &work, public_port, admin_port)?;
+    let Deployment {
+        public_url,
+        admin,
+        cfg_path,
+        key_id,
+    } = initialize_deployment(&server_bin, &work).await?;
 
     // Migrate iam_backup_live and verify idempotency.
     let mut mig1 = Command::new(&server_bin);
     mig1.current_dir(root)
-        .env("PERSICA_DATABASE_URL", &live_url)
+        .env("PERSICA_DATABASE_URL", &migration_url)
         .args(["migrate", "--config"])
         .arg(&cfg_path);
     let mig1_out = run_checked_async(&mut mig1, "persica migrate (initial)").await?;
@@ -146,7 +155,7 @@ pub async fn run(root: &Path) -> Result<(), String> {
 
     let mut mig2 = Command::new(&server_bin);
     mig2.current_dir(root)
-        .env("PERSICA_DATABASE_URL", &live_url)
+        .env("PERSICA_DATABASE_URL", &migration_url)
         .args(["migrate", "--config"])
         .arg(&cfg_path);
     let mig2_out = run_checked_async(&mut mig2, "persica migrate (idempotent)").await?;
@@ -157,21 +166,12 @@ pub async fn run(root: &Path) -> Result<(), String> {
     }
     println!("ok: persica migrate initialized schema_version=13 and proved idempotent");
 
-    // Start persica against iam_backup_live.
-    let mut server = PersicaProcess::spawn(
-        &server_bin,
-        &cfg_path,
-        root,
-        &[("PERSICA_DATABASE_URL", &live_url)],
-        DEFAULT_STARTUP_TIMEOUT,
-    )?;
-    if server.info().store != "postgres" {
-        return Err(format!(
-            "verify-postgres: expected store=postgres, got {}",
-            server.info().store
-        ));
-    }
+    let mut server = serve_as_application(root, &server_bin, &cfg_path, socket, "iam_backup_live")?;
 
+    // Pin the original CA even if a later startup replaces the exported file.
+    let cert_path = work.path().join("original-ca.pem");
+    fs::copy(work.path().join("tls/ca-cert.pem"), &cert_path)
+        .map_err(|e| format!("Cannot copy the original CA certificate. {e}"))?;
     wire::assert_http1_refused_async(&public_url, &cert_path)
         .await
         .map_err(|err| format!("verify-postgres: HTTP/1.1 refusal failed: {err}"))?;
@@ -194,15 +194,23 @@ pub async fn run(root: &Path) -> Result<(), String> {
     }
     println!("ok: /readyz reported signing=ok and store=ok against live PostgreSQL");
 
+    // Keep the original scopes in persica.toml. The deployment now has a
+    // different registration in PostgreSQL for the same client ID.
+    check_read_scope(&public_url, &cert_path, false).await?;
+    let mut scopes = BOOTSTRAP_SCOPES.to_vec();
+    scopes.push("example:read");
+    admin.put_sample_client(&cert_path, &scopes).await?;
+
     // Mint authorization code `code2` to redeem after backup and restore.
     let code2 = mint_demo_auth_code(&public_url, &cert_path, "backup-2").await?;
 
     // Register principal `mfa-persist-sub`, enroll TOTP + recovery codes + pending auth_challenge.
-    let mfa_recovery_code = enroll_mfa_principal(root, &public_url, &admin_url, &cert_path).await?;
+    let mfa_recovery_code = enroll_mfa_principal(root, &public_url, &admin, &cert_path).await?;
     println!("ok: enrolled live TOTP factor, recovery codes, and pending auth_challenge");
 
     // Register private_key_jwt service account and push a live PAR request.
-    seed_service_account_and_par(&public_url, &admin_url, &cert_path).await?;
+    seed_service_account(&public_url, &admin, &cert_path).await?;
+    check_read_scope(&public_url, &cert_path, true).await?;
     println!("ok: registered private_key_jwt service account and pushed live PAR request");
 
     // Stop server before taking consistent backup.
@@ -210,63 +218,54 @@ pub async fn run(root: &Path) -> Result<(), String> {
 
     // Dump iam_backup_live and restore cleanly into iam_backup_restored.
     let backup_sql = work.path().join("backup.sql");
-    let mut dump_cmd = Command::new("pg_dump");
-    dump_cmd.args([
-        "-h",
-        &pg.socket_dir().to_string_lossy(),
-        "--no-owner",
-        "--no-privileges",
-        "--file",
-        &backup_sql.to_string_lossy(),
-        "iam_backup_live",
-    ]);
+    let mut dump_cmd = local_postgres("pg_dump", socket);
+    dump_cmd
+        .args([
+            "-U",
+            "persica_migrator",
+            "--no-owner",
+            "--no-privileges",
+            "--file",
+        ])
+        .arg(&backup_sql)
+        .arg("iam_backup_live");
     run_checked_async(&mut dump_cmd, "pg_dump iam_backup_live").await?;
 
-    let mut restore_cmd = Command::new("psql");
-    restore_cmd.args([
-        "-X",
-        "--single-transaction",
-        "-h",
-        &pg.socket_dir().to_string_lossy(),
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-d",
-        "iam_backup_restored",
-        "-f",
-        &backup_sql.to_string_lossy(),
-    ]);
-    run_checked_async(&mut restore_cmd, "psql restore iam_backup_restored").await?;
-
-    assert_restored_sql_counts(pg.socket_dir())?;
+    create_owned_database(socket, "iam_backup_restored")?;
+    let mut restore = psql_as_owner(socket, "iam_backup_restored");
+    restore
+        .args(["--single-transaction", "-f"])
+        .arg(&backup_sql);
+    run_checked_async(&mut restore, "psql restore iam_backup_restored").await?;
+    assert_restored_sql_counts(socket, &public_url)?;
     println!(
         "ok: pg_dump and psql restored all MFA, PAR, service-account, and grant tables cleanly"
     );
 
-    // Boot persica against iam_backup_restored and verify every restored flow works.
-    let mut restored_server = PersicaProcess::spawn(
-        &server_bin,
-        &cfg_path,
-        root,
-        &[("PERSICA_DATABASE_URL", &restored_url)],
-        DEFAULT_STARTUP_TIMEOUT,
-    )?;
+    let mut restored_server =
+        serve_as_application(root, &server_bin, &cfg_path, socket, "iam_backup_restored")?;
 
-    verify_restored_code2(&public_url, &cert_path, &code2).await?;
+    wait_for_store(&public_url, &cert_path, true).await?;
+    verify_restored_code2(&public_url, &cert_path, &code2, &key_id).await?;
     println!("ok: authorization code minted pre-backup exchanged cleanly on restored database");
 
-    verify_restored_mfa_and_service_account(
-        &public_url,
-        &admin_url,
-        &cert_path,
-        &mfa_recovery_code,
-    )
-    .await?;
+    verify_restored_mfa_and_service_account(&public_url, &admin, &cert_path, &mfa_recovery_code)
+        .await?;
     println!(
         "ok: restored TOTP/recovery-code sign-in emitted acr=urn:carozo:acr:2 and amr=[\"pwd\",\"mfa\"] and service account served cleanly"
     );
 
+    // A restart with the original file keeps the restored client. An explicit
+    // administrative update changes the outcome of the same new request.
+    check_read_scope(&public_url, &cert_path, true).await?;
+    admin
+        .put_sample_client(&cert_path, BOOTSTRAP_SCOPES)
+        .await?;
+    check_read_scope(&public_url, &cert_path, false).await?;
+    println!("ok: the restored client allowed example:read until the administrative update");
+
     // Exercise a live pool across a read-only transition, recovery, and loss.
-    verify_writable_failover(pg.socket_dir(), &public_url, &cert_path).await?;
+    verify_writable_failover(socket, &public_url, &cert_path).await?;
     pg.stop_now()?;
     wait_for_store(&public_url, &cert_path, false).await?;
     println!("ok: /readyz reported store=unavailable after PostgreSQL stopped");
@@ -275,6 +274,115 @@ pub async fn run(root: &Path) -> Result<(), String> {
     println!(
         "verify-postgres: ok: all PostgreSQL suites, backup/restore, and readiness checks passed"
     );
+    Ok(())
+}
+
+/// Keep role creation, grants and backups on the private socket even if the
+/// caller has configured a libpq service or a separate host address.
+fn local_postgres(tool: &str, socket: &Path) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.env_remove("PGSERVICE")
+        .env_remove("PGHOSTADDR")
+        .arg("-h")
+        .arg(socket);
+    cmd
+}
+
+/// Create an empty target as the cluster administrator and assign its owner.
+fn create_owned_database(socket: &Path, name: &str) -> Result<(), String> {
+    let mut create = local_postgres("createdb", socket);
+    create.args(["-O", "persica_migrator", name]);
+    run_checked(&mut create, &format!("createdb {name}"))?;
+    Ok(())
+}
+
+fn psql_as_owner(socket: &Path, db: &str) -> Command {
+    let mut cmd = local_postgres("psql", socket);
+    cmd.args([
+        "-U",
+        "persica_migrator",
+        "-d",
+        db,
+        "-X",
+        "-v",
+        "ON_ERROR_STOP=1",
+    ]);
+    cmd
+}
+
+/// Apply the grants before either startup. Verify the login on the actual
+/// server connections so a default connection as the cluster owner cannot pass.
+fn serve_as_application(
+    root: &Path,
+    binary: &Path,
+    config: &Path,
+    socket: &Path,
+    db: &str,
+) -> Result<PersicaProcess, String> {
+    grant_runtime_access(root, socket, db)?;
+    let url = format!(
+        "postgres:///{db}?host={}&user=persica_app",
+        socket.display()
+    );
+    let server = PersicaProcess::spawn(
+        binary,
+        config,
+        root,
+        &[("PERSICA_DATABASE_URL", &url)],
+        DEFAULT_STARTUP_TIMEOUT,
+    )?;
+    let login = psql_scalar(
+        socket,
+        db,
+        "SELECT bool_and(usename = 'persica_app') FROM pg_stat_activity \
+         WHERE datname = current_database() AND backend_type = 'client backend' \
+         AND pid <> pg_backend_pid()",
+    )?;
+    if server.info().store != "postgres" || login != "t" {
+        return Err(format!(
+            "Expected Persica to connect to {db} as persica_app."
+        ));
+    }
+    println!("ok: Persica connected to {db} as persica_app after applying runtime grants");
+    Ok(server)
+}
+
+/// Check the ownership and missing runtime privileges before applying the
+/// operator's SQL to both a new schema and a dump without access grants.
+fn grant_runtime_access(root: &Path, socket: &Path, db: &str) -> Result<(), String> {
+    let owned = psql_scalar(
+        socket,
+        db,
+        "SELECT bool_and(tableowner = 'persica_migrator') \
+            AND NOT has_table_privilege('persica_app', 'public.instance', 'SELECT') \
+         FROM pg_tables WHERE schemaname = 'public'",
+    )?;
+    if owned != "t" {
+        return Err(format!(
+            "Expected persica_migrator to own {db} tables without runtime grants."
+        ));
+    }
+
+    let mut grant = psql_as_owner(socket, db);
+    grant
+        .args(["-v", "runtime_role=persica_app", "-f"])
+        .arg(root.join("deploy/postgres/grant-runtime.sql"));
+    run_checked(&mut grant, &format!("grant runtime access to {db}"))?;
+    let protected = psql_scalar(
+        socket,
+        db,
+        "SELECT NOT has_column_privilege('persica_app', 'public.instance', 'issuer', 'UPDATE') \
+            AND NOT has_column_privilege('persica_app', 'public.instance', 'schema_version', 'UPDATE') \
+            AND NOT has_table_privilege('persica_app', 'public.instance', 'INSERT,DELETE') \
+            AND NOT has_table_privilege('persica_app', 'public._sqlx_migrations', 'INSERT,UPDATE,DELETE') \
+            AND NOT has_table_privilege('persica_app', 'public.audit_event', 'UPDATE,DELETE') \
+            AND NOT has_table_privilege('persica_app', 'public.signing_key', 'DELETE')",
+    )?;
+    if protected != "t" {
+        return Err(format!(
+            "The runtime role has unexpected write privileges in {db}."
+        ));
+    }
     Ok(())
 }
 
@@ -343,65 +451,130 @@ async fn wait_for_store(origin: &str, cert: &Path, writable: bool) -> Result<(),
     Err(format!("store readiness did not settle on HTTP {status}"))
 }
 
-fn write_pg_config(
-    root: &Path,
-    work: &TempWorkDir,
-    public_port: u16,
-    admin_port: u16,
-) -> Result<std::path::PathBuf, String> {
+struct Deployment {
+    public_url: String,
+    admin: Admin,
+    cfg_path: PathBuf,
+    key_id: String,
+}
+
+struct Admin {
+    url: String,
+    bearer: HeaderValue,
+}
+
+impl Admin {
+    fn request(&self, method: Method) -> Request {
+        Request::new(method).with_header(AUTHORIZATION, self.bearer.clone())
+    }
+
+    /// Require an update. A 201 response means the client was missing.
+    async fn put_sample_client(&self, cert: &Path, scopes: &[&str]) -> Result<(), String> {
+        let body = json!({
+            "client_type": "native",
+            "redirect_uris": [REDIRECT_URI],
+            "post_logout_redirect_uris": [LOGOUT_URI],
+            "scopes": scopes,
+            "audience": ["https://api.example.test"],
+        });
+        let response = wire::send_async(
+            &format!("{}/admin/v1/clients/sample-app", self.url),
+            Some(cert),
+            &self
+                .request(Method::PUT)
+                .with_header(CONTENT_TYPE, HeaderValue::from_static(JSON_CT))
+                .with_body(body.to_string().into_bytes()),
+        )
+        .await
+        .map_err(|e| format!("Cannot update sample-app. {e}"))?;
+        if response.status() != 200 {
+            return Err(format!(
+                "Updating sample-app returned HTTP {}.",
+                response.status()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Generate one deployment. Only the database URL changes for the restore.
+async fn initialize_deployment(binary: &Path, work: &TempWorkDir) -> Result<Deployment, String> {
+    let ports = probe_free_ports(2)?;
+    let public = format!("127.0.0.1:{}", ports[0]);
+    let public_url = format!("https://{public}");
+    let admin = format!("127.0.0.1:{}", ports[1]);
+    let mut init = Command::new(binary);
+    init.args([
+        "init",
+        "--listen",
+        &public,
+        "--issuer",
+        &public_url,
+        "--store",
+        "postgres",
+        "--tls",
+        "internal",
+        "--dir",
+    ])
+    .arg(work.path());
+
+    // The summary contains the one-time token. Never print it on failure.
+    let output = run_checked_async(&mut init, "persica init")
+        .await
+        .map_err(|_| "Cannot initialize the temporary PostgreSQL deployment.")?;
+    let summary: Value = serde_json::from_str(&output)
+        .map_err(|e| format!("Cannot parse the initialization summary. {e}"))?;
+    let token = summary["admin"]["token"]
+        .as_str()
+        .ok_or("Missing admin token.")?;
+    let mut bearer =
+        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "Invalid admin token.")?;
+    bearer.set_sensitive(true);
+    let key_id = summary["signing_key"]["kid"]
+        .as_str()
+        .ok_or("Missing signing key ID.")?;
+
+    // Move the generated admin listener to a free port and seed the demo account.
+    let config = fs::read_to_string(work.path().join("persica.toml"))
+        .map_err(|e| format!("Cannot read persica.toml. {e}"))?;
+    let listener = format!("[admin]\nlisten = {}", summary["admin"]["listen"]);
+    let (before, after) = config
+        .split_once(&listener)
+        .ok_or("Missing admin listener.")?;
     let text = format!(
-        "[server]\n\
-         listen = \"127.0.0.1:{public_port}\"\n\
-         issuer = \"https://127.0.0.1:{public_port}\"\n\n\
-         [policy]\n\
-         access_token_lifetime_seconds = 300\n\
-         refresh_token_lifetime_seconds = 86400\n\
-         authorization_code_lifetime_seconds = 60\n\
-         id_token_lifetime_seconds = 300\n\
-         parked_request_lifetime_seconds = 300\n\
-         session_lifetime_seconds = 86400\n\n\
-         [store]\n\
-         url_env = \"PERSICA_DATABASE_URL\"\n\
-         max_connections = 16\n\
-         acquire_timeout_seconds = 5\n\
-         idle_timeout_seconds = 300\n\
-         statement_timeout_seconds = 5\n\n\
-         [keys]\n\
-         directory = \"{}\"\n\
-         active = \"es256-fixture\"\n\
-         accept_fixture_key = true\n\n\
-         [tls]\n\
-         certificate = \"{}\"\n\
-         key = \"{}\"\n\
-         accept_fixture_key = true\n\n\
-         [[clients]]\n\
-         identifier = \"sample-app\"\n\
-         client_type = \"native\"\n\
-         redirect_uris = [\"{REDIRECT_URI}\"]\n\
-         post_logout_redirect_uris = [\"http://127.0.0.1:5173/signed-out\"]\n\
-         scopes = [\"openid\", \"profile\", \"email\", \"example:read\"]\n\
-         audience = [\"https://api.example.test\"]\n\n\
-         [principals]\n\
-         accept_fixture_credential = true\n\n\
-         [[principals.accounts]]\n\
-         subject = \"demo\"\n\
-         name = \"demo\"\n\
-         verifier = \"{}\"\n\
-         display_name = \"Demo User\"\n\
-         email = \"demo@example.test\"\n\
-         email_verified = true\n\n\
-         [admin]\n\
-         listen = \"127.0.0.1:{admin_port}\"\n\
-         token_verifier = \"{}\"\n\
-         accept_fixture_token = true\n",
-        root.join("fixtures/keys").display(),
-        root.join("fixtures/tls/dev-certificate.pem").display(),
-        root.join("fixtures/tls/dev-key.pem").display(),
-        root.join("fixtures/credentials/demo.phc").display(),
-        root.join("fixtures/credentials/admin-token.sha256")
-            .display(),
+        r#"{before}[admin]
+listen = "{admin}"{after}
+
+[[clients]]
+identifier = "sample-app"
+client_type = "native"
+redirect_uris = ["{REDIRECT_URI}"]
+post_logout_redirect_uris = ["{LOGOUT_URI}"]
+scopes = {}
+audience = ["https://api.example.test"]
+
+[principals]
+accept_fixture_credential = true
+
+[[principals.accounts]]
+subject = "demo"
+name = "demo"
+verifier = "fixtures/credentials/demo.phc"
+display_name = "Demo User"
+email = "demo@example.test"
+email_verified = true
+"#,
+        json!(BOOTSTRAP_SCOPES)
     );
-    work.write_file("postgres.toml", text.as_bytes(), 0o600)
+    Ok(Deployment {
+        public_url,
+        admin: Admin {
+            url: format!("https://{admin}"),
+            bearer,
+        },
+        cfg_path: work.write_file("persica.toml", text.as_bytes(), 0o600)?,
+        key_id: key_id.to_owned(),
+    })
 }
 
 #[derive(Default)]
@@ -440,13 +613,6 @@ fn with_jar(mut req: Request, jar: &CookieJar) -> Request {
         req = req.with_header(COOKIE, val);
     }
     req
-}
-
-fn admin_req(method: Method) -> Request {
-    Request::new(method).with_header(
-        AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {ADMIN_TOKEN}")).expect("valid auth header"),
-    )
 }
 
 async fn mint_demo_auth_code(public_url: &str, cert: &Path, state: &str) -> Result<String, String> {
@@ -528,7 +694,7 @@ async fn mint_demo_auth_code(public_url: &str, cert: &Path, state: &str) -> Resu
 async fn enroll_mfa_principal(
     root: &Path,
     public_url: &str,
-    admin_url: &str,
+    admin: &Admin,
     cert: &Path,
 ) -> Result<String, String> {
     let demo_verifier = fs::read_to_string(root.join("fixtures/credentials/demo.phc"))
@@ -542,9 +708,10 @@ async fn enroll_mfa_principal(
         "display_name": "MFA Persistence Check"
     });
     let create_resp = wire::send_async(
-        &format!("{admin_url}/admin/v1/principals"),
+        &format!("{}/admin/v1/principals", admin.url),
         Some(cert),
-        &admin_req(Method::POST)
+        &admin
+            .request(Method::POST)
             .with_header(CONTENT_TYPE, HeaderValue::from_static(JSON_CT))
             .with_body(serde_json::to_vec(&payload).expect("json")),
     )
@@ -745,11 +912,7 @@ async fn enroll_mfa_principal(
     Ok(first_recovery)
 }
 
-async fn seed_service_account_and_par(
-    public_url: &str,
-    admin_url: &str,
-    cert: &Path,
-) -> Result<(), String> {
+async fn seed_service_account(public_url: &str, admin: &Admin, cert: &Path) -> Result<(), String> {
     let jwks_resp = wire::send_async(
         &format!("{public_url}/oauth2/jwks"),
         Some(cert),
@@ -772,9 +935,10 @@ async fn seed_service_account_and_par(
         "jwks": jwks
     });
     let svc_resp = wire::send_async(
-        &format!("{admin_url}/admin/v1/clients"),
+        &format!("{}/admin/v1/clients", admin.url),
         Some(cert),
-        &admin_req(Method::POST)
+        &admin
+            .request(Method::POST)
             .with_header(CONTENT_TYPE, HeaderValue::from_static(JSON_CT))
             .with_body(serde_json::to_vec(&svc_payload).expect("json")),
     )
@@ -787,6 +951,11 @@ async fn seed_service_account_and_par(
         ));
     }
 
+    Ok(())
+}
+
+/// Exercise the effective client policy through a fresh pushed authorization request.
+async fn check_read_scope(public_url: &str, cert: &Path, allowed: bool) -> Result<(), String> {
     let par_body = form(&[
         ("client_id", "sample-app"),
         ("response_type", "code"),
@@ -808,35 +977,41 @@ async fn seed_service_account_and_par(
     .map_err(|e| format!("POST /oauth2/par failed: {e}"))?;
     let par_json: Value = serde_json::from_slice(par_resp.body())
         .map_err(|e| format!("parse /oauth2/par JSON: {e}"))?;
-    let uri = par_json
-        .get("request_uri")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !uri.starts_with("urn:ietf:params:oauth:request_uri:") {
-        return Err(format!("unexpected PAR response: {par_json}"));
+    let status = par_resp.status();
+    if allowed {
+        let uri = par_json["request_uri"].as_str().unwrap_or("");
+        if status != 201 || !uri.starts_with("urn:ietf:params:oauth:request_uri:") {
+            return Err(format!(
+                "Expected PAR to accept example:read. Received HTTP {status}."
+            ));
+        }
+    } else if status != 400 || par_json["error"] != "invalid_scope" {
+        return Err(format!(
+            "Expected PAR to reject example:read with invalid_scope. Received HTTP {status}."
+        ));
     }
     Ok(())
 }
 
 fn psql_scalar(socket_dir: &Path, db: &str, sql: &str) -> Result<String, String> {
-    let mut cmd = Command::new("psql");
-    cmd.args([
-        "-X",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-h",
-        &socket_dir.to_string_lossy(),
-        "-d",
-        db,
-        "-tAc",
-        sql,
-    ]);
+    let mut cmd = local_postgres("psql", socket_dir);
+    cmd.args(["-X", "-v", "ON_ERROR_STOP=1", "-d", db, "-tAc", sql]);
     let out = run_checked(&mut cmd, "psql query")?;
     Ok(out.trim().to_owned())
 }
 
-fn assert_restored_sql_counts(socket_dir: &Path) -> Result<(), String> {
+fn assert_restored_sql_counts(socket_dir: &Path, issuer: &str) -> Result<(), String> {
     let db = "iam_backup_restored";
+    let instance = psql_scalar(
+        socket_dir,
+        db,
+        "SELECT id, issuer, schema_version FROM instance",
+    )?;
+    if instance != format!("1|{issuer}|13") {
+        return Err(format!(
+            "Unexpected restored instance row. Received {instance}."
+        ));
+    }
     let totp = psql_scalar(
         socket_dir,
         db,
@@ -866,21 +1041,20 @@ fn assert_restored_sql_counts(socket_dir: &Path) -> Result<(), String> {
     )?
     .parse()
     .unwrap_or(0);
-    let version = psql_scalar(
-        socket_dir,
-        db,
-        "SELECT schema_version FROM instance WHERE id = 1",
-    )?;
-
-    if totp != "1" || recovery != "8" || challenge < 1 || svc != "1" || par < 1 || version != "13" {
+    if totp != "1" || recovery != "8" || challenge < 1 || svc != "1" || par < 1 {
         return Err(format!(
-            "restored DB rows mismatch (totp={totp} recovery={recovery} challenge={challenge} svc={svc} par={par} version={version})"
+            "restored DB rows mismatch (totp={totp} recovery={recovery} challenge={challenge} svc={svc} par={par})"
         ));
     }
     Ok(())
 }
 
-async fn verify_restored_code2(public_url: &str, cert: &Path, code2: &str) -> Result<(), String> {
+async fn verify_restored_code2(
+    public_url: &str,
+    cert: &Path,
+    code2: &str,
+    key_id: &str,
+) -> Result<(), String> {
     let body = form(&[
         ("grant_type", "authorization_code"),
         ("code", code2),
@@ -909,7 +1083,7 @@ async fn verify_restored_code2(public_url: &str, cert: &Path, code2: &str) -> Re
     let (hdr, claims) = decode_jwt_parts(at)?;
     if hdr.get("typ").and_then(Value::as_str) != Some("at+jwt")
         || hdr.get("alg").and_then(Value::as_str) != Some("ES256")
-        || hdr.get("kid").and_then(Value::as_str) != Some("es256-fixture")
+        || hdr.get("kid").and_then(Value::as_str) != Some(key_id)
     {
         return Err(format!("unexpected restored access_token header: {hdr}"));
     }
@@ -924,14 +1098,14 @@ async fn verify_restored_code2(public_url: &str, cert: &Path, code2: &str) -> Re
 
 async fn verify_restored_mfa_and_service_account(
     public_url: &str,
-    admin_url: &str,
+    admin: &Admin,
     cert: &Path,
     recovery_code: &str,
 ) -> Result<(), String> {
     let factors_resp = wire::send_async(
-        &format!("{admin_url}/admin/v1/principals/mfa-persist-sub/factors"),
+        &format!("{}/admin/v1/principals/mfa-persist-sub/factors", admin.url),
         Some(cert),
-        &admin_req(Method::GET),
+        &admin.request(Method::GET),
     )
     .await
     .map_err(|e| format!("GET restored factors failed: {e}"))?;
@@ -1042,9 +1216,9 @@ async fn verify_restored_mfa_and_service_account(
     }
 
     let after_resp = wire::send_async(
-        &format!("{admin_url}/admin/v1/principals/mfa-persist-sub/factors"),
+        &format!("{}/admin/v1/principals/mfa-persist-sub/factors", admin.url),
         Some(cert),
-        &admin_req(Method::GET),
+        &admin.request(Method::GET),
     )
     .await
     .map_err(|e| format!("GET factors after recovery failed: {e}"))?;
@@ -1059,9 +1233,9 @@ async fn verify_restored_mfa_and_service_account(
     }
 
     let svc_resp = wire::send_async(
-        &format!("{admin_url}/admin/v1/clients/svc-persist-worker"),
+        &format!("{}/admin/v1/clients/svc-persist-worker", admin.url),
         Some(cert),
-        &admin_req(Method::GET),
+        &admin.request(Method::GET),
     )
     .await
     .map_err(|e| format!("GET restored service account failed: {e}"))?;
