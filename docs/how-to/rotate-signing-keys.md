@@ -15,19 +15,25 @@ flowchart LR
     S2 -->|"Wait until retire_at elapses"| S3
 ```
 
-The following invariants govern every key rotation in `persica`:
+For a PostgreSQL deployment, use one writable primary for the issuer. The first server initializes the ring from `[keys]`. Subsequent startups join that ring and preserve its deadlines. A configuration change alone has no effect on a running process.
 
-1. **Pre-publish before signing:** Relying parties and resource servers cache `/oauth2/jwks`. Publish every replacement key in `keys.verify_only` before promoting it to `keys.active` so that verifiers hold the public key before receiving tokens signed by it.
-2. **Atomic key-ring reload:** On `SIGHUP`, the server validates every mode-`0600` key file, updates PostgreSQL metadata when `[store]` is enabled, renders `/oauth2/jwks` and discovery documents, and swaps the published key ring atomically. Any validation or database error leaves the running key ring unchanged.
-3. **Zero-failure in-flight signing:** During reload, the server retains private material for every configured key (`keys.active` and `keys.verify_only`). In-flight token issuance finishes cleanly while new requests switch immediately to the promoted `keys.active` key.
-4. **Enforced retention floor (`retire_at`):** When a key moves from `keys.active` to `keys.verify_only`, the server sets `retire_at = deactivated_at + longest_token_lifetime`. Here `longest_token_lifetime` is the maximum of all configured access, refresh, and ID token lifetimes. Any reload or API call that removes a retiring key before `retire_at` fails closed.
+## Preparing the Replicas
+
+1. Synchronize the database and application clocks. Check that the replicas use the same issuer, policy, and client configuration.
+2. Choose one writer for each change. Use either the [administrative API](#rotate-signing-keys-via-the-administrative-api) or `SIGHUP` on one process. If two writers race, a stale write fails. Read `GET /admin/v1/keys` again before retrying.
+3. Distribute the same replacement file to every replica before staging. PostgreSQL stores only the public keys and lifecycle metadata. For [Kubernetes](deploy-on-kubernetes.md), roll out the updated Secret to the pods while the old key is still active.
+4. After staging, check `/readyz` and `/oauth2/jwks` on **each replica**. Address each replica directly and preserve the issuer's TLS name. Confirm that the old and new public keys match across all responses. A single request through the load balancer cannot establish this.
+
+A replica checks the publication before serving keys or issuing a token. If an active or staged file is missing or differs from the committed public key, the replica returns HTTP `503` for readiness and key-dependent requests. Restore the correct file and repeat the probes. The next request retries the publication. The server does not wait for every replica to acknowledge a change, so complete these checks before promotion.
+
+An in-flight token exchange keeps its original signer. When the replacement becomes active, the primary records the previous key's retirement deadline using the greatest token lifetime recorded for the issuer. Lowering a configured lifetime cannot shorten that deadline. PostgreSQL retains the public key for verification and permanently reserves retired identifiers.
 
 ## Stage One: Pre-Publish the Replacement Key
 
-Generate the replacement key and publish its public material in `/oauth2/jwks` while continuing to sign with the current key.
+Use the following steps for a file-based rotation. Keep the current signer active until every replica publishes the replacement.
 
 1. Generate a new unencrypted PKCS#8 PEM private key (`ES256`, `Ed25519`, `ES384`, or RFC 9881 `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`) and save it at `<keys.directory>/<new-kid>.pem`. Use a distinct key identifier of 1 to 64 ASCII characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, and `-`.
-2. Set owner-only permissions on the new private key file:
+2. Copy the file to every replica and set owner-only permissions.
 
 ```sh
 chmod 600 <keys.directory>/<new-kid>.pem
@@ -42,7 +48,7 @@ active = "2026-10-es256"
 verify_only = ["2026-11-ed25519"]
 ```
 
-4. Send `SIGHUP` to the running `persica` process:
+4. Send `SIGHUP` to the selected process.
 
 ```sh
 kill -HUP <persica-pid>
@@ -54,7 +60,7 @@ kill -HUP <persica-pid>
 curl -fsS --http2 --cacert <ca-cert> https://<issuer-host>/oauth2/jwks
 ```
 
-6. Wait at least one relying-party JWKS cache interval (for example, 5 to 15 minutes) so that resource servers and relying parties refresh `/oauth2/jwks` before the new key signs tokens.
+6. Verify readiness and both public keys on every replica. Wait at least one relying-party JWKS cache interval (for example, 5 to 15 minutes) so that resource servers and relying parties refresh `/oauth2/jwks` before the new key signs tokens.
 
 ## Stage Two: Promote the Replacement Key to Active
 
@@ -89,7 +95,7 @@ When `[store]` is enabled, `persica` records `deactivated_at` and `retire_at` in
 
 Remove the old key only after every token signed by that key has expired.
 
-1. Wait until the current wall-clock time is past `retire_at` (`deactivated_at + longest_token_lifetime`). When `[store]` is enabled, inspect `retire_at` directly in PostgreSQL:
+1. Wait until the recorded `retire_at` timestamp has passed. For a durable deployment, inspect the deadline in PostgreSQL.
 
 ```sh
 psql "$PERSICA_DATABASE_URL" -c \
@@ -136,7 +142,7 @@ curl -fsS --http2 --cacert <ca-cert> \
   https://127.0.0.1:8443/admin/v1/keys
 ```
 
-2. Place `<new-kid>.pem` in `<keys.directory>` with mode `0600` and stage the key into `/oauth2/jwks`:
+2. Place the same `<new-kid>.pem` in `<keys.directory>` with mode `0600` on every replica. Stage the key once.
 
 ```sh
 curl -fsS --http2 --cacert <ca-cert> \
@@ -146,7 +152,7 @@ curl -fsS --http2 --cacert <ca-cert> \
   https://127.0.0.1:8443/admin/v1/keys/stage
 ```
 
-3. After relying parties refresh `/oauth2/jwks`, promote the staged key to active signing:
+3. Verify both keys and readiness on every replica. After relying parties refresh `/oauth2/jwks`, promote the staged key.
 
 ```sh
 curl -fsS --http2 --cacert <ca-cert> \
@@ -166,7 +172,7 @@ curl -fsS --http2 --cacert <ca-cert> \
   https://127.0.0.1:8443/admin/v1/keys/retire
 ```
 
-Calling `/admin/v1/keys/retire` before `retire_at_ms` elapses returns HTTP `409` with `{"error":"retention_not_elapsed"}`. Every successful transition writes `admin_key_staged`, `admin_key_promoted`, or `admin_key_retired` to the audit log. Update `[keys]` in the TOML file to match the promoted key before the next process restart.
+Calling `/admin/v1/keys/retire` before `retire_at_ms` elapses returns HTTP `409` with `{"error":"retention_not_elapsed"}`. Every successful transition writes `admin_key_staged`, `admin_key_promoted`, or `admin_key_retired` to the audit log. Keep `[keys]` aligned with the published ring for the next `SIGHUP` or an empty database. In memory mode, update the file before restarting. In PostgreSQL mode, a restart reads the committed ring. A reload that omits a staged key fails. Use the retirement endpoint to withdraw a staged key that you no longer need.
 
 ## Reversing a Key Rotation
 
@@ -201,4 +207,4 @@ PostgreSQL deployments enforce one-way signing-key transitions, so the database 
 3. Wait one JWKS cache interval and promote the fresh key to `keys.active` through Stage Two (or `POST /admin/v1/keys/promote`), moving the problematic key into `keys.verify_only`.
 4. Leave every demoted key in `keys.verify_only` until its `retire_at` deadline elapses, then retire those keys in Stage Three.
 
-Do not delete a private key file that is still listed in `keys.active` or `keys.verify_only`, and do not remove a retiring key from `keys.verify_only` before `retire_at`. Consult [Configuration Reference](../reference/configuration.md) for `[keys]` constraints and [Managing Signing Keys, Automatic HTTPS, and Credentials](manage-keys-and-tls.md) for initial key provisioning.
+Keep each configured private file available for `SIGHUP`. Remove retiring identifiers from `keys.verify_only` only after `retire_at`. Consult [Configuration Reference](../reference/configuration.md) for `[keys]` constraints and [Managing Signing Keys, Automatic HTTPS, and Credentials](manage-keys-and-tls.md) for initial key provisioning.

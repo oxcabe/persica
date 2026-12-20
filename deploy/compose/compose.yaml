@@ -1,43 +1,55 @@
-# Local evaluation stack: PostgreSQL 18 + idempotent init + migrate + persica
-# with embedded local PKI (TLS 1.3 + HTTP/2, zero manual OpenSSL ceremony).
-#
-# Usage (from repository root):
-#   docker compose -f deploy/compose/compose.yaml up --build -d
-#   docker compose -f deploy/compose/compose.yaml cp persica:/var/lib/persica/state/tls/ca-cert.pem deploy/compose/ca-cert.pem
-#   curl -fsS --http2 --cacert deploy/compose/ca-cert.pem https://localhost:8080/readyz
-#
-# Override PERSICA_POSTGRES_PASSWORD and PERSICA_ISSUER in a local .env file before use.
+# Local evaluation only. See README.md before the first start for admin access.
+x-persica: &persica
+  image: ${PERSICA_IMAGE:-persica:local}
+  pull_policy: never
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: "no"
+
+x-store: &store
+  PERSICA_DATABASE_URL: postgres://persica@localhost/persica?host=/var/run/postgresql
+  PGPASSWORD: ${PERSICA_POSTGRES_PASSWORD:-persica-local-dev-change-me}
 
 services:
   postgres:
-    image: docker.io/library/postgres:18-alpine
+    image: docker.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    restart: unless-stopped
+    network_mode: none
+    command: [postgres, -c, listen_addresses=127.0.0.1, -c, hba_file=/etc/pg_hba.conf]
     environment:
-      POSTGRES_USER: persica
       POSTGRES_DB: persica
       POSTGRES_PASSWORD: ${PERSICA_POSTGRES_PASSWORD:-persica-local-dev-change-me}
+      PGPASSWORD: ${PERSICA_POSTGRES_PASSWORD:-persica-local-dev-change-me}
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
+      - postgres_socket:/var/run/postgresql
+      - ./pg_hba.conf:/etc/pg_hba.conf:ro
+      - ./bootstrap.sql:/docker-entrypoint-initdb.d/10-persica.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U persica -d persica"]
+      # The temporary server that runs bootstrap.sql accepts only Unix sockets.
+      test: ["CMD", "psql", "-h", "127.0.0.1", "-U", "persica", "-d", "persica", "-c", "SELECT 1"]
       interval: 2s
       timeout: 3s
       retries: 20
-    networks:
-      - persica_internal
 
   persica-init:
+    <<: *persica
     build:
       context: ../..
       dockerfile: Containerfile
-    image: persica:local
-    restart: "no"
+    network_mode: none
+    # The first run emits the administrative token on stdout.
+    attach: false
+    logging:
+      driver: none
     command:
       - init
       - --if-missing
       - --dir
       - /var/lib/persica/state
       - --issuer
-      - ${PERSICA_ISSUER:-https://localhost:8080}
+      - ${PERSICA_ISSUER:-https://localhost:${PERSICA_PORT:-8080}}
       - --listen
       - 0.0.0.0:8080
       - --store
@@ -48,51 +60,54 @@ services:
       - ${PERSICA_KEY_ALG:-es256}
     volumes:
       - persica_data:/var/lib/persica
-    networks:
-      - persica_internal
 
   persica-migrate:
-    image: persica:local
-    restart: "no"
+    <<: *persica
+    network_mode: none
     depends_on:
       postgres:
         condition: service_healthy
       persica-init:
         condition: service_completed_successfully
-    environment:
-      PERSICA_DATABASE_URL: postgres://persica:${PERSICA_POSTGRES_PASSWORD:-persica-local-dev-change-me}@postgres:5432/persica
-    command:
-      - migrate
-      - --config
-      - /var/lib/persica/state/persica.toml
+    environment: *store
+    command: [migrate, --config, /var/lib/persica/state/persica.toml]
     volumes:
-      - persica_data:/var/lib/persica
-    networks:
-      - persica_internal
+      - persica_data:/var/lib/persica:ro
+      - postgres_socket:/var/run/postgresql:ro
 
   persica:
-    image: persica:local
+    <<: *persica
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       persica-migrate:
         condition: service_completed_successfully
-    environment:
-      PERSICA_DATABASE_URL: postgres://persica:${PERSICA_POSTGRES_PASSWORD:-persica-local-dev-change-me}@postgres:5432/persica
-    command:
-      - serve
-      - --config
-      - /var/lib/persica/state/persica.toml
+    environment: *store
+    command: [serve, --config, /var/lib/persica/state/persica.toml]
+    healthcheck:
+      test:
+        - CMD
+        - persica
+        - probe
+        - --url
+        - https://${PERSICA_PUBLIC_HOST:-localhost}:8080/readyz
+        - --ca-bundle
+        - /var/lib/persica/state/tls/ca-cert.pem
+      interval: 5s
+      timeout: 4s
+      retries: 12
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${PERSICA_PORT:-8080}:8080"
     volumes:
       - persica_data:/var/lib/persica
+      - postgres_socket:/var/run/postgresql:ro
     networks:
       - persica_internal
 
 volumes:
   postgres_data:
+  postgres_socket:
   persica_data:
 
 networks:

@@ -1,6 +1,6 @@
 //! The command line of the binary.
 //!
-//! The surface supports `serve` (the default verb when omitted), `migrate`,
+//! The surface supports `serve` (the default verb when omitted), `migrate`, `probe`, `reconcile`,
 //! offline local provisioning commands (`init`, `keygen`, and
 //! `hash-password`), `--config <path>`, `--help`, and `--version`. It exists
 //! as a library function so that tests drive the argument scanner without
@@ -19,6 +19,9 @@ use crate::provisioning::{
     KeyAlgorithm, KeygenKind, KeygenOptions,
 };
 use crate::reconcile::{ReconcileOptions, validate_admin_url};
+
+mod probe;
+pub use probe::Probe;
 
 /// The subcommand that serves requests.
 const SERVE_COMMAND: &str = "serve";
@@ -54,7 +57,7 @@ const VERSION_OPTION: &str = "--version";
 const CONFIG_PREFIX: &str = "--config=";
 
 /// One line that states the accepted top-level arguments.
-const USAGE: &str = "persica [serve | migrate] --config <path> | persica <init | keygen | hash-password | reconcile> [options]";
+const USAGE: &str = "persica [serve | migrate] --config <path> | persica <init | keygen | hash-password | reconcile | probe> [options]";
 
 /// What the arguments ask the process to do.
 ///
@@ -78,6 +81,8 @@ pub enum Invocation {
     HashPassword(HashPasswordOptions),
     /// Client-only declarative reconciliation against `/admin/v1/*`.
     Reconcile(ReconcileOptions),
+    /// Check a local health endpoint over authenticated TLS and HTTP/2.
+    Probe(Probe),
     /// Write the usage message and exit with a success status.
     Help,
     /// Write the version and exit with a success status.
@@ -101,13 +106,20 @@ impl Invocation {
             | Invocation::Init(_)
             | Invocation::Keygen(_)
             | Invocation::HashPassword(_)
-            | Invocation::Reconcile(_) => {}
+            | Invocation::Reconcile(_)
+            | Invocation::Probe(_) => {}
             Invocation::Help => {
                 println!("persica {}", env!("CARGO_PKG_VERSION"));
                 println!("Usage: {USAGE}");
                 println!("Commands:");
                 println!("  serve            start the server (default when omitted)");
                 println!("  migrate          apply embedded PostgreSQL migrations and exit");
+                println!(
+                    "  probe            check /healthz or /readyz on 127.0.0.1 over TLS and HTTP/2"
+                );
+                println!(
+                    "                   --url https://<name>:<port>/<path> --ca-bundle <path>"
+                );
                 println!("  init             scaffold a non-fixture deployment directory offline");
                 println!(
                     "  keygen           generate a mode-0600 signing key, DPoP key, or token verifier"
@@ -186,6 +198,10 @@ where
 {
     let mut arguments = arguments.into_iter().peekable();
     if let Some(first) = arguments.peek() {
+        if first == OsStr::new("probe") {
+            let _ = arguments.next();
+            return probe::parse(arguments);
+        }
         if first == OsStr::new(INIT_COMMAND) {
             let _ = arguments.next();
             return parse_init(arguments);

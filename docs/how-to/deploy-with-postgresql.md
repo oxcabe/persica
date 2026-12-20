@@ -52,6 +52,8 @@ Running `persica migrate` again against an already migrated database for the sam
 
 ## Starting the Server and Verifying Readiness
 
+Use the same issuer, policy, and private signing files on each replica. The server role needs `SELECT` on `instance`, `UPDATE` on its `key_revision`, `client_revision`, and `max_signing_lifetime_ms` columns, and `SELECT`, `INSERT`, and `UPDATE` on `signing_key`. Keep schema ownership with the migration role. Stop older binaries before changing schema versions.
+
 After migration succeeds, start `persica` with the same configuration file and connection source:
 
 ```sh
@@ -59,20 +61,22 @@ cargo run -p persica-server --locked -- serve --config config/postgres.example.t
 ```
 
 1. Confirm that the JSON `"listening"` record reports `"store":"postgres"`.
-2. Probe `/readyz` to verify both cached signing readiness and the PostgreSQL transaction mode:
+2. Probe `/readyz` on each replica to check signing readiness and database access.
 
 ```sh
 curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
   https://127.0.0.1:8080/readyz
 ```
 
-When the probe finds a read-write transaction on a server outside recovery within 2 seconds, `/readyz` returns HTTP `200`. The process shares this result for 500 ms.
+A ready replica can read the current publication from the writable primary and has matching files for the active and staged keys. The probe returns HTTP `200` in this case.
 
 ```json
 {"status":"ready","checks":{"signing":"ok","store":"ok"}}
 ```
 
 If PostgreSQL enters recovery, reports a read-only transaction, becomes unreachable, or exceeds the timeout, `/readyz` returns HTTP `503` with `{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`. The `/healthz` route remains `200` so that orchestrators stop routing traffic without restarting a healthy process during a database outage.
+
+If `checks.signing` reports `unavailable`, restore the matching local key files and repeat the probe. See [Rotating Signing Keys](rotate-signing-keys.md) for staging and promotion across replicas.
 
 ## Ephemeral Row Pruning Behavior
 

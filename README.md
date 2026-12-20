@@ -35,7 +35,7 @@ Persica focuses on five operational areas:
 Review these project boundaries before deploying Persica:
 
 - **Pre-1.0 and pre-audit:** Persica and Carozo have not yet undergone an independent third-party cryptographic or security audit. Review [Threat Model](docs/architecture/threat-model.md) before production deployment.
-- **Deployment scope.** Each process serves one trust domain. Replicas share PostgreSQL state but publish discovery metadata and signing keys locally. Coordinate configuration and key changes on every replica. See [System Architecture](docs/architecture/architecture.md).
+- **Deployment scope.** Each process serves one trust domain. Replicas use the same PostgreSQL primary for signing-key publication and client discovery. Distribute the active and staged private keys to every replica before [rotating signing keys](docs/how-to/rotate-signing-keys.md).
 - **Reusable protocol library:** The zero-IO protocol core ([`carozo`](crates/carozo/README.md)) and cryptographic primitives ([`carozo-crypto`](crates/carozo-crypto/README.md)) live as separate pure-Rust crates for teams auditing or embedding the engine directly.
 
 ## Running Persica Locally

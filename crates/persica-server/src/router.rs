@@ -27,9 +27,8 @@ pub enum Route {
     Healthz,
     /// Process readiness.
     ///
-    /// Reports the cached startup signing readiness verdict and, when a durable
-    /// store is configured, probes store connectivity live within a bounded
-    /// timeout.
+    /// Checks the current signer and, for durable deployments, verifies the
+    /// publication revisions on the writable primary within a bounded timeout.
     Readyz,
     /// The published verification key set.
     ///

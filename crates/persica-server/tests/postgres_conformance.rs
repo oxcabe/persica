@@ -23,9 +23,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use carozo::{
-    AuditEvent, AuditQuery, AuditSink, AuditTrail, Challenge, ClientId, Creation, Issuer,
-    KeyDirectory, ParHandleHash, ParLookup, ParStore, PrincipalName, PushedAuthorization, Redirect,
-    ReplayJtiHash, ReplayJtiKind, ReplayOutcome, ReplayStore, Scope, Signer, Timestamp,
+    AuditEvent, AuditQuery, AuditSink, AuditTrail, Challenge, ClientId, Creation, Issuer, KeyId,
+    KeyStatus, Lifetime, ParHandleHash, ParLookup, ParStore, PrincipalName, PublicKey,
+    PublicKeySet, PushedAuthorization, Redirect, ReplayJtiHash, ReplayJtiKind, ReplayOutcome,
+    ReplayStore, Scope, Timestamp,
 };
 use http::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -36,13 +37,15 @@ use persica_server::acme::storage::{
 use persica_server::acme::{AcmeCryptoBox, AcmeStorage as _, PostgresAcmeStorage};
 use persica_server::composition::{self, Adapters};
 use persica_server::config::Config;
-use persica_server::keys::FileKeys;
 use persica_server::memory::{
     ATTEMPT_LIMIT, ATTEMPT_LOCKOUT_DURATION, MemoryAttemptLimiter, MemoryChallengeStore,
     MemoryClientRegistry, MemoryGrants, MemoryParStore, MemoryPrincipalDirectory,
     MemoryQuotaLimiter, MemoryRandomSource, MemoryReplayStore, MemorySessions,
 };
-use persica_server::postgres::{EXPECTED_SCHEMA_VERSION, PostgresStore, StoreError, migrator};
+use persica_server::postgres::{
+    EXPECTED_SCHEMA_VERSION, KeySyncError, PostgresStore, PublicationRevisions, StoreError,
+    migrator,
+};
 use persica_server::service::Routes;
 use persica_testkit::conformance::{self, LazyFuturePorts};
 use persica_testkit::scan;
@@ -99,8 +102,8 @@ fn require_database_env() {
 }
 
 #[test]
-fn embedded_migrations_include_0007_through_0012() {
-    assert_eq!(EXPECTED_SCHEMA_VERSION, 12);
+fn embedded_migrations_include_0007_through_0013() {
+    assert_eq!(EXPECTED_SCHEMA_VERSION, 13);
     let m = migrator();
     assert_eq!(m.migrations.len(), EXPECTED_SCHEMA_VERSION as usize);
     let migration_7 = m
@@ -139,6 +142,8 @@ fn embedded_migrations_include_0007_through_0012() {
         .find(|item| item.version == 12)
         .expect("migration 0012 is embedded");
     assert_eq!(migration_12.description, "hardening_indexes_and_scopes");
+    let migration_13 = m.iter().find(|item| item.version == 13).unwrap();
+    assert_eq!(migration_13.description, "publication_revisions");
     let sql = include_str!("../migrations/0007_client_invariants.sql");
     assert!(
         sql.contains("client_credentials_requires_confidential_check"),
@@ -207,13 +212,18 @@ async fn readiness_rejects_read_only_transactions_and_recovers_on_writable_recon
     let store = PostgresStore::connect(restricted.store().unwrap(), config.issuer())
         .await
         .expect("read-only connections can verify the schema and issuer");
-    assert_eq!(store.ping().await.unwrap_err().capability, "store");
+    assert!(store.publication_revisions().await.is_err());
+    assert!(store.signing_revisions().await.is_err());
+    assert!(store.signing_keys().await.is_err());
     store.close().await;
 
     let store = PostgresStore::connect(writable, config.issuer())
         .await
         .unwrap();
-    store.ping().await.expect("writable connection is ready");
+    store
+        .publication_revisions()
+        .await
+        .expect("writable connection is ready");
     store.close().await;
 }
 
@@ -231,9 +241,9 @@ async fn insert_audit_event(conn: &mut sqlx::PgConnection, now: Timestamp) -> u6
 }
 
 /// Waits for PostgreSQL to confirm contention on this writer's lock.
-async fn wait_for_audit_writer(conn: &mut sqlx::PgConnection) {
+async fn wait_for_blocked_request(conn: &mut sqlx::PgConnection) {
     while !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted \
           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
     )
     .fetch_one(&mut *conn)
@@ -274,7 +284,7 @@ async fn audit_cursor_cannot_advance_past_an_uncommitted_trail() {
     tokio::select! {
         result = &mut second => panic!("second writer returned {result:?} before the first commit"),
         () = tokio::time::sleep(Duration::from_secs(3)) => panic!("no writer requested the lock"),
-        () = wait_for_audit_writer(&mut first) => {}
+        () = wait_for_blocked_request(&mut first) => {}
     }
     assert!(store.query(page).await.unwrap().records.is_empty());
 
@@ -350,11 +360,14 @@ async fn postgres_migration_guards_and_dual_adapter_conformance_pass() {
         "{connect_refused:?}"
     );
 
-    // 4. Connect cleanly and run ping + all split async conformance suites.
+    // 4. Connect cleanly and read the revisions before the port conformance suites.
     let store = PostgresStore::connect(store_cfg, config_a.issuer())
         .await
         .expect("connect succeeds after migration");
-    store.ping().await.expect("live store ping succeeds");
+    store
+        .publication_revisions()
+        .await
+        .expect("the live store can publish metadata");
 
     let source = MemoryRandomSource::new();
     let now = Timestamp::from_millis(1_700_000_000_000);
@@ -611,89 +624,6 @@ async fn postgres_migration_guards_and_dual_adapter_conformance_pass() {
     );
     check_pool.close().await;
 
-    // 4b. Signing key sync refuses public_jwk replacement and retired-kid reactivation.
-    let k1_id = carozo::KeyId::parse("pg-sync-k1").expect("valid kid");
-    let k2_id = carozo::KeyId::parse("pg-sync-k2").expect("valid kid");
-    let (k1_x, k1_y) = carozo_crypto::Es256SigningKey::from_scalar([0x11_u8; 32])
-        .expect("valid scalar")
-        .public_key()
-        .coordinates();
-    let (k1_other_x, k1_other_y) = carozo_crypto::Es256SigningKey::from_scalar([0x22_u8; 32])
-        .expect("valid scalar")
-        .public_key()
-        .coordinates();
-    let (k2_x, k2_y) = carozo_crypto::Es256SigningKey::from_scalar([0x33_u8; 32])
-        .expect("valid scalar")
-        .public_key()
-        .coordinates();
-    let k1_pub = carozo::PublicKey::es256(k1_id.clone(), k1_x, k1_y).expect("valid P-256 key");
-    let k1_other_pub =
-        carozo::PublicKey::es256(k1_id.clone(), k1_other_x, k1_other_y).expect("valid P-256 key");
-    let k2_pub = carozo::PublicKey::es256(k2_id.clone(), k2_x, k2_y).expect("valid P-256 key");
-    let lifetime = carozo::Lifetime::from_millis(60_000);
-    store
-        .sync_signing_keys(
-            &k1_id,
-            &carozo::PublicKeySet::single(k1_pub.clone()),
-            now,
-            lifetime,
-        )
-        .await
-        .expect("initial key sync succeeds");
-    let mismatch = store
-        .sync_signing_keys(
-            &k1_id,
-            &carozo::PublicKeySet::single(k1_other_pub),
-            now,
-            lifetime,
-        )
-        .await
-        .expect_err("mutating public_jwk for an existing kid must fail");
-    assert!(
-        matches!(
-            mismatch,
-            persica_server::postgres::KeySyncError::KeyMaterialMismatch { .. }
-        ),
-        "{mismatch:?}"
-    );
-    let both = carozo::PublicKeySet::new(vec![k2_pub.clone(), k1_pub.clone()]).expect("two keys");
-    store
-        .sync_signing_keys(&k2_id, &both, now, lifetime)
-        .await
-        .expect("promoting k2 demotes k1 to verify_only");
-    let reactivate_verify_only = store
-        .sync_signing_keys(&k1_id, &both, now, lifetime)
-        .await
-        .expect_err("reactivating verify_only k1 must fail");
-    assert!(
-        matches!(
-            reactivate_verify_only,
-            persica_server::postgres::KeySyncError::CannotReactivateVerifyOnly { .. }
-        ),
-        "{reactivate_verify_only:?}"
-    );
-    let after_retire = Timestamp::from_millis(now.as_millis() + 60_000);
-    store
-        .sync_signing_keys(
-            &k2_id,
-            &carozo::PublicKeySet::single(k2_pub),
-            after_retire,
-            lifetime,
-        )
-        .await
-        .expect("retiring k1 after retention succeeds");
-    let reactivate = store
-        .sync_signing_keys(&k2_id, &both, after_retire, lifetime)
-        .await
-        .expect_err("reactivating retired k1 must fail");
-    assert!(
-        matches!(
-            reactivate,
-            persica_server::postgres::KeySyncError::KeyAlreadyRetired { .. }
-        ),
-        "{reactivate:?}"
-    );
-
     // 5. Pruning expired ephemeral rows removes expired sessions, parked
     //    requests, and attempt windows without failing.
     let far_future = Timestamp::from_millis(1_900_000_000_000);
@@ -772,14 +702,11 @@ async fn build_postgres_routes() -> (Routes, Arc<PostgresStore>) {
         );
     let config =
         Config::parse(Path::new("postgres-routes.toml"), &config_text).expect("config parses");
-    let file_keys = Arc::new(FileKeys::load(config.keys()).expect("fixture key loads"));
-    let directory: Arc<dyn KeyDirectory> = file_keys.clone();
-    let signer: Arc<dyn Signer> = file_keys;
     let adapters = Adapters::connect_from_config(&config, composition::system_clock)
         .await
         .expect("postgres adapters connect");
     let store = adapters.store().cloned().expect("postgres store present");
-    let routes = Routes::new(&config, directory, signer, adapters)
+    let (routes, _) = Routes::from_config(&config, adapters)
         .await
         .expect("routes build");
     (routes, store)
@@ -1354,4 +1281,405 @@ async fn postgres_acme_storage_round_trip_leases_and_pruning() {
     );
 
     store.close().await;
+}
+
+/// Isolate signing history from the route fixtures in the shared test database.
+async fn publication_schema() -> (support::TempDir, Config, sqlx::PgPool) {
+    require_database_env();
+    let url = carozo::Secret::new(env::var(DATABASE_ENV).unwrap());
+    let base = url.expose().trim();
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let scoped = carozo::Secret::new(format!(
+        "{base}{separator}options[search_path]=publication_test"
+    ));
+    let dir = support::TempDir::new("postgres-publication");
+    let path = dir.write("store.url", scoped.expose(), 0o600);
+    let config = postgres_config_with_source(
+        "https://publication.example.test",
+        &format!("url_file = \"{}\"", path.display()),
+    );
+    let pool = sqlx::PgPool::connect(scoped.expose()).await.unwrap();
+    sqlx::query("CREATE SCHEMA publication_test")
+        .execute(&pool)
+        .await
+        .unwrap();
+    (dir, config, pool)
+}
+
+async fn drop_publication_schema(pool: sqlx::PgPool) {
+    sqlx::query("DROP SCHEMA publication_test CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+fn publication_key(kid: &str, seed: u8) -> PublicKey {
+    let (x, y) = carozo_crypto::Es256SigningKey::from_scalar([seed; 32])
+        .unwrap()
+        .public_key()
+        .coordinates();
+    PublicKey::es256(KeyId::parse(kid).unwrap(), x, y).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL instance in PERSICA_TEST_DATABASE_URL"]
+async fn signing_admission_waits_for_the_publisher_but_metadata_reads_do_not() {
+    let (_dir, config, pool) = publication_schema().await;
+    let cfg = config.store().unwrap();
+    PostgresStore::migrate(cfg, config.issuer()).await.unwrap();
+    let store = PostgresStore::connect(cfg, config.issuer()).await.unwrap();
+    assert!(store.signing_revisions().await.is_err());
+    let key = publication_key("admission", 1);
+    let set = PublicKeySet::single(key.clone());
+    store
+        .sync_signing_keys(0, key.key_id(), &set, Lifetime::from_millis(1000))
+        .await
+        .unwrap();
+    let (previous, floor) = store.signing_revisions().await.unwrap();
+    assert_eq!(floor, Lifetime::from_millis(1000));
+
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("SELECT key_revision FROM instance WHERE id = 1 FOR UPDATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE instance SET key_revision = key_revision + 1")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut admission = std::pin::pin!(store.signing_revisions());
+    tokio::select! {
+        result = &mut admission => panic!("premature signing admission {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("no signing request waited"),
+        () = wait_for_blocked_request(&mut writer) => {}
+    }
+    assert_eq!(store.publication_revisions().await.unwrap(), previous);
+    writer.commit().await.unwrap();
+    let (after, _) = admission.await.unwrap();
+    assert_eq!(after.keys, previous.keys + 1);
+
+    // Refuse the same pool after a restore changes its issuer binding.
+    sqlx::query("UPDATE instance SET issuer = 'https://other.example.test'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(store.publication_revisions().await.is_err());
+    assert!(store.signing_revisions().await.is_err());
+    assert!(store.signing_keys().await.is_err());
+    assert!(
+        store
+            .sync_signing_keys(2, key.key_id(), &set, Lifetime::from_millis(1))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .record_signing_lifetime(Lifetime::from_millis(1))
+            .await
+            .is_err()
+    );
+    store.close().await;
+    drop_publication_schema(pool).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a live PostgreSQL instance in PERSICA_TEST_DATABASE_URL"]
+async fn signing_publication_serializes_bootstrap_and_promotions_across_replicas() {
+    let (_dir, config, pool) = publication_schema().await;
+    let cfg = config.store().unwrap();
+    PostgresStore::migrate(cfg, config.issuer()).await.unwrap();
+    let first = PostgresStore::connect(cfg, config.issuer()).await.unwrap();
+    let second = PostgresStore::connect(cfg, config.issuer()).await.unwrap();
+    let keys = [
+        publication_key("a", 1),
+        publication_key("b", 2),
+        publication_key("c", 3),
+    ];
+    let [a, b, c] = keys.each_ref().map(PublicKey::key_id);
+    let initial = PublicKeySet::new(vec![keys[2].clone(), keys[0].clone()]).unwrap();
+    let all = PublicKeySet::new(keys.to_vec()).unwrap();
+    let short = Lifetime::from_millis(500);
+    let long = Lifetime::from_millis(120_000);
+    assert_eq!(
+        first.publication_revisions().await.unwrap(),
+        PublicationRevisions {
+            keys: 0,
+            clients: 0
+        }
+    );
+    assert!(first.signing_keys().await.is_err());
+    assert_eq!(
+        first.sync_signing_keys(0, b, &initial, short).await,
+        Err(KeySyncError::InvalidPublication)
+    );
+
+    let starts = tokio::join!(
+        first.sync_signing_keys(0, a, &initial, short),
+        second.sync_signing_keys(0, a, &initial, short),
+    );
+    let ring = match starts {
+        (Ok((1, ring)), Err(KeySyncError::Conflict))
+        | (Err(KeySyncError::Conflict), Ok((1, ring))) => ring,
+        other => panic!("expected exactly one bootstrap {other:?}"),
+    };
+    assert_eq!(ring.entries()[0].key_id(), a);
+    assert!(matches!(
+        ring.entries()[0].status(),
+        KeyStatus::Active { .. }
+    ));
+    assert_eq!(ring.entries()[1].key_id(), c);
+    assert_eq!(ring.entries()[1].status(), KeyStatus::Staged);
+
+    let swapped = PublicKeySet::single(publication_key("a", 4));
+    assert!(matches!(
+        first.sync_signing_keys(1, a, &swapped, short).await,
+        Err(KeySyncError::KeyMaterialMismatch { .. })
+    ));
+    assert_eq!(
+        first.sync_signing_keys(1, b, &all, short).await,
+        Err(KeySyncError::NotStaged)
+    );
+    assert_eq!(second.signing_keys().await.unwrap(), (1, ring.clone()));
+
+    let (revision, staged) = first.sync_signing_keys(1, a, &all, short).await.unwrap();
+    assert_eq!(revision, 2);
+    assert_eq!(staged.entries()[0], ring.entries()[0]);
+    assert_eq!(staged.entries()[1].status(), KeyStatus::Staged);
+    assert_eq!(staged.entries()[2], ring.entries()[1]);
+    // A longer configured lifetime survives that replica going offline.
+    second.record_signing_lifetime(long).await.unwrap();
+    second.close().await;
+    let second = PostgresStore::connect(cfg, config.issuer()).await.unwrap();
+    second.record_signing_lifetime(short).await.unwrap();
+
+    let promotions = tokio::join!(
+        first.sync_signing_keys(2, b, &all, short),
+        second.sync_signing_keys(2, c, &all, short),
+    );
+    let (winner, active) = match promotions {
+        (Ok((3, ring)), Err(KeySyncError::Conflict)) => (ring, b),
+        (Err(KeySyncError::Conflict), Ok((3, ring))) => (ring, c),
+        other => panic!("expected exactly one promotion {other:?}"),
+    };
+    let KeyStatus::VerifyOnly {
+        deactivated_at,
+        retire_at,
+    } = winner.entries()[1].status()
+    else {
+        panic!("old key must remain published");
+    };
+    assert_eq!(deactivated_at.checked_add(long), Some(retire_at));
+    assert_eq!(
+        winner.entries()[1].created_at(),
+        ring.entries()[0].created_at()
+    );
+    assert_eq!(winner.entries()[0].key_id(), active);
+    assert_eq!(
+        winner.entries()[0].status(),
+        KeyStatus::Active {
+            activated_at: deactivated_at
+        }
+    );
+    assert!(matches!(
+        first.sync_signing_keys(3, a, &all, short).await,
+        Err(KeySyncError::CannotReactivateVerifyOnly { .. })
+    ));
+    let reduced = PublicKeySet::new(keys[1..].to_vec()).unwrap();
+    assert_eq!(
+        second.sync_signing_keys(3, active, &reduced, short).await,
+        Err(KeySyncError::RetentionNotElapsed {
+            kid: "a".into(),
+            retire_at
+        })
+    );
+    assert_eq!(first.signing_keys().await.unwrap(), (3, winner.clone()));
+    assert_eq!(
+        second
+            .sync_signing_keys(3, active, &all, short)
+            .await
+            .unwrap(),
+        (4, winner)
+    );
+
+    let mut many = keys.to_vec();
+    many.extend((4..=18).map(|i| publication_key(&format!("extra-{i}"), i)));
+    let oversized = PublicKeySet::new(many.clone()).unwrap();
+    assert_eq!(
+        first.sync_signing_keys(4, active, &oversized, short).await,
+        Err(KeySyncError::InvalidPublication)
+    );
+    many.pop();
+    let full = PublicKeySet::new(many).unwrap();
+    assert_eq!(
+        first
+            .sync_signing_keys(4, active, &full, short)
+            .await
+            .unwrap()
+            .1
+            .entries()
+            .len(),
+        17
+    );
+    first
+        .sync_signing_keys(5, active, &all, short)
+        .await
+        .unwrap();
+    assert!(matches!(
+        second.sync_signing_keys(6, active, &full, short).await,
+        Err(KeySyncError::KeyAlreadyRetired { .. })
+    ));
+    assert_eq!(second.signing_keys().await.unwrap().1.entries().len(), 3);
+
+    first.close().await;
+    second.close().await;
+    drop_publication_schema(pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL instance in PERSICA_TEST_DATABASE_URL"]
+async fn upgrade_preserves_signing_history_and_client_changes_raise_the_retention_floor() {
+    let (_dir, config, pool) = publication_schema().await;
+    let cfg = config.store().unwrap();
+    let old =
+        sqlx::migrate::Migrator::with_migrations(migrator().iter().take(12).cloned().collect());
+    old.run(&pool).await.unwrap();
+    sqlx::query("INSERT INTO instance (id, issuer, schema_version) VALUES (1, $1, 12)")
+        .bind(config.issuer().as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let keys = [
+        publication_key("a", 1),
+        publication_key("b", 2),
+        publication_key("c", 3),
+    ];
+    let sets = keys
+        .clone()
+        .map(|key| PublicKeySet::single(key).to_jwks_json());
+    sqlx::query(
+        "INSERT INTO signing_key (kid, algorithm, public_jwk, status, created_at, activated_at, deactivated_at, retire_at)
+         VALUES ('a', 'ES256', $1, 'verify_only', 1, 2, 3, 90003),
+                ('b', 'ES256', $2, 'active', 2, 3, NULL, NULL),
+                ('c', 'ES256', $3, 'staged', 4, NULL, NULL, NULL)",
+    )
+    .bind(&sets[0]).bind(&sets[1]).bind(&sets[2]).execute(&pool).await.unwrap();
+    const CLIENT: &str =
+        "INSERT INTO client (client_id, client_type, redirect_uris, scopes, audience, created_at, access_token_lifetime_ms)
+         VALUES ('registry', 'web', ARRAY['https://app.example/cb'], 'api', ARRAY['https://api.example'], 1, 80000)
+         ON CONFLICT DO NOTHING";
+    sqlx::query(CLIENT).execute(&pool).await.unwrap();
+    let migration = PostgresStore::migrate(cfg, config.issuer()).await.unwrap();
+    assert_eq!(migration.newly_applied, 1);
+    let store = PostgresStore::connect(cfg, config.issuer()).await.unwrap();
+    let initial = PublicationRevisions {
+        keys: 1,
+        clients: 1,
+    };
+    assert_eq!(store.publication_revisions().await.unwrap(), initial);
+    let (_, ring) = store.signing_keys().await.unwrap();
+    assert_eq!(ring.entries().len(), 3);
+    assert_eq!(
+        ring.entries()[1].status(),
+        KeyStatus::VerifyOnly {
+            deactivated_at: Timestamp::from_millis(3),
+            retire_at: Timestamp::from_millis(90003),
+        }
+    );
+    assert_eq!(
+        ring.entries()[0].status(),
+        KeyStatus::Active {
+            activated_at: Timestamp::from_millis(3)
+        }
+    );
+    assert_eq!(ring.entries()[2].status(), KeyStatus::Staged);
+
+    sqlx::query(CLIENT).execute(&pool).await.unwrap();
+    let mut pending = pool.begin().await.unwrap();
+    sqlx::query("UPDATE client SET access_token_lifetime_ms = 999999")
+        .execute(&mut *pending)
+        .await
+        .unwrap();
+    assert_eq!(store.publication_revisions().await.unwrap(), initial);
+    pending.rollback().await.unwrap();
+    assert_eq!(store.publication_revisions().await.unwrap(), initial);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT max_signing_lifetime_ms FROM instance")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        90000
+    );
+
+    // Check changes through SQL independently of any administrative path.
+    for (revision, query) in [
+        (2, "UPDATE client SET access_token_lifetime_ms = 180000"),
+        (
+            3,
+            r#"UPDATE client SET delegation_policy_json = '{"id_jag_targets":[{"max_lifetime_ms":240000}]}'"#,
+        ),
+        (4, "DELETE FROM client"),
+        (5, CLIENT),
+        (6, "TRUNCATE client"),
+    ] {
+        sqlx::query(query).execute(&pool).await.unwrap();
+        assert_eq!(
+            store.publication_revisions().await.unwrap(),
+            PublicationRevisions {
+                keys: 1,
+                clients: revision
+            }
+        );
+    }
+    let published = PublicKeySet::new(keys[1..].to_vec()).unwrap();
+    let short = Lifetime::from_millis(1000);
+    let rotated = store
+        .sync_signing_keys(1, keys[2].key_id(), &published, short)
+        .await
+        .unwrap();
+    assert_eq!(rotated.0, 2);
+    assert_eq!(rotated.1.entries().len(), 2);
+    let KeyStatus::VerifyOnly {
+        deactivated_at,
+        retire_at,
+    } = rotated.1.entries()[1].status()
+    else {
+        panic!("previous signer must remain published");
+    };
+    assert_eq!(
+        deactivated_at.checked_add(Lifetime::from_millis(240000)),
+        Some(retire_at)
+    );
+
+    for query in [
+        "UPDATE signing_key SET status = 'staged', retired_at = NULL WHERE kid = 'a'",
+        "UPDATE signing_key SET retire_at = deactivated_at WHERE kid = 'b'",
+        "UPDATE signing_key SET created_at = 0 WHERE kid = 'c'",
+        "UPDATE signing_key SET public_jwk = '{}' WHERE kid = 'c'",
+        "DELETE FROM signing_key WHERE kid = 'a'",
+        "TRUNCATE signing_key",
+    ] {
+        assert!(sqlx::query(query).execute(&pool).await.is_err(), "{query}");
+    }
+    let all = PublicKeySet::new(keys.to_vec()).unwrap();
+    assert!(matches!(
+        store
+            .sync_signing_keys(2, keys[2].key_id(), &all, short)
+            .await,
+        Err(KeySyncError::KeyAlreadyRetired { .. })
+    ));
+    assert_eq!(store.signing_keys().await.unwrap(), rotated);
+    sqlx::query(
+        "INSERT INTO signing_key (kid, algorithm, public_jwk, status, created_at)
+                 VALUES ('invalid', 'ES256', '{}', 'staged', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        store.signing_keys().await,
+        Err(KeySyncError::InvalidPublication)
+    );
+    store.close().await;
+    drop_publication_schema(pool).await;
 }

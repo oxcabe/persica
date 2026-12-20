@@ -136,38 +136,19 @@ poll_interval_seconds = 300
 
 ## Running the Container and Local Compose Stack
 
-The repository provides a shell-free distroless [Containerfile](../../Containerfile) (nonroot UID `65532`), a reproducible Linux Nix OCI image (`nix build .#persica-oci` on `x86_64-linux` or `aarch64-linux`), hardened Kubernetes Kustomize manifests (see [Deploying on Kubernetes at Cloud Scale](deploy-on-kubernetes.md)), and a one-command Compose stack in [deploy/compose/compose.yaml](../../deploy/compose/compose.yaml) that starts PostgreSQL 18, runs `persica init --if-missing` and `persica migrate`, and serves `persica` with `tls.mode = "internal"`:
+The [Containerfile](../../Containerfile) builds a shell-free image that runs as UID `65532`. To build the Linux Nix image, run `nix build .#persica-oci` on `x86_64-linux` or `aarch64-linux`.
 
-```sh
-docker compose -f deploy/compose/compose.yaml up --build -d
-docker compose -f deploy/compose/compose.yaml cp \
-  persica:/var/lib/persica/state/tls/ca-cert.pem deploy/compose/ca-cert.pem
-curl -fsS --http2 --cacert deploy/compose/ca-cert.pem https://localhost:8080/healthz
-```
-
-To place Caddy in front of `persica` for external automatic HTTPS over TLS 1.3 and HTTP/2 upstream, layer [deploy/compose/compose.caddy.yaml](../../deploy/compose/compose.caddy.yaml) after exporting `deploy/compose/ca-cert.pem`:
-
-```sh
-docker compose -f deploy/compose/compose.yaml \
-  -f deploy/compose/compose.caddy.yaml up -d
-```
-
-That overlay mounts only the exported public `deploy/compose/ca-cert.pem` read-only into Caddy and never mounts the private `persica_data` volume.
+For local evaluation, follow [Running Persica with Docker Compose](../../deploy/compose/README.md). Choose the public issuer and capture the one-time administration token before the first start. The stack uses an internal certificate authority and connects to PostgreSQL over a Unix socket. For multiple replicas, follow [Deploying on Kubernetes](deploy-on-kubernetes.md).
 
 ## Configuring Probes and Fronting Proxies
 
-Because the listener accepts only TLS 1.3 with ALPN `h2`, verify that health probes and ingress proxies negotiate HTTP/2 over TLS. Kubernetes HTTPS `httpGet` probes reach `/healthz` and `/readyz` because the default kubelet probe transport negotiates `h2` through ALPN:
+The listener requires TLS 1.3 and HTTP/2. For a container that listens on `0.0.0.0:8080` with a certificate for `issuer.example.com`, run the local probe inside the container.
 
-```yaml
-livenessProbe:
-  httpGet: { path: /healthz, port: 8080, scheme: HTTPS }
-  periodSeconds: 10
-startupProbe:
-  httpGet: { path: /healthz, port: 8080, scheme: HTTPS }
-  failureThreshold: 30
+```sh
+persica probe --url https://issuer.example.com:8080/readyz --ca-bundle /etc/persica/ca.crt
 ```
 
-If a kubelet disables HTTP/2 support, then the TLS ALPN handshake fails. Use a `tcpSocket` probe as a fallback in that environment.
+The probe connects to `127.0.0.1` and verifies the certificate against the URL host. Use `/healthz` for liveness and `/readyz` to decide when to send traffic. A proxy must negotiate `h2` and verify the upstream certificate. A TCP connection alone cannot establish that the signing keys and store are ready.
 
 ## Reversing Key, Certificate, or Credential Changes
 

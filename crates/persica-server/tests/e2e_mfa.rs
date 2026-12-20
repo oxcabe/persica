@@ -266,9 +266,9 @@ fn mfa_passkey_totp_csp_admin_postgres() {
         "persica migrate failed:\nstdout:\n{migrate_stdout}\nstderr:\n{migrate_stderr}"
     );
     assert!(
-        migrate_stdout.contains("\"schema_version\":12")
-            || migrate_stderr.contains("\"schema_version\":12"),
-        "migrate output must report schema_version=12:\nstdout:\n{migrate_stdout}\nstderr:\n{migrate_stderr}"
+        migrate_stdout.contains("\"schema_version\":13")
+            || migrate_stderr.contains("\"schema_version\":13"),
+        "migrate output must report schema_version=13:\nstdout:\n{migrate_stdout}\nstderr:\n{migrate_stderr}"
     );
 
     let server = TestServer::builder()

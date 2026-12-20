@@ -428,14 +428,12 @@ impl AdminControl {
 
     /// Reports whether the server is ready to serve traffic.
     ///
-    /// Reuses the public route readiness probe, combining the cached startup
-    /// signing verdict with a live bounded store ping when a durable store is
-    /// configured.
+    /// Reuses the public readiness check, including the publication revisions
+    /// and the writable primary in durable deployments.
     ///
     /// # Security invariant
     ///
-    /// Never performs per-request signing so health probes cannot be abused as
-    /// a signing oracle.
+    /// Only a new key publication requires signing a fixed probe message.
     pub async fn check_readiness(&self) -> bool {
         self.public_routes.is_ready().await
     }
@@ -1183,9 +1181,17 @@ impl AdminControl {
     ///
     /// Clones only non-secret key identifiers, algorithms, and lifecycle
     /// timestamps; no lock guard or private key material leaves this call.
-    #[must_use]
-    pub fn list_keys(&self) -> FileKeysSnapshot {
-        self.file_keys.snapshot()
+    ///
+    /// # Error Conditions
+    ///
+    /// Returns [`AdminError::Unavailable`] if the local keys cannot match
+    /// the current durable publication.
+    pub async fn list_keys(&self) -> Result<FileKeysSnapshot, AdminError> {
+        self.public_routes
+            .sync_publication()
+            .await
+            .map_err(|_| AdminError::Unavailable("signing_publication"))?;
+        Ok(self.file_keys.snapshot())
     }
 
     /// Stages a new signing key file named `kid` into the live key ring.
@@ -1454,9 +1460,7 @@ impl AdminControl {
 
     fn check_client_lifetime(&self, client: &Client) -> Result<(), AdminError> {
         let max_retention = self.reload_config.snapshot().max_token_lifetime;
-        if let Some(lifetime) = client.access_token_lifetime_override()
-            && lifetime.as_millis() > max_retention.as_millis()
-        {
+        if !crate::clients::fits_retention(client, max_retention) {
             return Err(AdminError::InvalidArgument("invalid_lifetime"));
         }
         Ok(())
@@ -1504,6 +1508,9 @@ impl AdminControl {
 /// values without echoing filesystem paths or private material.
 fn map_key_reload_error(error: &KeyReloadError) -> AdminError {
     match error {
+        KeyReloadError::KeyRing(ReloadError::Capacity) => {
+            AdminError::FailedPrecondition("key_capacity")
+        }
         KeyReloadError::KeyRing(ReloadError::Key(_)) => {
             AdminError::InvalidArgument("invalid_key_file")
         }
@@ -1529,6 +1536,12 @@ fn map_key_reload_error(error: &KeyReloadError) -> AdminError {
         })) => AdminError::FailedPrecondition("retention_not_elapsed"),
         KeyReloadError::KeyRing(ReloadError::Ring(_)) => {
             AdminError::InvalidArgument("invalid_key_transition")
+        }
+        KeyReloadError::Store(KeySyncError::Conflict) => {
+            AdminError::FailedPrecondition("publication_changed")
+        }
+        KeyReloadError::Store(KeySyncError::NotStaged) => {
+            AdminError::FailedPrecondition("key_not_staged")
         }
         KeyReloadError::Store(KeySyncError::CannotReactivateVerifyOnly { .. }) => {
             AdminError::FailedPrecondition("invalid_key_transition")

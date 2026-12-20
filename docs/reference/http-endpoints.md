@@ -8,9 +8,9 @@ The fixed public router matches registered paths exactly and enforces shared rou
 
 | Method | Route path | Possible responses |
 | --- | --- | --- |
-| `GET` | `/.well-known/oauth-authorization-server` | `200` JSON discovery metadata |
-| `GET` | `/.well-known/openid-configuration` | `200` identical JSON discovery metadata |
-| `GET` | `/oauth2/jwks` | `200` cached multi-key JWKS |
+| `GET` | `/.well-known/oauth-authorization-server` | `200` JSON discovery metadata or `503` |
+| `GET` | `/.well-known/openid-configuration` | `200` identical JSON discovery metadata or `503` |
+| `GET` | `/oauth2/jwks` | `200` multi-key JWKS or `503` |
 | `POST` | `/oauth2/par` | `201` `request_uri` JSON, `400`, `401`, `408`, `413`, `429`, or `503` |
 | `GET` | `/oauth2/authorize` | `200` HTML form, `303` error redirect, `400`, `429`, or `503` |
 | `POST` | `/oauth2/authorize` | `200` sign-in or consent page, `303` redirect, `400`, `408`, `413`, `429`, or `503` |
@@ -40,7 +40,7 @@ The fixed public router matches registered paths exactly and enforces shared rou
 Every listener enforces the following cross-route transport and request rules:
 
 - **Unlisted paths and methods:** Unlisted paths (including `/admin/v1/*` and `/metrics` on the public listener) answer `404` with no body. Unlisted methods answer `405` with an `allow` header (for example, `PUT /oauth2/authorize` advertises `GET, POST`, and `GET /oauth2/token` advertises `POST`).
-- **Rate limiting:** Non-cached public routes enforce per-peer-IP `[rate_limit]` protection (`429` with `Retry-After` when exceeded). Cached `/healthz`, `/readyz`, `/oauth2/jwks`, `/.well-known/*`, `/assets/persica.css`, `/assets/override.css`, and `/assets/webauthn.js` stay exempt.
+- **Rate limiting:** Non-cached public routes enforce per-peer-IP `[rate_limit]` protection (`429` with `Retry-After` when exceeded). `/healthz`, `/readyz`, `/oauth2/jwks`, `/.well-known/*`, `/assets/persica.css`, `/assets/override.css`, and `/assets/webauthn.js` stay exempt.
 - **Request body caps:** Every `POST` endpoint enforces a 65,536-byte body limit (`413` with no body) and a 15-second body read deadline (`408` with no body followed by connection close).
 - **Content-Type requirements:** OAuth form endpoints (`/oauth2/authorize`, `/oauth2/token`, `/oauth2/revoke`, `/oauth2/introspect`, and `/oauth2/session/end`) and `POST /oauth2/userinfo` with a body require `Content-Type: application/x-www-form-urlencoded`.
 - **MFA media types:** TOTP enrollment `POST` routes accept `application/x-www-form-urlencoded` or `application/json`. WebAuthn `POST` routes require `application/json`, except `POST /oauth2/webauthn/enroll/options`, which reads no body.
@@ -93,7 +93,7 @@ Each JWK uses unpadded base64url encoding, includes `use` and `kid`, and omits a
 - **OKP (`Ed25519`):** `kty`, `crv`, and `x` (RFC 9864).
 - **AKP (`ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87`):** `kty: "AKP"`, `alg`, and `pub` (RFC 9964).
 
-Because `persica` renders and caches the JWKS body at startup and swaps it atomically on Unix `SIGHUP` reloads, the running route always answers `200` from cached bytes.
+The server caches rendered bytes per publication. A PostgreSQL replica checks the current revisions before answering a JWKS or discovery request. If the primary is unavailable or the replica cannot load the current key ring, the request returns HTTP `503` with `Cache-Control: no-store`.
 
 ## Interactive Authorization Endpoint
 
@@ -441,13 +441,14 @@ curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
 
 The `/healthz` route always returns HTTP `200` with `content-type: application/json` and `{"status":"ok"}` while the process accepts connections. It never checks storage or signing so that orchestrators do not restart healthy processes during downstream outages.
 
-The `/readyz` route caches the startup signing verdict. With `[store]`, a PostgreSQL probe checks that the current transaction permits writes and that the server is outside recovery. Concurrent probes share the result for 500 ms. The query times out after 2 seconds.
+The `/readyz` route uses the signing check for the current publication. With `[store]`, each probe verifies the issuer, schema, transaction mode, recovery state, and publication revisions. A replica has 2 seconds to confirm readiness. A revision change requires the replica to adopt the new publication before it can return HTTP `200`.
 
 | Store mode | HTTP status | Response JSON body |
 | --- | --- | --- |
 | In-memory (ready) | `200` | `{"status":"ready","checks":{"signing":"ok"}}` |
 | In-memory (unready) | `503` | `{"status":"unready","checks":{"signing":"unavailable"}}` |
 | PostgreSQL (ready) | `200` | `{"status":"ready","checks":{"signing":"ok","store":"ok"}}` |
+| PostgreSQL (local key unavailable) | `503` | `{"status":"unready","checks":{"signing":"unavailable","store":"ok"}}` |
 | PostgreSQL (store unreachable) | `503` | `{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}` |
 
 ## Runtime Connection and Memory Bounds
@@ -508,8 +509,8 @@ When `[admin]` is configured, a dedicated TLS 1.3 and HTTP/2 listener serves `/a
 | `DELETE` | `/admin/v1/principals/{principal_id}/passkeys/{credential_id}` | `204` after removing the passkey (emits `passkey_deleted`), `401`, `404`, `429`, or `503` |
 | `DELETE` | `/admin/v1/principals/{principal_id}/totp` | `204` after removing the TOTP factor and all remaining recovery codes (emits `totp_deleted`), `401`, `404`, `429`, or `503` |
 | `DELETE` | `/admin/v1/lockouts/{principal_name}` | `204` after clearing any active lockout window, `401`, `429`, or `503` |
-| `GET` | `/admin/v1/keys` | `200` with `active_kid` and read-only lifecycle metadata (`status`, timestamps, `retire_at_ms`), `401`, or `429` |
-| `POST` | `/admin/v1/keys/stage` | `200` after validating mode-`0600` `<kid>.pem` and publishing in `/oauth2/jwks`, `400`, `401`, `409`, `415`, `429`, or `503` |
+| `GET` | `/admin/v1/keys` | `200` with `active_kid` and read-only lifecycle metadata (`status`, timestamps, `retire_at_ms`), `401`, `429`, or `503` |
+| `POST` | `/admin/v1/keys/stage` | `200` after validating mode-`0600` `<kid>.pem` and publishing in `/oauth2/jwks`, `400`, `401`, `409` (including `key_capacity` or `publication_changed`), `415`, `429`, or `503` |
 | `POST` | `/admin/v1/keys/promote` | `200` after switching active signing to `<kid>` and demoting previous key to `verify_only`, `400`, `401`, `404`, `409`, `415`, `429`, or `503` |
 | `POST` | `/admin/v1/keys/retire` | `200` after retiring `<kid>` once `retire_at_ms` elapses, `400`, `401`, `404`, `409` (`retention_not_elapsed` or `cannot_retire_active_key`), `415`, `429`, or `503` |
 | `GET` | `/admin/v1/audit` | `200` with bounded `AuditPage` (`limit` 1 to 200, `after_seq`, `event`, `since_ms`, `until_ms`), `400`, `401`, `429`, or `503` |

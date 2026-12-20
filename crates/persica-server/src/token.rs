@@ -22,9 +22,10 @@
 
 use bytes::Bytes;
 use carozo::{
-    ActiveSigningKey, AuthorizationDetails, Decision, Endpoint, Entropy, ErrorCode, FederationCaps,
-    Issuer, KeyDirectory, Outcome, PresentedClientCert, ProtocolError, Signer, Timestamp,
-    TokenCaps, TokenOutcome, TokenResponse, exchange,
+    ActiveSigningKey, AuthorizationDetails, Client, ClientId, ClientLookup, Decision, Endpoint,
+    Entropy, ErrorCode, FederationCaps, Issuer, KeyDirectory, Lifetime, Outcome, PortFuture,
+    PresentedClientCert, ProtocolError, Signer, Timestamp, TokenCaps, TokenOutcome, TokenResponse,
+    Unavailable, exchange,
 };
 use http::{HeaderMap, Response, StatusCode};
 use http_body_util::Full;
@@ -91,6 +92,7 @@ pub async fn serve(
     keys: &dyn KeyDirectory,
     signer: &dyn Signer,
     active_key: &ActiveSigningKey,
+    retention: Option<Lifetime>,
     dpop_origin: Option<&Issuer>,
     presented_cert: Option<&PresentedClientCert>,
     headers: &HeaderMap,
@@ -115,11 +117,15 @@ pub async fn serve(
     };
     let policy = endpoint.policy();
     let entropy = Entropy::new(adapters.source().as_ref());
+    let clients = SigningClients {
+        registry: adapters.client_lookup().as_ref(),
+        retention,
+    };
     let caps = TokenCaps {
         now,
         policy: &policy,
         issuer: endpoint.issuer(),
-        clients: adapters.client_lookup().as_ref(),
+        clients: &clients,
         client_metadata: adapters.client_metadata().as_ref(),
         grants: adapters.grants().as_ref(),
         replay: adapters.replay_store().as_ref(),
@@ -164,6 +170,30 @@ pub async fn serve(
     }
 }
 
+/// A client edited after signing admission may require a longer lifetime
+/// than the pinned generation can guarantee. Refuse before consuming a grant.
+struct SigningClients<'a> {
+    registry: &'a dyn ClientLookup,
+    retention: Option<Lifetime>,
+}
+
+impl ClientLookup for SigningClients<'_> {
+    fn find(&self, id: ClientId) -> PortFuture<'_, Option<Client>> {
+        let Some(retention) = self.retention else {
+            return self.registry.find(id);
+        };
+        Box::pin(async move {
+            let client = self.registry.find(id).await?;
+            if let Some(client) = &client
+                && !crate::clients::fits_retention(client, retention)
+            {
+                return Err(Unavailable::new("signing_retention"));
+            }
+            Ok(client)
+        })
+    }
+}
+
 /// Builds the answer that carries the token that the core minted.
 ///
 /// # Security invariant
@@ -197,6 +227,30 @@ mod tests {
     use crate::pages::NOSNIFF;
 
     use super::*;
+
+    #[tokio::test]
+    async fn issuance_rejects_a_client_policy_that_outlives_the_pinned_key() {
+        use crate::memory::MemoryClientRegistry;
+        use carozo::{Audience, ClientSpec, ClientType, RegisteredRedirects, Scope};
+
+        let id = ClientId::parse("changed").unwrap();
+        let mut spec = ClientSpec::interactive(
+            id.clone(),
+            RegisteredRedirects::new(ClientType::Native, &["http://127.0.0.1:5173/cb"]).unwrap(),
+            Scope::parse("read").unwrap(),
+            Audience::parse_single("https://api.example.test").unwrap(),
+        );
+        let updated = Lifetime::from_millis(120_000);
+        spec.access_token_lifetime = Some(updated);
+        let registry = MemoryClientRegistry::new([Client::build(spec).unwrap()]).unwrap();
+        let mut clients = SigningClients {
+            registry: &registry,
+            retention: Some(Lifetime::from_millis(60_000)),
+        };
+        assert!(clients.find(id.clone()).await.is_err());
+        clients.retention = Some(updated);
+        assert!(clients.find(id).await.unwrap().is_some());
+    }
 
     #[test]
     fn token_json_response_escapes_special_characters_and_preserves_utf8() {

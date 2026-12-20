@@ -55,7 +55,7 @@ pub(super) const SERVER_MAX_CONNECTIONS_FIELD: &str = "max_connections";
 pub(super) const ACCEPT_FIXTURE_FIELD: &str = "accept_fixture_key";
 
 /// Maximum number of verify-only keys allowed in `[keys].verify_only`.
-pub(in crate::config) const MAX_VERIFY_ONLY_KEYS: usize = 16;
+pub(in crate::config) const MAX_VERIFY_ONLY_KEYS: usize = crate::keys::MAX_PUBLISHED_KEYS - 1;
 
 /// The field that names the issuer identifier.
 const ISSUER_FIELD: &str = "issuer";

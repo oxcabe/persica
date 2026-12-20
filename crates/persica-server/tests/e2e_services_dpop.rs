@@ -205,7 +205,7 @@ accept_fixture_token = true
     )
 }
 
-/// Runs `persica migrate` against `config_path` and asserts schema version 12.
+/// Runs `persica migrate` against `config_path` and asserts schema version 13.
 fn run_migrate(config_path: &Path, db_url: &str) {
     let output = Command::new(persica_binary())
         .args(["migrate", "--config"])
@@ -221,8 +221,8 @@ fn run_migrate(config_path: &Path, db_url: &str) {
         "persica migrate failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stdout.contains("\"schema_version\":12") || stderr.contains("\"schema_version\":12"),
-        "migrate output must report schema_version=12:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        stdout.contains("\"schema_version\":13") || stderr.contains("\"schema_version\":13"),
+        "migrate output must report schema_version=13:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
 

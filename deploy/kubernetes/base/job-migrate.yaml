@@ -4,6 +4,7 @@ metadata:
   name: persica-migrate
   namespace: persica-system
   labels:
+    persica.io/phase: migrate
     app.kubernetes.io/name: persica
     app.kubernetes.io/component: migrate
     app.kubernetes.io/part-of: persica
@@ -18,8 +19,9 @@ spec:
         app.kubernetes.io/component: migrate
         app.kubernetes.io/part-of: persica
     spec:
-      serviceAccountName: persica
+      serviceAccountName: persica-migrate
       automountServiceAccountToken: false
+      enableServiceLinks: false
       restartPolicy: OnFailure
       terminationGracePeriodSeconds: 30
       securityContext:
@@ -30,27 +32,67 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        # Kubernetes 1.29+ native sidecar starts before persica-migrate, passes its
-        # loopback readiness check, and terminates automatically once
-        # persica-migrate exits with status 0.
-        - name: pg-tls-sidecar
-          image: ghcr.io/example/stunnel:5.74
-          imagePullPolicy: IfNotPresent
+        - name: stage-credentials
+          image: localhost/persica-pg:0.1.0
+          command: ["/usr/bin/install", "-m", "0400", "-t", "/private"]
           args:
-            - /etc/pg-tls/stunnel.conf
+            - /source/database-url
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: credentials-source
+              mountPath: /source
+              readOnly: true
+            - name: credentials
+              mountPath: /private
+        - name: stage-pg-client-tls
+          image: localhost/persica-pg:0.1.0
+          command: ["/usr/bin/install", "-m", "0400", "-t", "/private"]
+          args:
+            - /source/tls.crt
+            - /source/tls.key
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 100m
+              memory: 32Mi
+          volumeMounts:
+            - name: pg-client-tls-source
+              mountPath: /source
+              readOnly: true
+            - name: pg-client-tls
+              mountPath: /private
+        - name: pg-tls-sidecar
+          image: localhost/persica-pg:0.1.0
           restartPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
-              drop:
-                - ALL
+              drop: [ALL]
+          # The sidecar listens on pod loopback. Run the check inside the pod.
           startupProbe:
-            tcpSocket:
-              host: 127.0.0.1
-              port: 5432
-            periodSeconds: 1
-            timeoutSeconds: 1
+            exec:
+              command: ["nc", "-z", "-w", "1", "127.0.0.1", "5432"]
+            periodSeconds: 2
+            timeoutSeconds: 2
             failureThreshold: 15
           resources:
             requests:
@@ -68,7 +110,7 @@ spec:
               readOnly: true
       containers:
         - name: persica-migrate
-          image: ghcr.io/example/persica:0.1.0
+          image: localhost/persica:0.1.0
           imagePullPolicy: IfNotPresent
           args:
             - migrate
@@ -91,8 +133,8 @@ spec:
             - name: persica-etc
               mountPath: /etc/persica
               readOnly: true
-            - name: store-url
-              mountPath: /run/secrets/store
+            - name: credentials
+              mountPath: /run/secrets
               readOnly: true
       volumes:
         - name: persica-etc
@@ -119,10 +161,30 @@ spec:
                     - key: pg-ca.crt
                       path: ca.crt
         - name: pg-client-tls
-          secret:
-            secretName: persica-pg-client-tls
-            defaultMode: 0400
-        - name: store-url
-          secret:
-            secretName: persica-store-url
-            defaultMode: 0400
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: pg-client-tls-source
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: persica-migration-pg-client-tls
+                  items:
+                    - key: tls.crt
+                      path: tls.crt
+                    - key: tls.key
+                      path: tls.key
+        - name: credentials
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
+        - name: credentials-source
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: persica-migration-url
+                  items:
+                    - key: database-url
+                      path: database-url

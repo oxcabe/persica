@@ -78,3 +78,4 @@ The following table indexes every architecture decision record in numerical orde
 | [0014](0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md) | Export bounded zero-SDK telemetry and run offline verification gates | Accepted | `persica-server`, `persica-testkit`, `xtask` |
 | [0015](0015-serve-static-ui-assets-conditional-passkeys-and-anti-phishing-consent.md) | Serve static UI assets, conditional passkeys, and anti-phishing consent | Accepted | `carozo`, `persica-server` |
 | [0016](0016-require-writable-postgresql-and-ordered-audit-commits.md) | Require writable PostgreSQL and ordered audit commits | Accepted | `persica-server`, `xtask` |
+| [0017](0017-coordinate-signing-and-discovery-through-postgresql.md) | Coordinate signing and discovery through PostgreSQL | Accepted | `persica-server` |

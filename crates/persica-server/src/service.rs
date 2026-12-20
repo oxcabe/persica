@@ -12,9 +12,9 @@
 //! above [`MAX_BODY_BYTES`] with `413` and bounds the read with
 //! [`BODY_READ_TIMEOUT`], answering `408` and raising the close signal on a
 //! stalled stream. [`Routes`] holds a narrowed [`EndpointConfig`] instead of
-//! the full startup [`Config`], so request handlers cannot see filesystem
-//! paths, TLS files, or entropy settings. Every JSON answer carries
-//! `X-Content-Type-Options: nosniff`.
+//! the full startup [`Config`], so protocol handlers cannot see TLS files or
+//! entropy settings. The publication coordinator owns the signing paths.
+//! Every JSON answer carries `X-Content-Type-Options: nosniff`.
 //!
 //! The token route, the two metadata paths, and the key set route add the
 //! cross-origin headers through [`cors::answer`], so a page on a registered
@@ -59,7 +59,9 @@ use crate::logout;
 use crate::metrics::{MetricRoute, MetricSurface, Metrics};
 use crate::pages::{self, BrandingAssets};
 use crate::par;
-use crate::postgres::KeySyncError;
+use crate::postgres::{KeySyncError, PublicationRevisions};
+
+mod publication;
 use crate::rate_limit::{RateLimitVerdict, RateLimiter};
 use crate::revoke;
 use crate::router::{self, Resolution, Route};
@@ -280,17 +282,15 @@ const fn allowed_on_mtls(route: Route) -> bool {
     )
 }
 
-/// The signing readiness verdict captured once at startup.
+/// The signing readiness verdict for one immutable publication.
 ///
 /// # Security invariant
 ///
-/// Signing is probed once at startup so `/readyz` can never be used as a
-/// per-request signing oracle (ADR 0003). When a durable store is
-/// configured, store reachability is probed live with a bounded timeout on
-/// each `/readyz` request.
+/// The server signs a fixed message once per publication. Readiness
+/// requests cannot supply input or trigger signing on a cache hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SigningReadiness {
-    /// Whether the startup signing probe succeeded.
+    /// Whether the signing probe succeeded.
     ok: bool,
 }
 
@@ -303,7 +303,15 @@ struct SigningReadiness {
 /// [`PublicKeySet`] and swapped together under one `Arc` pointer, so no
 /// request can observe a JWKS document and discovery document from different
 /// key-ring generations.
+#[derive(Clone)]
 struct PublishedMetadata {
+    /// Durable revisions covered by this snapshot. Memory mode has no store.
+    revisions: Option<PublicationRevisions>,
+    /// Both capabilities stay attached to the request's generation.
+    keys: Arc<dyn KeyDirectory>,
+    signer: Arc<dyn Signer>,
+    /// Whether this generation passed the local signing probe.
+    ready: bool,
     /// Active signing key identifier and algorithm for newly issued tokens.
     active: ActiveSigningKey,
     /// Union of scopes registered across all active clients (for discovery).
@@ -333,8 +341,8 @@ impl KeyDirectory for PreparedKeyDirectory<'_> {
 ///
 /// # Security invariant
 ///
-/// Every variant leaves the live signing key, JWKS document, and discovery
-/// document unchanged.
+/// A rejected proposal cannot replace the last validated publication.
+/// A concurrent committed change may still refresh local metadata.
 #[derive(Debug)]
 pub enum KeyReloadError {
     /// Reading, validating, or checking retention on disk key files failed.
@@ -370,7 +378,7 @@ impl std::error::Error for KeyReloadError {
 /// This value is built once when the process starts, and every connection
 /// shares it. It holds an atomically swappable snapshot of the active signing
 /// key, rendered JWKS document, and rendered discovery document, alongside the
-/// cached startup signing readiness verdict, the narrowed [`EndpointConfig`],
+/// signing verdict for that publication, the narrowed [`EndpointConfig`],
 /// and the endpoint capabilities.
 ///
 /// # Security invariant
@@ -382,20 +390,16 @@ impl std::error::Error for KeyReloadError {
 pub struct Routes {
     /// The narrowed configuration reachable from HTTP handlers.
     endpoint: EndpointConfig,
-    /// Serializes metadata republishing across key reloads and client mutations.
-    publish_lock: AsyncMutex<()>,
+    /// Serializes publications and protects the last accepted key directory.
+    publish_lock: AsyncMutex<KeysConfig>,
+    /// The file adapter for joining a new durable publication.
+    replica: Option<Arc<FileKeys>>,
     /// Atomically swapped active signing key, scopes, JWKS, and discovery snapshot.
     published: RwLock<Arc<PublishedMetadata>>,
-    /// The cached signing readiness verdict prepared once at startup.
-    readiness: SigningReadiness,
     /// How long one request body read can take.
     body_read_timeout: Duration,
     /// The capabilities that the authorization and token endpoints reach.
     adapters: Adapters,
-    /// The verification key directory for revocation and introspection.
-    keys: Arc<dyn KeyDirectory>,
-    /// The capability that signs the access token.
-    signer: Arc<dyn Signer>,
     /// Per-peer HTTP rate limiter applied to non-cached public endpoints.
     rate_limiter: RateLimiter,
     /// Per-peer coalescer bounding `rate_limited` audit writes to once per window.
@@ -418,14 +422,14 @@ impl fmt::Debug for Routes {
             .field("active", published.active.key_id())
             .field("jwks_bytes", &published.jwks.bytes().len())
             .field("discovery_bytes", &published.discovery.bytes().len())
-            .field("readiness", &self.readiness.ok)
+            .field("readiness", &published.ready)
             .finish_non_exhaustive()
     }
 }
 
 impl Routes {
-    /// Builds the route surface from the configuration and the key
-    /// capabilities.
+    /// Builds an in-memory route surface from injectable key capabilities.
+    /// Use [`Routes::from_config`] with a durable store.
     ///
     /// This constructor reads the key set once, renders the JWKS document and
     /// discovery document from that directory, signs the startup readiness
@@ -447,6 +451,19 @@ impl Routes {
         keys: Arc<dyn KeyDirectory>,
         signer: Arc<dyn Signer>,
         adapters: Adapters,
+    ) -> Result<Routes, PublishError> {
+        if adapters.store().is_some() {
+            return Err(Fault::invariant("durable routes require coordinated file keys").into());
+        }
+        Self::build(config, keys, signer, adapters, None).await
+    }
+
+    async fn build(
+        config: &Config,
+        keys: Arc<dyn KeyDirectory>,
+        signer: Arc<dyn Signer>,
+        adapters: Adapters,
+        durable: Option<(Arc<FileKeys>, PublicationRevisions)>,
     ) -> Result<Routes, PublishError> {
         let set = keys.keys().await.map_err(Fault::Unavailable)?;
         let jwks = KeySetBody::render(&set);
@@ -470,35 +487,40 @@ impl Routes {
             mtls_issuer: endpoint.mtls_issuer(),
         };
         let discovery = discovery::publish(&caps).await?;
-        let active_key_id = config.keys().active();
+        let active_key_id = durable.as_ref().map_or_else(
+            || config.keys().active().clone(),
+            |(files, _)| files.active(),
+        );
         let active_alg = set
             .keys()
             .iter()
-            .find(|key| key.key_id() == active_key_id)
+            .find(|key| key.key_id() == &active_key_id)
             .map(carozo::PublicKey::algorithm)
             .ok_or_else(|| {
                 Fault::invariant("the configured active signing key is absent from the key set")
             })?;
-        let active = ActiveSigningKey::new(active_key_id.clone(), active_alg);
+        let active = ActiveSigningKey::new(active_key_id, active_alg);
         let readiness = probe(signer.as_ref(), active.key_id()).await;
         adapters.metrics().set_ready(readiness.ok);
         let rate_limiter = RateLimiter::new(config.rate_limit().public_requests_per_minute());
 
         Ok(Routes {
             endpoint,
-            publish_lock: AsyncMutex::new(()),
+            publish_lock: AsyncMutex::new(config.keys().clone()),
+            replica: durable.as_ref().map(|(files, _)| Arc::clone(files)),
             published: RwLock::new(Arc::new(PublishedMetadata {
+                revisions: durable.map(|(_, revisions)| revisions),
+                ready: readiness.ok,
+                keys,
+                signer,
                 active,
                 registered_scopes: scopes,
                 authorization_details_types,
                 jwks,
                 discovery,
             })),
-            readiness,
             body_read_timeout: BODY_READ_TIMEOUT,
             adapters,
-            keys,
-            signer,
             rate_limiter,
             rate_limit_audit_coalescer: http_util::RateLimitAuditCoalescer::new(),
             cimd_authorization_details_types,
@@ -539,17 +561,13 @@ impl Routes {
     ///
     /// # Security invariant
     ///
-    /// Every file-mode check, key-ring retention guard, optional PostgreSQL
-    /// `signing_key` synchronization, and discovery document render must
-    /// succeed before either `file_keys` or `self.published` mutates. Commits
-    /// `file_keys` (which retains verify-only signing material for in-flight
-    /// token requests) before swapping `self.published` so concurrent traffic
-    /// experiences zero failed requests during rotation.
+    /// Load and validate the files first. A durable reload cannot discard a
+    /// staged key by omission or skip the prepublication step. In-flight
+    /// requests keep their original signing and verification capabilities.
     ///
     /// # Error Conditions
     ///
-    /// Returns [`KeyReloadError`] without modifying the live key ring or
-    /// published metadata when any file, retention, database, or publication
+    /// Returns [`KeyReloadError`] if a file, retention, database, or publication
     /// check fails.
     pub async fn reload_keys(
         &self,
@@ -565,12 +583,25 @@ impl Routes {
                 KeyReloadError::Publish(PublishError::from(Fault::unavailable("key_loader")))
             })?
             .map_err(KeyReloadError::KeyRing)?;
-        let _publish_guard = self.publish_lock.lock().await;
+        let mut directory = self.publish_lock.lock().await;
+        self.refresh_locked(&directory).await?;
+        if self.replica.is_some()
+            && file_keys.snapshot().entries().iter().any(|entry| {
+                matches!(entry.status(), carozo::KeyStatus::Staged)
+                    && entry.key_id() != keys_config.active()
+                    && !keys_config.verify_only().contains(entry.key_id())
+            })
+        {
+            return Err(KeyReloadError::Store(KeySyncError::Conflict));
+        }
         let prepared = file_keys
             .prepare_reload_from_loaded(loaded, now, max_token_lifetime)
             .map_err(KeyReloadError::KeyRing)?;
-        self.commit_prepared_keys(file_keys, prepared, now, max_token_lifetime)
-            .await
+        let active = self
+            .commit_prepared_keys(file_keys, prepared, max_token_lifetime)
+            .await?;
+        *directory = keys_config.clone();
+        Ok(active)
     }
 
     /// Validates, synchronizes, and atomically stages a new signing key from
@@ -598,11 +629,12 @@ impl Routes {
         .await
         .map_err(|_| KeyReloadError::Publish(PublishError::from(Fault::unavailable("key_loader"))))?
         .map_err(KeyReloadError::KeyRing)?;
-        let _publish_guard = self.publish_lock.lock().await;
+        let directory = self.publish_lock.lock().await;
+        self.refresh_locked(&directory).await?;
         let prepared = file_keys
             .prepare_stage_from_loaded(loaded, now)
             .map_err(KeyReloadError::KeyRing)?;
-        self.commit_prepared_keys(file_keys, prepared, now, max_token_lifetime)
+        self.commit_prepared_keys(file_keys, prepared, max_token_lifetime)
             .await
     }
 
@@ -620,11 +652,23 @@ impl Routes {
         now: Timestamp,
         max_token_lifetime: Lifetime,
     ) -> Result<ActiveSigningKey, KeyReloadError> {
-        let _publish_guard = self.publish_lock.lock().await;
+        let directory = self.publish_lock.lock().await;
+        self.refresh_locked(&directory).await?;
+        if self.replica.is_some()
+            && file_keys.snapshot().entries().iter().any(|entry| {
+                entry.key_id() == kid
+                    && matches!(entry.status(), carozo::KeyStatus::VerifyOnly { .. })
+            })
+        {
+            return Err(KeySyncError::CannotReactivateVerifyOnly {
+                kid: kid.as_str().to_owned(),
+            }
+            .into());
+        }
         let prepared = file_keys
             .prepare_promote(kid, now, max_token_lifetime)
             .map_err(KeyReloadError::KeyRing)?;
-        self.commit_prepared_keys(file_keys, prepared, now, max_token_lifetime)
+        self.commit_prepared_keys(file_keys, prepared, max_token_lifetime)
             .await
     }
 
@@ -643,119 +687,13 @@ impl Routes {
         now: Timestamp,
         max_token_lifetime: Lifetime,
     ) -> Result<ActiveSigningKey, KeyReloadError> {
-        let _publish_guard = self.publish_lock.lock().await;
+        let directory = self.publish_lock.lock().await;
+        self.refresh_locked(&directory).await?;
         let prepared = file_keys
             .prepare_retire(kid, now)
             .map_err(KeyReloadError::KeyRing)?;
-        self.commit_prepared_keys(file_keys, prepared, now, max_token_lifetime)
+        self.commit_prepared_keys(file_keys, prepared, max_token_lifetime)
             .await
-    }
-
-    /// Shared commit path for `SIGHUP` reloads and administrative key
-    /// transitions. Callers must hold `self.publish_lock`.
-    async fn commit_prepared_keys(
-        &self,
-        file_keys: &FileKeys,
-        prepared: PreparedKeyReload,
-        now: Timestamp,
-        max_token_lifetime: Lifetime,
-    ) -> Result<ActiveSigningKey, KeyReloadError> {
-        // Compute pure discovery publication before committing to the durable
-        // store so a publication error never leaves PostgreSQL ahead of memory.
-        let current = self.published_snapshot();
-        let directory = PreparedKeyDirectory(prepared.public_key_set());
-        let policy = self.endpoint.policy();
-        let caps = MetadataCaps {
-            issuer: self.endpoint.issuer(),
-            keys: &directory,
-            scopes: &current.registered_scopes,
-            authorization_details_types: &current.authorization_details_types,
-            policy: &policy,
-            mtls_issuer: self.endpoint.mtls_issuer(),
-        };
-        let discovery = discovery::publish(&caps)
-            .await
-            .map_err(KeyReloadError::Publish)?;
-
-        if let Some(store) = self.adapters.store() {
-            store
-                .sync_signing_keys(
-                    prepared.active().key_id(),
-                    prepared.public_key_set(),
-                    now,
-                    max_token_lifetime,
-                )
-                .await
-                .map_err(KeyReloadError::Store)?;
-        }
-
-        let active = prepared.active().clone();
-        let jwks = prepared.jwks();
-
-        file_keys.commit_reload(prepared);
-
-        let next = Arc::new(PublishedMetadata {
-            active: active.clone(),
-            registered_scopes: current.registered_scopes.clone(),
-            authorization_details_types: current.authorization_details_types.clone(),
-            jwks,
-            discovery,
-        });
-        let mut guard = self
-            .published
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = next;
-        Ok(active)
-    }
-
-    /// Recomputes `scopes_supported` from the live [`ClientAdmin`] capability
-    /// and atomically swaps the cached discovery document without disturbing
-    /// the active signing key or JWKS snapshot.
-    ///
-    /// # Security invariant
-    ///
-    /// Serialized with [`Routes::reload_keys`] under `publish_lock`, so
-    /// concurrent client mutations and key rotations never lose an update or
-    /// publish mismatched metadata documents.
-    ///
-    /// # Error Conditions
-    ///
-    /// Returns [`PublishError`] when listing clients, reading the verification
-    /// key set, or rendering discovery metadata fails.
-    pub async fn refresh_discovery_scopes(&self) -> Result<(), PublishError> {
-        let _publish_guard = self.publish_lock.lock().await;
-        let (scopes, authorization_details_types) = collect_registered_metadata(
-            self.adapters.client_admin().as_ref(),
-            &self.cimd_authorization_details_types,
-        )
-        .await?;
-        let set = self.keys.keys().await.map_err(Fault::Unavailable)?;
-        let directory = PreparedKeyDirectory(&set);
-        let policy = self.endpoint.policy();
-        let caps = MetadataCaps {
-            issuer: self.endpoint.issuer(),
-            keys: &directory,
-            scopes: &scopes,
-            authorization_details_types: &authorization_details_types,
-            policy: &policy,
-            mtls_issuer: self.endpoint.mtls_issuer(),
-        };
-        let discovery = discovery::publish(&caps).await?;
-        let current = self.published_snapshot();
-        let next = Arc::new(PublishedMetadata {
-            active: current.active.clone(),
-            registered_scopes: scopes,
-            authorization_details_types,
-            jwks: current.jwks.clone(),
-            discovery,
-        });
-        let mut guard = self
-            .published
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = next;
-        Ok(())
     }
 
     /// Returns the shared lock-free Prometheus metrics registry.
@@ -1100,6 +1038,25 @@ impl Routes {
                 answer
             };
         }
+        // Token requests check after the bounded body read so a slow sender
+        // cannot select a signing generation before submitting a request.
+        if let Resolution::Found(
+            route @ (Route::Jwks
+            | Route::Discovery
+            | Route::Revoke
+            | Route::Introspect
+            | Route::Userinfo
+            | Route::EndSession),
+        ) = resolved
+            && self.sync_publication().await.is_err()
+        {
+            let response = http_util::unavailable();
+            return if route.reads_cross_origin() {
+                cors::answer(self.endpoint.cors(), &headers, response)
+            } else {
+                response
+            };
+        }
         let dpop_origin = match surface {
             ListenerSurface::Public => None,
             ListenerSurface::Mtls => self.endpoint.mtls_issuer(),
@@ -1157,7 +1114,7 @@ impl Routes {
                     logout::serve_post(
                         &self.endpoint,
                         &self.adapters,
-                        self.keys.as_ref(),
+                        self.published_snapshot().keys.as_ref(),
                         &headers,
                         &bytes,
                         now,
@@ -1170,7 +1127,7 @@ impl Routes {
                 logout::serve_get(
                     &self.endpoint,
                     &self.adapters,
-                    self.keys.as_ref(),
+                    self.published_snapshot().keys.as_ref(),
                     &headers,
                     uri.query().unwrap_or(""),
                     now,
@@ -1369,13 +1326,16 @@ impl Routes {
             Ok(body) => body,
             Err(response) => return response,
         };
-        let published = self.published_snapshot();
+        let Ok((published, retention)) = self.signing_publication().await else {
+            return http_util::unavailable();
+        };
         token::serve(
             &self.endpoint,
             &self.adapters,
-            self.keys.as_ref(),
-            self.signer.as_ref(),
+            published.keys.as_ref(),
+            published.signer.as_ref(),
             &published.active,
+            retention,
             dpop_origin,
             presented_cert,
             headers,
@@ -1410,7 +1370,7 @@ impl Routes {
         revoke::serve(
             &self.endpoint,
             &self.adapters,
-            self.keys.as_ref(),
+            self.published_snapshot().keys.as_ref(),
             presented_cert,
             headers,
             &body,
@@ -1444,7 +1404,7 @@ impl Routes {
         introspect::serve(
             &self.endpoint,
             &self.adapters,
-            self.keys.as_ref(),
+            self.published_snapshot().keys.as_ref(),
             presented_cert,
             headers,
             &body,
@@ -1520,7 +1480,7 @@ impl Routes {
         userinfo::serve(
             &self.endpoint,
             &self.adapters,
-            self.keys.as_ref(),
+            self.published_snapshot().keys.as_ref(),
             dpop_origin,
             presented_cert,
             method,
@@ -1567,33 +1527,37 @@ impl Routes {
         http_util::json_bytes(StatusCode::OK, self.published_snapshot().jwks.bytes())
     }
 
-    /// Probes startup signing readiness and optional durable store
-    /// reachability, updating the readiness gauge without emitting synthetic
-    /// public HTTP request metrics or OTLP spans.
+    /// Evaluates readiness for both the public and administrative listeners.
     pub(crate) async fn is_ready(&self) -> bool {
         let (signing_ok, store_ok) = self.probe_readiness().await;
         signing_ok && store_ok.unwrap_or(true)
     }
 
-    /// Evaluates signing and optional durable store readiness and updates the
-    /// readiness gauge.
+    /// Check the writable primary and ensure that this replica can adopt
+    /// its committed generation. A missing file must keep the replica out
+    /// of service even when connectivity is healthy.
     async fn probe_readiness(&self) -> (bool, Option<bool>) {
-        let Some(store) = self.adapters.store() else {
-            self.adapters.metrics().set_ready(self.readiness.ok);
-            return (self.readiness.ok, None);
+        let last = self.published_snapshot().ready;
+        let result = if self.replica.is_none() {
+            (last, None)
+        } else {
+            match tokio::time::timeout(crate::postgres::READINESS_PING_TIMEOUT, self.current())
+                .await
+            {
+                Ok(Ok(publication)) => (publication.ready, Some(true)),
+                Ok(Err(KeyReloadError::KeyRing(_) | KeyReloadError::Publish(_))) => {
+                    (false, Some(true))
+                }
+                Ok(Err(KeyReloadError::Store(_))) | Err(_) => (last, Some(false)),
+            }
         };
-        let store_ok = store.ping().await.is_ok();
         self.adapters
             .metrics()
-            .set_ready(self.readiness.ok && store_ok);
-        (self.readiness.ok, Some(store_ok))
+            .set_ready(result.0 && result.1.unwrap_or(true));
+        result
     }
 
-    /// Builds the answer for the readiness probe.
-    ///
-    /// Signing readiness is cached from startup (ADR 0003). When a durable
-    /// store is configured, this handler probes store connectivity live within
-    /// [`crate::postgres::READINESS_PING_TIMEOUT`].
+    /// Builds the readiness answer without exposing keys or database errors.
     async fn readiness(&self) -> Response<Full<Bytes>> {
         match self.probe_readiness().await {
             (true, None) => http_util::json_bytes(StatusCode::OK, Bytes::from_static(READY_BODY)),
@@ -1688,7 +1652,7 @@ async fn collect_registered_metadata_bounded(
     Ok((discovery_scopes, authz_types.into_iter().collect()))
 }
 
-/// Signs the readiness probe once and returns the startup signing verdict.
+/// Signs a fixed message once for a validated publication.
 async fn probe(signer: &dyn Signer, active: &KeyId) -> SigningReadiness {
     let input = SigningInput::new(READINESS_PROBE);
     SigningReadiness {

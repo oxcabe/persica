@@ -72,6 +72,28 @@ fn sec1(key: &PublicKey) -> [u8; 65] {
 }
 
 #[test]
+fn staging_respects_the_configured_publication_limit() {
+    let dir = TempDir::new("signing-capacity");
+    dir.write("first.pem", FIXTURE_PEM, 0o600);
+    let keys = load(dir.path(), "first", true).unwrap();
+    let now = carozo::Timestamp::from_millis(100);
+    for index in 0..17 {
+        let kid = KeyId::parse(&format!("next-{index}")).unwrap();
+        dir.write(&format!("{kid}.pem"), ED25519_PEM, 0o600);
+        let prepared = keys.prepare_stage(dir.path(), &kid, false, now);
+        if index < 16 {
+            keys.commit_reload(prepared.unwrap());
+        } else {
+            assert!(matches!(
+                prepared,
+                Err(persica_server::keys::ReloadError::Capacity)
+            ));
+        }
+    }
+    assert_eq!(keys.public_key_set().keys().len(), 17);
+}
+
+#[test]
 fn the_committed_fixture_loads_with_the_opt_in() {
     let keys = load(&fixture_directory(), FIXTURE_ID, true)
         .expect("the committed fixture loads when the configuration accepts it");

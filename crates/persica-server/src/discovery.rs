@@ -1,4 +1,4 @@
-//! The discovery document that the process publishes, rendered once.
+//! Render discovery metadata for one publication.
 //!
 //! The core decides which members the document carries. This adapter supplies
 //! the configured issuer and the loaded key directory, and it renders the
@@ -8,9 +8,8 @@
 //!
 //! A deployment whose key set cannot be read publishes no document, because a
 //! document whose `jwks_uri` no client can verify with sends every client into
-//! a flow that fails later. The rendered bytes are cached at startup and never
-//! change, so the body that a client receives is the body that the startup
-//! decision produced.
+//! a flow that fails later. The rendered bytes belong to the same snapshot as the
+//! corresponding key set and registered scopes.
 
 use core::fmt;
 use std::error::Error;
@@ -30,14 +29,14 @@ pub(crate) const MAX_CLIENT_PAGES: usize = 64;
 /// A registry that accepts more clients can prevent discovery at startup.
 pub const MAX_DISCOVERY_CLIENTS: usize = MAX_CLIENT_PAGES * carozo::MAX_LIST_LIMIT as usize;
 
-/// The discovery document, rendered once at startup.
+/// The discovery document, rendered for one publication.
 ///
 /// # Security invariant
 ///
 /// The value is built from a [`DiscoveryDocument`] that the core granted, so it
 /// carries only the members and values that this build honours. Every answer
 /// clones the stored bytes, so the served body cannot drift from the body that
-/// the startup decision produced.
+/// the publication decision produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveryBody(Bytes);
 
@@ -57,8 +56,8 @@ impl DiscoveryBody {
     ///
     /// # Security invariant
     ///
-    /// The bytes are the document that the process rendered once, so every
-    /// client reads one value for one deployment.
+    /// The bytes are the document that the process rendered once, so each
+    /// request receives a complete publication.
     #[must_use]
     pub fn bytes(&self) -> Bytes {
         self.0.clone()

@@ -56,6 +56,9 @@ use crate::file_mode::{
 /// nothing.
 pub const FIXTURE_THUMBPRINT: &str = "4jDhvRcwTVeYWd5Pjua_aIgr9yjSalPtQejD_11TkQM";
 
+/// One active signer plus at most sixteen staged or retained public keys.
+pub(crate) const MAX_PUBLISHED_KEYS: usize = 17;
+
 /// The capability name that the signer reports when it holds no named key.
 const SIGNER_CAPABILITY: &str = "signer";
 
@@ -179,9 +182,8 @@ struct KeyRingSnapshot {
     active: ActiveSigningKey,
     /// Lifecycle ring tracking active, staged, verify-only, and retired keys.
     ring: KeyRing,
-    /// Loaded signing material for every currently published key (active,
-    /// staged, and verify-only) so in-flight token requests never lose a key
-    /// mid-rotation and admin promotions need no second disk read.
+    /// Local signers for active and staged keys. In memory mode this also
+    /// includes retained keys that can be promoted again.
     signers: Vec<(KeyId, Arc<SigningMaterial>)>,
     /// Published public key set derived from `ring`.
     set: PublicKeySet,
@@ -283,6 +285,86 @@ pub struct PreparedKeyReload {
 }
 
 impl PreparedKeyReload {
+    /// Binds a committed publication to the files on this replica. A demoted
+    /// key needs only public material. A staged key must be ready to sign
+    /// before the replica can report readiness for this generation.
+    pub(crate) fn load_replica(config: &KeysConfig, ring: KeyRing) -> Result<Self, ReloadError> {
+        Self::bind_ring(ring, |kid| {
+            load_one(config.directory(), kid, config.accept_fixture_key())
+                .map(Arc::new)
+                .map_err(ReloadError::Key)
+        })
+    }
+
+    /// Preserves the validated files through commit, replacing provisional
+    /// timestamps and ordering with the durable values. Never reopen a path
+    /// between validation and installation.
+    pub(crate) fn committed(&self, ring: KeyRing) -> Result<Self, ReloadError> {
+        Self::bind_ring(ring, |kid| {
+            self.snapshot
+                .signers
+                .iter()
+                .find(|(id, _)| id == kid)
+                .map(|(_, material)| Arc::clone(material))
+                .ok_or(ReloadError::Ring(KeyRingError::UnknownKey))
+        })
+    }
+
+    fn bind_ring(
+        ring: KeyRing,
+        mut load: impl FnMut(&KeyId) -> Result<Arc<SigningMaterial>, ReloadError>,
+    ) -> Result<Self, ReloadError> {
+        let mut active = None;
+        let mut signers = Vec::new();
+        for entry in ring.entries() {
+            let kid = entry.key_id();
+            match entry.status() {
+                KeyStatus::Active { .. } => {
+                    if active.is_some() {
+                        return Err(ReloadError::Ring(KeyRingError::MultipleActiveKeys));
+                    }
+                    active = Some(ActiveSigningKey::new(kid.clone(), entry.algorithm()));
+                }
+                KeyStatus::Staged => {}
+                KeyStatus::VerifyOnly { .. } | KeyStatus::Retired { .. } => continue,
+            }
+            let material = load(kid)?;
+            if &material.to_public_key(kid.clone()) != entry.key() {
+                return Err(ReloadError::KeyMaterialMismatch { kid: kid.clone() });
+            }
+            signers.push((kid.clone(), material));
+        }
+        let active = active.ok_or(ReloadError::Ring(KeyRingError::NoActiveKey))?;
+        let set = ring.published_key_set();
+        let jwks = KeySetBody::render(&set);
+        Ok(Self {
+            snapshot: Arc::new(KeyRingSnapshot {
+                active,
+                ring,
+                signers,
+                set,
+                jwks,
+            }),
+        })
+    }
+
+    /// Pins the signed bytes and verification directory to one publication
+    /// while sharing the process-wide signing concurrency limit.
+    pub(crate) fn pinned(&self, live: &FileKeys) -> Arc<FileKeys> {
+        Arc::new(FileKeys {
+            state: RwLock::new(Arc::clone(&self.snapshot)),
+            ml_dsa_permits: Arc::clone(&live.ml_dsa_permits),
+        })
+    }
+
+    /// Creates the live file adapter for the first validated publication.
+    pub(crate) fn into_live(self) -> FileKeys {
+        FileKeys {
+            state: RwLock::new(self.snapshot),
+            ml_dsa_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_MLDSA_SIGNS)),
+        }
+    }
+
     /// Returns the active signing key that this reload activates.
     #[must_use]
     pub fn active(&self) -> &ActiveSigningKey {
@@ -545,6 +627,9 @@ impl FileKeys {
             .stage(candidate_pub, now)
             .map_err(ReloadError::Ring)?;
 
+        if current.set.keys().len() >= MAX_PUBLISHED_KEYS {
+            return Err(ReloadError::Capacity);
+        }
         let mut signers = current.signers.clone();
         signers.push((kid, material));
 
@@ -765,6 +850,15 @@ impl FileKeys {
         self.current_snapshot().jwks.clone()
     }
 
+    /// Keeps the active signer alive until all requests using this
+    /// publication finish, even if a concurrent rotation retires its key.
+    pub(crate) fn pinned(&self) -> Arc<FileKeys> {
+        PreparedKeyReload {
+            snapshot: self.current_snapshot(),
+        }
+        .pinned(self)
+    }
+
     /// Clones the current `Arc<KeyRingSnapshot>` without holding the lock
     /// across callers or `.await` points.
     fn current_snapshot(&self) -> Arc<KeyRingSnapshot> {
@@ -782,9 +876,7 @@ impl Signer for FileKeys {
     /// # Security invariant
     ///
     /// The signature covers the exact bytes of the input and never a
-    /// re-serialization. Keeping verify-only keys loaded in the snapshot ensures
-    /// in-flight token requests that captured the previous active `kid` right
-    /// before a rotation swap still succeed with zero failed requests. An
+    /// re-serialization. Requests pin their signing snapshot during rotation. An
     /// unknown key identifier reports [`Unavailable`] with capability `signer`.
     fn sign(&self, key: KeyId, input: SigningInput) -> PortFuture<'_, Signature> {
         Box::pin(async move {
@@ -881,6 +973,8 @@ fn key_path(directory: &Path, active: &KeyId) -> PathBuf {
 /// snapshot untouched.
 #[derive(Debug)]
 pub enum ReloadError {
+    /// A staged key would exceed the publication limit.
+    Capacity,
     /// Reading, parsing, or mode-checking one configured key file failed.
     Key(KeyError),
     /// An existing `kid` was replaced on disk with different key material.
@@ -895,6 +989,10 @@ pub enum ReloadError {
 impl fmt::Display for ReloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ReloadError::Capacity => write!(
+                formatter,
+                "publish at most {MAX_PUBLISHED_KEYS} signing keys"
+            ),
             ReloadError::Key(error) => write!(formatter, "{error}"),
             ReloadError::KeyMaterialMismatch { kid } => write!(
                 formatter,
@@ -909,7 +1007,7 @@ impl Error for ReloadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             ReloadError::Key(error) => Some(error),
-            ReloadError::KeyMaterialMismatch { .. } => None,
+            ReloadError::KeyMaterialMismatch { .. } | ReloadError::Capacity => None,
             ReloadError::Ring(error) => Some(error),
         }
     }

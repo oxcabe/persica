@@ -8,11 +8,6 @@ metadata:
     app.kubernetes.io/part-of: persica
 data:
   persica.toml: |
-    # Cloud-scale stateless replica configuration for persica.
-    # Every secret path resolves to a mode-0400 read-only Secret mount, and
-    # store.allow_insecure_tcp remains omitted (default false) so startup
-    # enforces loopback database transport through pg-tls-sidecar.
-
     [server]
     listen = "0.0.0.0:8080"
     issuer = "https://iam.example.com"
@@ -28,17 +23,16 @@ data:
     par_request_lifetime_seconds = 60
 
     [keys]
-    directory = "/run/secrets/signing-keys"
+    directory = "/run/secrets"
     active = "2026-es256"
 
     [tls]
     mode = "files"
-    certificate = "/run/secrets/tls/tls.crt"
-    key = "/run/secrets/tls/tls.key"
-    reload_interval_seconds = 30
+    certificate = "/run/secrets/tls.crt"
+    key = "/run/secrets/tls.key"
 
     [store]
-    url_file = "/run/secrets/store/database-url"
+    url_file = "/run/secrets/database-url"
     max_connections = 32
     acquire_timeout_seconds = 5
     idle_timeout_seconds = 300
@@ -46,7 +40,7 @@ data:
 
     [admin]
     listen = "0.0.0.0:8443"
-    token_verifier = "/run/secrets/admin/token-verifier"
+    token_verifier = "/run/secrets/token-verifier"
     grpc_enabled = false
 
     [branding]
@@ -61,7 +55,7 @@ data:
 
     [dpop]
     require_nonce = true
-    nonce_secret = "/run/secrets/dpop/nonce-secret"
+    nonce_secret = "/run/secrets/nonce-secret"
 
   override.css: |
     /* Bounded static CSS theme overrides served at /assets/override.css.
@@ -93,7 +87,7 @@ data:
     # Declarative OAuth clients and principals applied idempotently by
     # `persica reconcile` via PUT /admin/v1/clients/{id} and
     # PUT /admin/v1/principals/{sub}. Store Argon2id password verifiers and
-    # client secret verifiers in mounted mode-0400 Secrets, never inline here.
+    # client secret verifiers in owner-only files.
 
     [[clients]]
     identifier = "portal-web"
@@ -118,7 +112,7 @@ data:
     [[principals]]
     subject = "operator-alice"
     name = "alice"
-    verifier_file = "/run/secrets/reconcile-principals/alice.phc"
+    verifier_file = "/run/secrets/alice.phc"
     display_name = "Alice Example"
     email = "alice@example.com"
     email_verified = true
@@ -141,7 +135,7 @@ data:
     foreground = yes
     pid =
     syslog = no
-    output = /dev/stderr
+    debug = warning
 
     [postgres-mtls]
     client = yes

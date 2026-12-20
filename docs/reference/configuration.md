@@ -15,6 +15,7 @@ The `persica` binary accepts a closed set of subcommands and options. Any unreco
 | `persica keygen --kind signing\|dpop\|token [--alg <alg>] [--kid <id>] --out <path>` | Offline generator that writes one mode-`0600` (`O_CREAT \| O_EXCL`) signing key (plus public JWKS summary), 32-byte base64url DPoP nonce key, or SHA-256 token verifier. Refuses overwriting existing files. | `0` on success, `1` on failure |
 | `persica hash-password [--memory-kib <19456..65536>] [--time-cost <2..16>] [--parallelism <1..8>] [--out <path>]` | Offline Argon2id hasher that reads a password from standard input into a zeroizing buffer (never a command-line option) and emits a core-validated PHC verifier to standard output or a mode-`0600` `--out` file. | `0` on success, `1` on failure |
 | `persica reconcile --file <path> --admin-url <https://...> --admin-token-file <path> [--ca-bundle <path>] [--prune]` | [Reconcile desired registrations](#declarative-reconciliation) over the administrative API and print JSON counts of created, updated, and deleted entries. | `0` on success, `1` on failure |
+| `persica probe --url https://<name>:<port>/readyz --ca-bundle <path>` | Checks `/readyz` or `/healthz` on `127.0.0.1` using TLS 1.3 and HTTP/2. The URL host supplies the certificate identity and HTTP authority. The port is required. The exchange has a 2-second timeout and a 4096-byte response limit. | `0` for HTTP `200`, `1` on failure |
 | `persica --help` | Prints usage text, subcommands, and options to standard output and exits without reading configuration. | `0` |
 | `persica --version` | Prints `persica <version>` to standard output and exits without reading configuration. | `0` |
 
@@ -47,7 +48,7 @@ When `persica serve` finishes startup and binds its socket, it writes one `"list
 | `admin_grpc` | `false` or `true` | Reports whether opt-in unary administrative gRPC is enabled on the `[admin]` listener (present only when `[admin]` is configured). |
 | `mtls_address` | `"127.0.0.1:8444"` or `""` | Actual bound dedicated mutual TLS local socket address when `[mtls]` is configured; empty string when omitted. |
 | `issuer` | `"https://127.0.0.1:8080"` | Configured deployment issuer identifier. |
-| `key` | `"es256-fixture"` | Active signing key identifier (`keys.active`). |
+| `key` | `"es256-fixture"` | Active signing key identifier after joining the current publication. |
 | `clients` | `1` | Count of registered clients loaded from `[[clients]]`. |
 | `accounts` | `1` | Count of registered principals loaded from `[[principals.accounts]]`. |
 | `store` | `"memory"` or `"postgres"` | Active persistence backend for runtime state, entities, and audit records. |
@@ -61,9 +62,9 @@ When `persica migrate` completes, it writes one `"migrated"` JSON record contain
 | Field | Example value | Meaning |
 | --- | --- | --- |
 | `issuer` | `"https://127.0.0.1:8080"` | Deployment issuer bound in the single-row `instance` table. |
-| `schema_version` | `12` | Highest applied embedded schema version recorded in `instance`. |
-| `newly_applied` | `12` or `0` | Count of embedded migrations applied during this run (`0` when already up to date). |
-| `total_migrations` | `12` | Total embedded migrations compiled into this binary. |
+| `schema_version` | `13` | Highest applied embedded schema version recorded in `instance`. |
+| `newly_applied` | `13`, `1`, or `0` | Count of embedded migrations applied during this run (`0` when already up to date). |
+| `total_migrations` | `13` | Total embedded migrations compiled into this binary. |
 
 When `persica serve` finishes graceful shutdown after `SIGINT` or `SIGTERM`, it writes one `"stopped"` JSON record carrying `address`. When a Unix `SIGHUP` reloads `[keys]`, `[tls]`, `[admin]`, and `[mtls]` successfully, the process writes `"reloaded signing keys"` (`kid` and `alg`), `"reloaded transport certificate"` (`fingerprint` and `not_after_ms`), `"reloaded administrative token verifier"` (persisting `admin_token_verifier_reloaded`), and `"reloaded mutual TLS trust bundles"` (persisting `mtls_trust_bundles_reloaded`). Any refused reload preserves the previous valid signing key ring, transport certificate, administrative token verifier, or mutual TLS trust bundles and logs a warning.
 
@@ -101,8 +102,8 @@ Configure these four required tables in every deployment to bind the HTTPS liste
 | `policy.par_request_lifetime_seconds` | Integer | `60` | Optional lifetime in seconds for pushed authorization request (`request_uri`) handles (`5` to `600`). |
 | `policy.require_pushed_authorization_requests` | Boolean | `false` | When `true`, requires a pushed `request_uri` for every client on both authorization request methods and advertises `true` in discovery metadata. |
 | `keys.directory` | String | Required | Non-empty path to the directory holding one PEM key file per key identifier. |
-| `keys.active` | String | Required | Key identifier (`1` to `64` characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`). Loads `<directory>/<active>.pem` as unencrypted PKCS#8 P-256, Ed25519, P-384, or RFC 9881 `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`. |
-| `keys.verify_only` | Array of strings | Empty array | Up to 16 staged or retiring key identifiers published in `/oauth2/jwks` and accepted for verification. Must not overlap `keys.active` or contain duplicates; reloaded atomically on `SIGHUP`. |
+| `keys.active` | String | Required | Key identifier (`1` to `64` characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`). Selects the initial signer for an empty store and proposes the signer on `SIGHUP`. The file `<directory>/<active>.pem` contains unencrypted PKCS#8 P-256, Ed25519, P-384, or RFC 9881 `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`. |
+| `keys.verify_only` | Array of strings | Empty array | Up to 16 distinct secondary keys for bootstrap and `SIGHUP`. Omit `keys.active` from the array. PostgreSQL treats the initial secondary keys as staged. |
 | `keys.accept_fixture_key` | Boolean | `false` | Accepts the committed signing fixture thumbprint and waives the file-mode rule for that fixture key alone. |
 | `tls.mode` | String | `"files"` | Closed TLS provisioning mode over `persica-tls`: `"files"` (operator-managed PEM files), `"internal"` (embedded local Root CA and auto-renewing leaves), or `"acme"` (RFC 8555 ACME with `TLS-ALPN-01` and RFC 9773 ARI). Each mode accepts only its own fields. |
 | `tls.certificate` | String | Required in `"files"` | Non-empty path to a PEM certificate chain, ordered leaf certificate first (`mode = "files"` only). |
@@ -280,9 +281,11 @@ The server mints unpredictable byte values through `Entropy`. Core OAuth flows m
 
 ## Signing Key Startup Refusals
 
-The signing key loader opens `<keys.directory>/<kid>.pem` once per configured key (`keys.active` and each entry in `keys.verify_only`). It parses each file as an unencrypted PKCS#8 ECDSA P-256 (`ES256`), `Ed25519`, ECDSA P-384 (`ES384`), or RFC 9881 `ML-DSA` (`ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`, accepting both `seed` and OpenSSL `both` encodings) PEM document. It then checks the open handle file mode and compares the key thumbprint against the committed signing fixture (`4jDhvRcwTVeYWd5Pjua_aIgr9yjSalPtQejD_11TkQM`). Parsing runs before the mode check because the mode waiver applies exclusively to that parsed fixture thumbprint.
+In memory mode, the loader reads `keys.active` and every entry in `keys.verify_only`. With PostgreSQL, the configuration seeds an empty signing ring. Subsequent startups load the active and staged keys from the committed publication, even if the configuration names an older signer. Verification-only keys use public material from PostgreSQL.
 
-Every signing key startup failure writes one diagnostic line to standard error and exits with status `1`:
+The loader reads `<keys.directory>/<kid>.pem` for each required private key. It parses each file as an unencrypted PKCS#8 ECDSA P-256 (`ES256`), `Ed25519`, ECDSA P-384 (`ES384`), or RFC 9881 `ML-DSA` (`ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`, accepting both `seed` and OpenSSL `both` encodings) PEM document. It then checks the open handle file mode and compares the key thumbprint against the committed signing fixture (`4jDhvRcwTVeYWd5Pjua_aIgr9yjSalPtQejD_11TkQM`). Parsing runs before the mode check because the mode waiver applies exclusively to that parsed fixture thumbprint.
+
+Signing key startup failures write a diagnostic to standard error and exit with status `1`.
 
 | Refusal condition | Reported startup message |
 | --- | --- |
@@ -290,6 +293,7 @@ Every signing key startup failure writes one diagnostic line to standard error a
 | The file cannot be read | Names the file and reports the operating system read error. |
 | The mode grants a group or world bit | Names the file, reports the observed octal mode, and gives the `chmod 600` correction. |
 | The platform cannot check the mode | States that the mode cannot be checked, that only the committed fixture key is accepted there, and that `keys.accept_fixture_key` accepts that key. |
+| A local key differs from the committed publication | Names the identifier and requires a fresh identifier for different key material. |
 | The document is malformed | Names the file and states that it is not a valid PKCS#8 PEM document. |
 | The key algorithm is unsupported | Names the file and states that the file holds an unsupported key instead of `P-256`, `Ed25519`, `P-384`, or `ML-DSA`. |
 | The key is the committed fixture with the opt-in unset | Names the file, prints the fixture thumbprint, and names `keys.accept_fixture_key`. |

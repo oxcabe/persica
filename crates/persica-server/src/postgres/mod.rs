@@ -32,18 +32,15 @@ use std::env;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
 
 use carozo::{Acr, Amr, AuthStrength, Issuer, LockoutPolicy, Secret, Timestamp, Unavailable};
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::{StoreConfig, StoreUrlSource};
 use crate::file_mode::{ModeRefusal, PrivateFile, ReadError};
 
-pub use keys::KeySyncError;
+pub use keys::{KeySyncError, PublicationRevisions};
 pub use migrate::{EXPECTED_SCHEMA_VERSION, MigrationReport, migrator};
 
 /// The correction printed when a database URL file grants shared permissions.
@@ -51,9 +48,6 @@ const MODE_CORRECTION: &str = "run chmod 600 on the file";
 
 /// Maximum duration for a live `/readyz` store probe.
 pub const READINESS_PING_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Interval during which readiness probes share the last [`PostgresStore::ping`] result.
-const READINESS_PING_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// Interval between supervised ephemeral-row pruning passes in PostgreSQL mode.
 pub const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
@@ -69,19 +63,6 @@ const MAX_PRUNE_BATCHES_PER_TABLE: usize = 16;
 /// Number of tables pruned by [`PostgresStore::prune_expired`].
 const PRUNE_TABLE_COUNT: usize = 9;
 
-/// Cached outcome of the most recent readiness probe.
-#[derive(Clone, Copy)]
-struct CachedPing {
-    checked_at: Instant,
-    ok: bool,
-}
-
-/// Singleflight readiness probe cache shared across clones of [`PostgresStore`].
-#[derive(Default)]
-struct PingCache {
-    state: AsyncMutex<Option<CachedPing>>,
-}
-
 /// PostgreSQL-backed store holding a bounded connection pool.
 ///
 /// # Security Invariant
@@ -93,8 +74,8 @@ struct PingCache {
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    issuer: Issuer,
     lockout: LockoutPolicy,
-    ping_cache: Arc<PingCache>,
 }
 
 impl fmt::Debug for PostgresStore {
@@ -185,8 +166,8 @@ impl PostgresStore {
         migrate::verify_ready(&pool, issuer).await?;
         Ok(PostgresStore {
             pool,
+            issuer: issuer.clone(),
             lockout,
-            ping_cache: Arc::new(PingCache::default()),
         })
     }
 
@@ -195,8 +176,8 @@ impl PostgresStore {
     pub fn with_lockout(&self, lockout: LockoutPolicy) -> PostgresStore {
         PostgresStore {
             pool: self.pool.clone(),
+            issuer: self.issuer.clone(),
             lockout,
-            ping_cache: Arc::clone(&self.ping_cache),
         }
     }
 
@@ -227,50 +208,6 @@ impl PostgresStore {
     #[must_use]
     pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
-    }
-
-    /// Checks that PostgreSQL accepts a read-write transaction within
-    /// [`READINESS_PING_TIMEOUT`]. Concurrent probes share the result for 500 ms.
-    ///
-    /// # Security Invariant
-    ///
-    /// The probe checks the transaction mode and recovery state without writing
-    /// data. It uses at most one pooled connection and never exposes connection
-    /// strings or database errors to callers.
-    ///
-    /// # Error Conditions
-    ///
-    /// Returns [`Unavailable`] with capability name `store` when PostgreSQL is
-    /// in recovery, the transaction is read-only, or the query fails or times out.
-    pub async fn ping(&self) -> Result<(), Unavailable> {
-        let mut guard = self.ping_cache.state.lock().await;
-        if let Some(cached) = *guard
-            && cached.checked_at.elapsed() < READINESS_PING_CACHE_TTL
-        {
-            return if cached.ok {
-                Ok(())
-            } else {
-                Err(Unavailable::new("store"))
-            };
-        }
-
-        let check = sqlx::query_scalar::<_, bool>(
-            "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean",
-        )
-        .fetch_one(&self.pool);
-        let ok = matches!(
-            tokio::time::timeout(READINESS_PING_TIMEOUT, check).await,
-            Ok(Ok(true))
-        );
-        *guard = Some(CachedPing {
-            checked_at: Instant::now(),
-            ok,
-        });
-        if ok {
-            Ok(())
-        } else {
-            Err(Unavailable::new("store"))
-        }
     }
 
     /// Deletes expired ephemeral rows strictly at or before `now`.

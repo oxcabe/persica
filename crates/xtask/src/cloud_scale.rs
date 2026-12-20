@@ -4,8 +4,7 @@
 //! PostgreSQL 18, `otelcol`, and `prometheus` processes using ephemeral ports
 //! and pure-Rust TLS / HTTP/2 clients (`persica_testkit::wire` and
 //! `persica_testkit::cert`):
-//! 1. Kubernetes base manifest validation under `deploy/kubernetes/base` with
-//!    zero rendered `Secret` objects.
+//! 1. Kubernetes base and managed manifest validation with no rendered Secrets.
 //! 2. Non-loopback cleartext PostgreSQL URL startup refusal without leaking
 //!    credentials.
 //! 3. Ephemeral PostgreSQL 18 over a short local Unix socket + `otelcol` OTLP
@@ -67,7 +66,7 @@ pub async fn run(root: &Path) -> Result<(), String> {
         require_tool(tool)?;
     }
 
-    // 1. Validate Kubernetes base manifests under deploy/kubernetes/base.
+    // 1. Render manifests without a cluster connection.
     verify_k8s_manifests(root)?;
 
     let mut build = Command::new("cargo");
@@ -358,6 +357,19 @@ pub async fn run(root: &Path) -> Result<(), String> {
 
     let mut server =
         PersicaProcess::spawn(&server_bin, &server_cfg, root, &[], DEFAULT_STARTUP_TIMEOUT)?;
+
+    for path in ["healthz", "readyz"] {
+        let mut probe = Command::new(&server_bin);
+        probe
+            .args([
+                "probe",
+                "--url",
+                &format!("{public_url}/{path}"),
+                "--ca-bundle",
+            ])
+            .arg(&ca_cert);
+        run_checked_async(&mut probe, "persica probe").await?;
+    }
 
     let ready = wire::send_async(
         &format!("{public_url}/readyz"),
@@ -983,18 +995,34 @@ email_verified = true
 }
 
 fn verify_k8s_manifests(root: &Path) -> Result<(), String> {
-    let base = root.join("deploy/kubernetes/base");
-    let (rendered, mode) = if has_tool("kubectl") {
+    let deploy = root.join("deploy/kubernetes");
+    let kubectl = has_tool("kubectl");
+    let base = render_manifests(&deploy.join("base"), None, kubectl)?;
+    validate_manifests(&base, false)?;
+    let managed = render_manifests(&deploy.join("managed"), Some(&base), kubectl)?;
+    validate_manifests(&managed, true)?;
+    let mode = if kubectl {
+        "kubectl kustomize"
+    } else {
+        "local resource lists"
+    };
+    println!(
+        "ok: verified Kubernetes base and managed resources with {mode} and no rendered Secrets"
+    );
+    Ok(())
+}
+
+/// Render offline. On hosts without kubectl, inspect only the local resources
+/// listed by these two Kustomizations and reuse the validated base.
+fn render_manifests(directory: &Path, base: Option<&str>, kubectl: bool) -> Result<String, String> {
+    if kubectl {
         let mut cmd = Command::new("kubectl");
         cmd.env("KUBECONFIG", "/dev/null")
             .args(["kustomize"])
-            .arg(&base);
-        (
-            run_checked(&mut cmd, "kubectl kustomize")?,
-            "kubectl kustomize",
-        )
+            .arg(directory);
+        run_checked(&mut cmd, "kubectl kustomize")
     } else {
-        let kust_path = base.join("kustomization.yaml");
+        let kust_path = directory.join("kustomization.yaml");
         let text = fs::read_to_string(&kust_path)
             .map_err(|e| format!("read {}: {e}", kust_path.display()))?;
         let mut resources = Vec::new();
@@ -1023,14 +1051,27 @@ fn verify_k8s_manifests(root: &Path) -> Result<(), String> {
         }
         let mut docs = Vec::new();
         for rel in resources {
-            let path = base.join(&rel);
+            if rel == "../base"
+                && let Some(base) = base
+            {
+                docs.push(base.to_owned());
+                continue;
+            }
+            if rel.contains('/') || !rel.ends_with(".yaml") {
+                return Err(format!("unsupported local Kubernetes resource {rel}"));
+            }
+            let path = directory.join(&rel);
             let doc = fs::read_to_string(&path)
                 .map_err(|e| format!("missing kustomize resource {}: {e}", path.display()))?;
             docs.push(doc);
         }
-        (docs.join("\n---\n"), "kustomization resource validation")
-    };
+        Ok(docs.join("\n---\n"))
+    }
+}
 
+/// Keep optional controllers out of the base and verify the rollout order,
+/// local probes, and credential boundaries in both sets of resources.
+fn validate_manifests(rendered: &str, managed: bool) -> Result<(), String> {
     let mut objects: BTreeSet<(String, String)> = BTreeSet::new();
     let mut kinds: BTreeSet<String> = BTreeSet::new();
     for raw_doc in rendered.split("\n---") {
@@ -1055,6 +1096,9 @@ fn verify_k8s_manifests(root: &Path) -> Result<(), String> {
             }
         }
         if let Some(k) = kind {
+            if matches!(k.as_str(), "Deployment" | "Job") {
+                validate_workload(name.as_deref().unwrap_or_default(), raw_doc)?;
+            }
             kinds.insert(k.clone());
             objects.insert((k, name.unwrap_or_default()));
         }
@@ -1064,6 +1108,8 @@ fn verify_k8s_manifests(root: &Path) -> Result<(), String> {
         ("Deployment", "persica"),
         ("Job", "persica-migrate"),
         ("Job", "persica-reconcile"),
+        ("Service", "persica"),
+        ("Service", "persica-admin"),
     ] {
         if !objects.contains(&(req_kind.to_owned(), req_name.to_owned())) {
             return Err(format!(
@@ -1071,12 +1117,12 @@ fn verify_k8s_manifests(root: &Path) -> Result<(), String> {
             ));
         }
     }
-    for req_kind in [
-        "Certificate",
-        "ServiceMonitor",
-        "PodDisruptionBudget",
-        "NetworkPolicy",
-    ] {
+    for req_kind in ["Certificate", "ServiceMonitor"] {
+        if kinds.contains(req_kind) != managed {
+            return Err(format!("only the managed overlay must include {req_kind}"));
+        }
+    }
+    for req_kind in ["PodDisruptionBudget", "NetworkPolicy"] {
         if !kinds.contains(req_kind) {
             return Err(format!(
                 "missing kind {req_kind} in Kubernetes manifests: {kinds:?}"
@@ -1086,7 +1132,45 @@ fn verify_k8s_manifests(root: &Path) -> Result<(), String> {
     if kinds.contains("Secret") {
         return Err("rendered kustomize base must not contain Secret objects".to_owned());
     }
-    println!("ok: Kubernetes base manifests verified via {mode} with zero rendered Secret objects");
+    Ok(())
+}
+
+fn validate_workload(name: &str, document: &str) -> Result<(), String> {
+    let phase = match name {
+        "persica" => "serve",
+        "persica-migrate" => "migrate",
+        "persica-reconcile" => "reconcile",
+        _ => return Err(format!("unexpected workload {name}")),
+    };
+    if !document.contains(&format!("persica.io/phase: {phase}"))
+        || !document.contains("automountServiceAccountToken: false")
+        || !document.contains("runAsNonRoot: true")
+        || !document.contains("medium: Memory")
+        || !document.contains("stage-credentials")
+        || document.contains("ghcr.io/example/")
+    {
+        return Err(format!(
+            "check the rollout phase, image, and private volumes for {name}"
+        ));
+    }
+    if phase == "reconcile" {
+        if document.contains("database-url") || document.contains("pg-client-tls") {
+            return Err("the reconcile Job must not mount database credentials".to_owned());
+        }
+    } else if !document.contains("restartPolicy: Always")
+        || !document.contains("pg-tls-sidecar")
+        || document.contains("tcpSocket:")
+    {
+        return Err(format!("check the native loopback sidecar for {name}"));
+    }
+    if phase == "serve"
+        && (document.contains("httpGet:")
+            || document.matches("- probe\n").count() != 3
+            || !document.contains("/readyz")
+            || !document.contains("/healthz"))
+    {
+        return Err("configure all three HTTP/2 probes on the server".to_owned());
+    }
     Ok(())
 }
 
