@@ -159,14 +159,14 @@ impl PostgresStore {
     /// # Security Invariant
     ///
     /// This constructor performs no schema DDL and fails closed when any
-    /// migration is missing or when `instance.issuer` differs from `issuer`,
-    /// enforcing one store per trust domain.
+    /// migration is missing, unsuccessful, or inconsistent with the embedded
+    /// history or when the instance binding differs from the configuration.
     ///
     /// # Error Conditions
     ///
     /// Returns [`StoreError`] when the URL source is unreadable or has shared
     /// file permissions, when the URL is invalid, when PostgreSQL cannot be
-    /// reached, when migrations are pending, or when the stored issuer differs.
+    /// reached, or when the migration history or issuer check fails.
     pub async fn connect(
         config: &StoreConfig,
         issuer: &Issuer,
@@ -801,8 +801,7 @@ pub enum StoreError {
         /// Sanitized failure summary.
         message: String,
     },
-    /// One or more embedded migrations are not applied, or the `instance` row
-    /// is missing.
+    /// The database is empty or has a valid but incomplete migration history.
     PendingMigrations {
         /// Number of unapplied embedded migrations.
         pending: usize,
@@ -814,7 +813,7 @@ pub enum StoreError {
         /// The issuer recorded in the `instance` table.
         found: String,
     },
-    /// A verification query failed.
+    /// A database operation or a consistency check failed.
     Database {
         /// Sanitized failure summary.
         message: String,

@@ -181,6 +181,101 @@ fn admin_get(url: &str, cert: &Path) -> Response {
     wire::send(url, Some(cert), &req).expect("admin GET succeeds")
 }
 
+/// Concurrent migrations bind the database exactly once. Both startup and
+/// migration must refuse an inconsistent restore without attempting repairs.
+#[test]
+#[ignore = "requires PERSICA_TEST_DATABASE_URL"]
+fn postgres_checks_the_issuer_and_migration_history_together() {
+    use persica_server::config::Config;
+    use persica_server::postgres::{EXPECTED_SCHEMA_VERSION, PostgresStore, StoreError};
+
+    let db = DatabaseResetGuard::acquire();
+    let config_text =
+        render_postgres_example_config(8080, 8443).replace("PERSICA_DATABASE_URL", DATABASE_ENV);
+    let config = Config::parse(Path::new("postgres.toml"), &config_text).unwrap();
+    let store = config.store().unwrap();
+    let issuer = config.issuer();
+    with_pg_pool(db.url(), |pool| async move {
+        // A failure in a later migration must roll back earlier DDL and
+        // the ledger so a retry starts from an unbound database.
+        sqlx::query("CREATE TABLE principal_totp (placeholder int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            PostgresStore::migrate(store, issuer).await,
+            Err(StoreError::Migrate { .. })
+        ));
+        let rolled_back: bool = sqlx::query_scalar(
+            "SELECT to_regclass('instance') IS NULL AND to_regclass('_sqlx_migrations') IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(rolled_back);
+        sqlx::query("DROP TABLE principal_totp")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (one, two) = tokio::join!(
+            PostgresStore::migrate(store, issuer),
+            PostgresStore::migrate(store, issuer)
+        );
+        let mut counts = [one.unwrap().newly_applied, two.unwrap().newly_applied];
+        counts.sort();
+        assert_eq!(counts, [0, EXPECTED_SCHEMA_VERSION as usize]);
+
+        // Each fixture alters the isolated test database and then restores
+        // the exact ledger or binding before the next case.
+        sqlx::query("CREATE TABLE saved_migrations AS TABLE _sqlx_migrations")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE saved_instance AS TABLE instance")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for change in [
+            "UPDATE instance SET schema_version = schema_version + 1",
+            "UPDATE instance SET schema_version = schema_version - 1",
+            "UPDATE _sqlx_migrations SET success = false WHERE version = 3",
+            "UPDATE _sqlx_migrations SET checksum = 'changed' WHERE version = 1",
+            "DELETE FROM _sqlx_migrations WHERE version = 5",
+            "UPDATE _sqlx_migrations SET version = 999 WHERE version = 12",
+            "DELETE FROM instance",
+        ] {
+            sqlx::query(change).execute(&pool).await.unwrap();
+            let connect = PostgresStore::connect(store, issuer).await;
+            assert!(
+                matches!(connect, Err(StoreError::Database { .. })),
+                "connect accepted {change}"
+            );
+            let migrate = PostgresStore::migrate(store, issuer).await;
+            assert!(
+                matches!(migrate, Err(StoreError::Database { .. })),
+                "migrate accepted {change}"
+            );
+
+            sqlx::raw_sql(
+                "DELETE FROM instance;
+                 INSERT INTO instance TABLE saved_instance;
+                 DELETE FROM _sqlx_migrations;
+                 INSERT INTO _sqlx_migrations TABLE saved_migrations;",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        PostgresStore::connect(store, issuer)
+            .await
+            .unwrap()
+            .close()
+            .await;
+    });
+}
+
 #[test]
 #[ignore = "requires PERSICA_TEST_DATABASE_URL"]
 fn postgres_startup_refusals_and_idempotent_migrate() {
