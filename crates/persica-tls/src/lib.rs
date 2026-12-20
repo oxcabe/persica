@@ -1,8 +1,13 @@
-//! Pure-Rust TLS 1.3 cryptographic provider for `rustls`.
+//! TLS 1.3 provider for the Persica server and its test clients.
 //!
-//! This crate supplies a focused, TLS 1.3-only [`rustls::crypto::CryptoProvider`]
-//! built exclusively on audited RustCrypto and dalek crates with zero C code,
-//! zero assembly, zero `unsafe` code, zero TLS 1.2 suites, and zero QUIC code.
+//! [`provider`] supplies `rustls` with cipher suites, key exchange groups,
+//! signature verification, private key loading, and operating system randomness.
+//! Use [`classical_provider`] in interoperability tests to exercise peers
+//! without hybrid key exchange. Neither provider supports TLS 1.2 or QUIC.
+//!
+//! This crate forbids `unsafe` Rust in its own code. The workspace dependency
+//! checks do not establish that the provider or its dependencies have
+//! undergone an independent audit.
 //!
 //! # Security invariant
 //!
@@ -85,9 +90,8 @@ pub const CLASSICAL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[&X25519, &SECP256R1,
 ///
 /// # Security invariant
 ///
-/// Compiles zero C code, zero assembly, and zero `unsafe` code. Offers TLS 1.3
-/// cipher suites exclusively and prefers RFC 10024 hybrid post-quantum key
-/// exchange whenever the peer advertises support.
+/// Offers only TLS 1.3 cipher suites. [`DEFAULT_KX_GROUPS`] places RFC 10024
+/// hybrid groups ahead of the classical fallback groups.
 #[must_use]
 pub fn provider() -> CryptoProvider {
     CryptoProvider {

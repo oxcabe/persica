@@ -2,7 +2,7 @@
 //!
 //! Centralizes creation of owner-only directories (`0700`) and secret files
 //! (`0600`) so provisioning commands, embedded local PKI, and automated
-//! certificate storage share one audited filesystem boundary.
+//! certificate storage enforce the same file permissions.
 //!
 //! # Security invariant
 //!

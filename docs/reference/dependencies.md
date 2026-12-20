@@ -82,13 +82,11 @@ Upgrading or isolating external differential client tooling outside the primary 
 
 ## Transport Security Provider Policy
 
-The server terminates TLS 1.3 with ALPN `h2` using `rustls` `0.23.46` and the internal workspace crate `persica-tls`, keeping the default build free of C, assembly, and pre-release third-party providers. The following operational rules govern this provider choice:
+The server uses `rustls` with the internal [`persica-tls` provider](../../crates/persica-tls/src/lib.rs). It negotiates HTTP/2 (`h2`) over TLS 1.3. Neither `carozo` nor `carozo-crypto` depends on TLS crates.
 
-1. The internal `persica-tls` crate implements a focused, TLS 1.3-only `rustls::crypto::CryptoProvider` over audited RustCrypto and dalek crates with zero TLS 1.2 suites, zero QUIC code, zero `paste`, and zero `unsafe` code.
-2. Every signing key loaded by `persica-tls` (`P-256`, `P-384`, and `Ed25519`) implements `SigningKey::public_key()` natively so `CertifiedKey::keys_match()` refuses any mismatched certificate and key pair at startup and reload.
-3. Clients that cannot negotiate `h2` never reach an HTTP handler: an ALPN mismatch fails inside `rustls`, and a peer offering no ALPN closes before sending a frame.
+The provider offers no TLS 1.2 or QUIC suites. It derives the public key for each supported private key so that `CertifiedKey::keys_match()` can reject a mismatched certificate at startup or reload. A client that fails to negotiate `h2` cannot reach an HTTP handler.
 
-Neither `carozo` nor `carozo-crypto` depends on TLS crates. If a future deployment requires FIPS 140-3 validated cryptography, replacing the provider with `aws-lc-rs` (which compiles C) remains isolated to one transport module in `persica-server`.
+Each workspace crate forbids `unsafe` Rust in its own source. The dependency gate checks the default server graph for prohibited crates. Neither check establishes the safety or independent audit status of third-party implementations. See the [security policy](../../SECURITY.md) for the status of the project.
 
 ## Rejected Dependency Candidates
 
@@ -135,7 +133,7 @@ The [dependency gate](../../crates/xtask/src/gate_deps.rs) runs these checks in 
 
 The [deny.toml](../../deny.toml) manifest configures `cargo deny --locked check`, invoked alongside `cargo audit` by `cargo xtask release` (and `nix run .#check-release`) before releases:
 
-- **Graph coverage (`[graph]`):** Evaluates `all-features = true` so optional dependencies are audited before release.
+- **Graph coverage.** The `[graph]` setting `all-features = true` includes optional dependencies in the policy checks.
 - **Advisories (`[advisories]`):** Denies yanked crates (`yanked = "deny"`) and ignores the following documented RustSec findings that also appear in `cargo xtask release`:
   - [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) covers `rsa 0.9.10`. The `openidconnect` verification client uses public keys to verify signatures.
   - [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) covers `chrono`, which `openidconnect` and `oauth2` use. The server and protocol core use `jiff`.
