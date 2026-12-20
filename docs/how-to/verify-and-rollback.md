@@ -37,11 +37,12 @@ Run the hermetic Nix flake checks from the repository root to validate Nix forma
 nix flake check
 ```
 
-This command runs all eight hermetic checks defined in [flake.nix](../../flake.nix):
+[flake.nix](../../flake.nix) defines the hermetic checks.
 
 - **`nixfmt`:** Runs `nixfmt --check flake.nix`.
 - **`fmt`:** Runs `cargo fmt --all --check` through Crane.
-- **`clippy`:** Runs workspace `cargo clippy --all-targets -- -D warnings`.
+- **`clippy`** runs workspace `cargo clippy --all-targets -- -D warnings`.
+- **`rustdoc`** builds workspace API documentation with `--no-deps` and treats warnings as errors.
 - **`nextest`:** Runs `cargo nextest` across the workspace with `--profile ci`.
 - **`doctest`:** Runs workspace Rust documentation tests.
 - **`deny`:** Runs offline `cargo deny --locked --offline` for `bans`, `licenses`, and `sources` against [deny.toml](../../deny.toml).
@@ -66,10 +67,11 @@ nix run .#gate
 
 1. `cargo fmt --all --check`
 2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-3. `cargo nextest run --workspace --locked` followed by `cargo test --workspace --doc --locked` (falling back to `cargo test --workspace --locked` when `cargo-nextest` is not installed)
-4. `cargo deny --locked --offline check bans licenses sources` against [deny.toml](../../deny.toml)
-5. `cargo xtask gate-deps` ([crates/xtask/src/gate_deps.rs](../../crates/xtask/src/gate_deps.rs)), which matches `carozo` transitive dependencies against [crates/xtask/core-deps.allow](../../crates/xtask/core-deps.allow), refuses entropy crates in pure crates, scans pure sources for ambient IO or technology names, enforces strictly HTTP/2-only inbound listeners, verifies workspace publishability policy, and rejects C, assembly, or `regex` crates in `persica-server`
-6. `cargo xtask docs` ([crates/xtask/src/docs.rs](../../crates/xtask/src/docs.rs)), which verifies relative links, heading anchors, ADR audience isolation, ADR structure, Red Hat style rules, planning-leak guards, and undercover attribution hygiene
+3. `cargo doc --workspace --no-deps --locked` with warnings as errors
+4. `cargo nextest run --workspace --locked` followed by `cargo test --workspace --doc --locked`. If `cargo-nextest` is unavailable, the gate runs `cargo test --workspace --locked`.
+5. `cargo deny --locked --offline check bans licenses sources` against [deny.toml](../../deny.toml)
+6. `cargo xtask gate-deps` for the [workspace dependency and architecture checks](../reference/dependencies.md#core-dependency-allowlist-gate)
+7. `cargo xtask docs` for links, headings, style, attribution, and Architecture Decision Records
 
 ## Running Runtime Verification Suites
 
@@ -111,14 +113,14 @@ Each `cargo xtask` verification suite validates TLS 1.3 with ALPN `h2` against a
 - **`cargo xtask verify-cloud-scale` (`nix run .#verify-cloud-scale`):** Validates Kubernetes base manifests under `deploy/kubernetes/base` with zero rendered `Secret` objects, confirms startup refusal of non-loopback cleartext PostgreSQL URLs, starts ephemeral PostgreSQL 18, `otelcol`, and `prometheus` instances, and verifies idempotent `persica reconcile` (including `--prune`). It also tests live `SIGHUP` rotation of `admin.token_verifier` with fail-closed rollback, file-mtime and `SIGHUP` TLS certificate rotation, bounded `/assets/override.css` and escaped title branding under strict CSP, live OTLP trace export with W3C `traceparent` propagation, and live Prometheus `/metrics` scraping.
 - **`cargo xtask package` (`nix run .#check-package`):** Verifies the workspace publishability policy (`carozo` and `carozo-crypto` publishable; `persica-tls`, `persica-server`, `persica-testkit`, and `xtask` set to `publish = false`), runs offline `cargo package` for `carozo-crypto` and `carozo`, confirms zero C or assembly crates enter `persica-server`, and builds the packaged release binary (`nix build .#persica` when available, or `cargo build --release` with `--cargo-only`). It then proves live `/healthz`, `/readyz`, HTTP/1.1 refusal, `SIGHUP` TLS certificate rotation, and clean `SIGTERM` shutdown.
 - **`cargo xtask load` (`nix run .#check-load`):** Builds and runs the release-mode `load-test` benchmark against a release `persica` binary in both in-memory and live PostgreSQL 18 modes (pass `--skip-postgres` to run the in-memory baseline alone), verifying latency, throughput, startup, `RateLimiter` contention, audit sink integrity, and memory budgets in [Performance Benchmarks](../reference/benchmarks.md) and [System Architecture](../architecture/architecture.md).
-- **`cargo xtask fuzz` (`nix run .#check-fuzz`):** Runs all 22 deterministic `proptest` parser, cryptographic, hybrid TLS key-exchange, Proto3 wire, gRPC framing and timeout, W3C `traceparent`, static `override.css`, X.509 certificate, and SSRF guard fuzz targets across `persica-testkit` and `persica-server` (default `--cases 2000`).
+- **`cargo xtask fuzz`** (`nix run .#check-fuzz`) runs the property tests and fixed regression cases in both `fuzz_targets` binaries. The `--cases` option sets `PROPTEST_CASES` for property tests. The default is `2000`. The summary counts required target names separately from other tests.
 - **`cargo xtask verify-all` (`nix run .#verify-all`):** Executes `gate`, `verify-postgres`, `verify-interop`, `verify-cloud-scale`, `package`, `load`, and `fuzz` sequentially and prints per-stage wall-clock timing totals.
 
 For local MCP walkthroughs, `cargo xtask serve-cimd --listen <addr> --cert <path> --key <path>` also serves a local TLS 1.3 HTTP/2 Client ID Metadata Document host.
 
 ## Running Release Dependency Checks
 
-Run the release dependency check before cutting a release. This check is separate from per-change gates because it requires network access to the RustSec advisory database.
+Run `cargo xtask release` in addition to `cargo xtask verify-all` before publishing. The release check requires network access to the RustSec advisory database. It runs `gate-deps` before `cargo deny --locked check` and `cargo audit`.
 
 Run the check through `cargo xtask` or the Nix flake application:
 
@@ -138,7 +140,17 @@ cargo install --locked cargo-audit --version 0.22.2
 cargo xtask release
 ```
 
-Pin `cargo-deny` to `0.21.0` because `cargo-deny` 0.22 and later require a Rust compiler newer than Rust 1.94.1. This command runs `cargo deny --locked check` against [deny.toml](../../deny.toml) and `cargo audit` against `Cargo.lock`, ignoring only the two development-only `persica-testkit` advisories (`RUSTSEC-2023-0071` and `RUSTSEC-2026-0543`). See [Workspace Dependency Budget and Policy Reference](../reference/dependencies.md) for the rationale behind each policy entry.
+Use the pinned tools with Rust `1.94.1`. The [release dependency policy](../reference/dependencies.md#release-dependency-policy) describes the two advisory exceptions for verification tools.
+
+## Checking the Publication History
+
+From a full Git checkout, scan the history of the commit that you intend to publish. The command redacts matched values from the report.
+
+```sh
+gitleaks git --log-opts=HEAD --redact=100 .
+```
+
+Review every new finding. The [.gitleaksignore](../../.gitleaksignore) file identifies individual findings by commit, path, rule, and line. A new commit that changes a fixture or example requires a fresh review. Keep production credentials out of examples, tests, and reports.
 
 ## Updating the Internal TLS 1.3 Provider
 

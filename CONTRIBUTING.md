@@ -24,7 +24,7 @@ Run the per-change verification gate from the repository root before marking any
 cargo xtask gate
 ```
 
-On Nix hosts, also run `nix flake check` to verify formatting, lints, tests, offline dependency checks, core purity, and documentation hermetically. See [Verifying Builds, Running Gates, and Rolling Back](docs/how-to/verify-and-rollback.md) for the exact check breakdown and the targeted runtime suites (`verify-all`, `verify-postgres`, `verify-interop`, `verify-cloud-scale`, `package`, `load`, `fuzz`, and `release`).
+On Nix hosts, also run `nix flake check` to verify formatting, lints, API documentation, tests, offline dependency checks, core purity, and documentation hermetically. See [Verifying Builds, Running Gates, and Rolling Back](docs/how-to/verify-and-rollback.md) for the exact check breakdown and the targeted runtime suites (`verify-all`, `verify-postgres`, `verify-interop`, `verify-cloud-scale`, `package`, `load`, `fuzz`, and `release`).
 
 Implement all repository automation and verification checks in `crates/xtask` or native Rust integration tests. Never add shell scripts or embedded Python verification scripts.
 

@@ -20,12 +20,14 @@ homepage = "https://github.com/oxcabe/persica"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"
+unnameable_types = "deny"
+unreachable_pub = "deny"
 
 [workspace.lints.clippy]
 disallowed_methods = "deny"
 
 [workspace.dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 base64 = "0.23.1"
 jiff = { version = "1.0.1", default-features = false, features = ["std"] }

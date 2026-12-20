@@ -144,6 +144,54 @@ pub fn cargo_tree_packages(
     all_features: bool,
     target_all: bool,
 ) -> Result<BTreeSet<String>, String> {
+    let tree = cargo_tree(root, package, edges, all_features, target_all)?;
+    Ok(tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Returns all normal and build dependencies across features and targets.
+/// Preserves each version so that a second copy cannot hide an older one.
+pub(crate) fn release_tree(
+    root: &Path,
+    package: &str,
+) -> Result<BTreeSet<(String, String)>, String> {
+    let tree = cargo_tree(root, package, "normal,build", true, true)?;
+    parse_release_tree(package, &tree)
+}
+
+/// Requires a package name and version on every row, including the root.
+/// Cargo can append paths and duplicate markers after the version.
+fn parse_release_tree(package: &str, tree: &str) -> Result<BTreeSet<(String, String)>, String> {
+    let mut packages = BTreeSet::new();
+    for line in tree.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let version = fields
+            .next()
+            .and_then(|field| field.strip_prefix('v'))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("cargo tree -p {package} omitted the version of {name}"))?;
+        packages.insert((name.to_owned(), version.to_owned()));
+    }
+    if !packages.iter().any(|(name, _)| name == package) {
+        return Err(format!("cargo tree returned no entry for {package}"));
+    }
+    Ok(packages)
+}
+
+/// Reads the locked graph offline with one row per dependency or feature.
+fn cargo_tree(
+    root: &Path,
+    package: &str,
+    edges: &str,
+    all_features: bool,
+    target_all: bool,
+) -> Result<String, String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root).args(["tree", "-p", package]);
     if all_features {
@@ -161,14 +209,36 @@ pub fn cargo_tree_packages(
         cmd.args(["--target", "all"]);
     }
     cmd.args(["--format", "{p}"]);
-    let stdout = run_checked(&mut cmd, &format!("cargo tree -p {package}"))?;
-    let mut names = BTreeSet::new();
-    for line in stdout.lines() {
-        if let Some(first) = line.split_whitespace().next()
-            && !first.is_empty()
-        {
-            names.insert(first.to_owned());
+    run_checked(&mut cmd, &format!("cargo tree -p {package}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_tree_preserves_distinct_versions_and_ignores_path_suffixes() {
+        let tree =
+            "server v0.1.0 (/path with spaces)\nrsa v0.10.0\nrsa v0.9.10 (*)\nrsa v0.10.0 (*)";
+        assert_eq!(
+            parse_release_tree("server", tree).unwrap(),
+            BTreeSet::from([
+                ("server".to_owned(), "0.1.0".to_owned()),
+                ("rsa".to_owned(), "0.10.0".to_owned()),
+                ("rsa".to_owned(), "0.9.10".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn release_tree_rejects_missing_roots_and_versions() {
+        for tree in [
+            "",
+            "rsa v0.10.0",
+            "server v0.1.0\nrsa",
+            "server v0.1.0\nrsa v",
+        ] {
+            assert!(parse_release_tree("server", tree).is_err());
         }
     }
-    Ok(names)
 }

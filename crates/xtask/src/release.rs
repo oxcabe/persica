@@ -1,26 +1,30 @@
 //! Release dependency and advisory audit (`cargo xtask release`).
 //!
-//! Runs full `cargo deny --locked check` against `deny.toml` and `cargo audit`
-//! against the RustSec advisory database with the two explicitly documented
-//! dev-only advisory ignores (`RUSTSEC-2023-0071` and `RUSTSEC-2026-0543`).
+//! Runs `gate-deps` before `cargo deny --locked check` and `cargo audit`.
+//! The unpublished `persica-testkit` crate declares `openidconnect` as a
+//! normal dependency. The client brings `rsa` 0.9 and `chrono` into both
+//! `persica-testkit` and `xtask`.
 //!
 //! # Security Invariant
 //!
-//! Reports both check outcomes before exiting non-zero so a failure in one
-//! audit never hides findings from the other.
+//! Verifies that the two advisory exceptions in `deny.toml` apply only to
+//! verification tools. Reports both audit outcomes even if the first fails.
 
 use std::path::Path;
 use std::process::Command;
 
+use crate::gate_deps;
 use crate::process::{run_checked, run_streaming_async};
 
 /// Executes the release dependency and vulnerability checks against `root`.
 ///
 /// # Errors
 ///
-/// Returns an error string when `cargo-deny` or `cargo-audit` is missing or
-/// reports a policy or advisory violation.
+/// Returns an error string if a dependency check fails or an audit tool is
+/// missing.
 pub async fn run(root: &Path) -> Result<(), String> {
+    gate_deps::run(root)?;
+
     let mut deny_ver = Command::new("cargo");
     deny_ver.current_dir(root).args(["deny", "--version"]);
     if run_checked(&mut deny_ver, "cargo deny --version").is_err() {
@@ -55,9 +59,9 @@ pub async fn run(root: &Path) -> Result<(), String> {
     audit.current_dir(root).args([
         "audit",
         "--ignore",
-        "RUSTSEC-2023-0071",
+        gate_deps::RSA_ADVISORY,
         "--ignore",
-        "RUSTSEC-2026-0543",
+        gate_deps::CHRONO_ADVISORY,
     ]);
     match run_streaming_async(&mut audit, "cargo audit").await {
         Ok(()) => println!("release: cargo audit: ok"),

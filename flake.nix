@@ -307,6 +307,14 @@
             }
           );
 
+          rustdoc = env.craneLib.cargoDoc (
+            env.commonArgs
+            // {
+              inherit (env) cargoArtifacts;
+              RUSTDOCFLAGS = "-D warnings";
+            }
+          );
+
           nextest = env.craneLib.cargoNextest (
             env.commonArgs
             // {
@@ -328,8 +336,8 @@
 
           # cargo-deny 0.21.0 reports false-positive `unused-workspace-dependency`
           # errors when Cargo source replacement (`replace-with`) vendors crates-io.
-          # Keep `unused = "deny"` strict in deny.toml (enforced by `cargo xtask gate`
-          # and CI) and allow only that single false positive under Nix vendoring.
+          # Keep `unused = "deny"` strict in `cargo xtask gate` and allow only
+          # that single false positive under Nix vendoring.
           deny = env.craneLib.cargoDeny {
             inherit (env) pname version cargoVendorDir;
             src = env.denySrc;
@@ -370,7 +378,7 @@
         {
           gate = mkApp pkgs {
             name = "persica-gate";
-            description = "Run fmt, clippy, tests, offline cargo-deny, gate-deps, and docs via cargo xtask gate";
+            description = "Run fmt, clippy, rustdoc, tests, offline cargo-deny, gate-deps, and docs via cargo xtask gate";
             runtimeInputs = [
               rustToolchain
               pkgs.cargo-nextest
@@ -484,7 +492,7 @@
 
           check-fuzz = mkApp pkgs {
             name = "persica-check-fuzz";
-            description = "Run deterministic parser and cryptographic fuzz harnesses across carozo and persica-server";
+            description = "Run parser property tests and regressions in persica-testkit and persica-server";
             runtimeInputs = [ rustToolchain ];
             text = ''
               ${xtaskGuard "persica-check-fuzz"}
@@ -507,7 +515,7 @@
 
           check-release = mkApp pkgs {
             name = "persica-check-release";
-            description = "Run full cargo-deny and cargo-audit release dependency checks";
+            description = "Run gate-deps, cargo-deny, and cargo-audit release checks";
             runtimeInputs = [
               rustToolchain
               pkgs.cargo-deny

@@ -9,12 +9,10 @@
 //!
 //! # Security invariant
 //!
-//! Output encoding lives exclusively at this rendering boundary. Every
-//! caller-supplied string passes through a linear HTML byte scanner
-//! ([`push_html_escaped`]) that escapes `&`, `<`, `>`, `"`, and `'` before
-//! writing to the output buffer. Structured HTML fragments are sealed inside
-//! the private `EscapedHtml` type so no caller outside this module can inject
-//! raw markup into any template slot.
+//! The renderer escapes `&`, `<`, `>`, `"`, and `'` in one pass as it writes
+//! each caller-supplied string to the output buffer. It builds structured
+//! HTML fragments internally so callers cannot insert raw markup into
+//! templates.
 //!
 //! Every HTML response emits one of three compile-time Content Security Policy
 //! constants ([`CONTENT_SECURITY_POLICY`],

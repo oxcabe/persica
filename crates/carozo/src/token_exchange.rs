@@ -197,8 +197,9 @@ fn caller_actor_claim(caps: &TokenCaps<'_>, client: &Client) -> ActorClaim {
 /// verifies external tokens against [`crate::TrustedIssuers`] and
 /// [`crate::ExternalKeyDirectory`], appends the acting workload to a bounded
 /// delegation [`ActorChain`], narrows scope and audience, clamps expiry to
-/// `min(now + effective_ttl, input_exp)`, persists [`GrantKind::TokenExchange`],
-/// and never issues a refresh token or identifier token.
+/// `min(now + effective_ttl, input_exp)`, and stores the grant as
+/// [`crate::GrantKind::TokenExchange`]. The function never issues a refresh
+/// token or identifier token.
 ///
 /// # Faults
 ///

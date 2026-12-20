@@ -4,11 +4,11 @@ This reference catalogs the normative OAuth 2.0, OAuth 2.1, OpenID Connect, JOSE
 
 ## OAuth 2.0 and 2.1 Extensions
 
-The `carozo` protocol core implements OAuth 2.1 and modern OAuth 2.0 security extensions while omitting deprecated grants such as implicit and resource owner password credentials.
+The `carozo` protocol core supports a subset of the OAuth 2.1 draft and selected OAuth 2.0 extensions. Persica omits the implicit and resource owner password credentials grants.
 
 | Specification | Title and canonical link | Status | Persica implementation status |
 | --- | --- | --- | --- |
-| RFC 6749 | [The OAuth 2.0 Authorization Framework](https://www.rfc-editor.org/rfc/rfc6749) | Proposed Standard | Implemented for authorization code, refresh token, and `client_credentials` grants; implicit and password grants omitted |
+| RFC 6749 | [The OAuth 2.0 Authorization Framework](https://www.rfc-editor.org/rfc/rfc6749) | Proposed Standard | Authorization code, refresh token, and `client_credentials` grants. Persica folds scope names to lowercase, which differs from the case-sensitive comparison in section 3.3. |
 | RFC 6750 | [The OAuth 2.0 Authorization Framework: Bearer Token Usage](https://www.rfc-editor.org/rfc/rfc6750) | Proposed Standard | Implemented via `Authorization: Bearer` header and form body on `/oauth2/userinfo`; query-parameter tokens rejected |
 | RFC 7009 | [OAuth 2.0 Token Revocation](https://www.rfc-editor.org/rfc/rfc7009) | Proposed Standard | Implemented at `POST /oauth2/revoke`, revoking the owning grant atomically across access and refresh tokens |
 | RFC 7521 | [Assertion Framework for OAuth 2.0 Client Authentication and Authorization Grants](https://www.rfc-editor.org/rfc/rfc7521) | Proposed Standard | Implemented as the base assertion framework for `private_key_jwt` and `jwt-bearer` flows |
@@ -21,7 +21,7 @@ The `carozo` protocol core implements OAuth 2.1 and modern OAuth 2.0 security ex
 | RFC 8693 | [OAuth 2.0 Token Exchange](https://www.rfc-editor.org/rfc/rfc8693) | Proposed Standard | Implemented for delegation-only exchange with nested `act` chains and Leg 1 ID-JAG issuance |
 | RFC 8705 | [OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens](https://www.rfc-editor.org/rfc/rfc8705) | Proposed Standard | Implemented on dedicated `[mtls]` listener (`tls_client_auth`, `self_signed_tls_client_auth`, `cnf.x5t#S256`, and `mtls_endpoint_aliases`) |
 | RFC 8707 | [Resource Indicators for OAuth 2.0](https://www.rfc-editor.org/rfc/rfc8707) | Proposed Standard | Implemented for single and repeated `resource` audience narrowing across PAR, authorize, and token routes |
-| RFC 9068 | [JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens](https://www.rfc-editor.org/rfc/rfc9068) | Proposed Standard | Implemented (`typ: "at+jwt"` with `iss`, `sub`, `aud`, `exp`, `iat`, `jti`, `client_id`, and `scope`) |
+| RFC 9068 | [JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens](https://www.rfc-editor.org/rfc/rfc9068) | Proposed Standard | Uses `typ: "at+jwt"` and JWT access token claims. The issuer lacks the `RS256` signing support that section 2.1 requires. |
 | RFC 9101 | [The OAuth 2.0 Authorization Framework: JWT-Secured Authorization Request (JAR)](https://www.rfc-editor.org/rfc/rfc9101) | Proposed Standard | Deferred (`request` parameter rejected; see [System Architecture](../architecture/architecture.md#deliberate-scope-boundaries)) |
 | RFC 9126 | [OAuth 2.0 Pushed Authorization Requests](https://www.rfc-editor.org/rfc/rfc9126) | Proposed Standard | Implemented at `POST /oauth2/par` with single-use `request_uri` handles and optional global or per-client enforcement |
 | RFC 9207 | [OAuth 2.0 Authorization Server Issuer Identification](https://www.rfc-editor.org/rfc/rfc9207) | Proposed Standard | Implemented on all authorization redirect responses with `authorization_response_iss_parameter_supported: true` |
@@ -31,13 +31,13 @@ The `carozo` protocol core implements OAuth 2.1 and modern OAuth 2.0 security ex
 | RFC 9700 | [Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700) | Best Current Practice (BCP 240) | Implemented baseline enforcing mandatory PKCE `S256`, exact redirect matching, rotating refresh tokens, and grant restrictions |
 | RFC 9728 | [OAuth 2.0 Protected Resource Metadata](https://www.rfc-editor.org/rfc/rfc9728) | Proposed Standard | Reference specification for protected resources and MCP servers interoperating with Persica |
 | RFC 10070 | [Updating the OAuth 2.0 JWT Client Authentication and Authorization Grant Profiles](https://www.rfc-editor.org/rfc/rfc10070) | Proposed Standard | Implemented with strict issuer-only `aud` and explicit `typ` separation across `private_key_jwt` and `jwt-bearer` |
-| `draft-ietf-oauth-v2-1-17` | [The OAuth 2.1 Authorization Framework](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/17/) | Internet-Draft | Implemented baseline for authorization code with PKCE `S256`, `client_credentials`, and single-use refresh rotation |
+| `draft-ietf-oauth-v2-1-17` | [The OAuth 2.1 Authorization Framework](https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/17/) | Internet-Draft | Restricted [authorization-code profile](conformance-profile.md), `client_credentials`, and single-use refresh token rotation |
 | `draft-ietf-oauth-client-id-metadata-document-03` | [OAuth Client ID Metadata Document](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/03/) | Internet-Draft | Implemented as opt-in `[cimd]` resolver with SSRF-pinned fetches, host trust modes, and policy ceilings |
-| `draft-ietf-oauth-identity-assertion-authz-grant-06` | [Identity Assertion Authorization Grant](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/06/) | Internet-Draft | Implemented for Leg 1 ID-JAG issuance and Leg 2 `oauth-id-jag+jwt` exchange with single-use `jti` replay protection |
+| `draft-ietf-oauth-identity-assertion-authz-grant-06` | [Identity Assertion Authorization Grant](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/06/) | Internet-Draft | Supports ID-JAG issuance and exchange with single-use `jti` values. Leg 1 also accepts local access tokens, which section 4.3.3 excludes as identity assertions. |
 
 ## OpenID Connect Specifications
 
-Persica implements the OpenID Connect Basic OP profile, discovery metadata, and RP-Initiated Logout while keeping iframe-based logout and dynamic registration outside the supported surface.
+Persica supports a [restricted OpenID Connect profile](conformance-profile.md), discovery metadata, and RP-Initiated Logout. Clients must start authorization with `GET`. The provider omits initial form POST requests, iframe-based logout, and dynamic registration.
 
 | Specification | Title and canonical link | Status | Persica implementation status |
 | --- | --- | --- | --- |

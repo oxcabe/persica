@@ -10,7 +10,7 @@ The Cargo workspace enforces strict one-way dependencies across six crates:
 - **`crates/carozo-crypto`:** Pure-Rust signing, verification, digest, and password primitives with zero entropy dependencies
 - **`crates/persica-tls`:** Pure-Rust TLS 1.3 `CryptoProvider` with RFC 10024 hybrid post-quantum key exchange
 - **`crates/persica-server`:** Deployable server binary (`persica`), CLI, configuration loader, HTTP/2 and gRPC adapters, storage adapters, and minimal end-user SSO and consent HTML views
-- **`crates/persica-testkit`:** Shared async port conformance suites, adversarial corpus, deterministic parser fuzzers, and verification suites
+- **`crates/persica-testkit`:** Shared async port conformance suites, adversarial corpus, parser property tests, and verification suites
 - **`crates/xtask`:** Pure-Rust workspace automation, verification gates, and runtime evidence runner (`cargo xtask`)
 
 Administration is strictly headless (REST, gRPC, declarative `persica reconcile`, CLI, and future IaC providers). Never design, scaffold, or propose an admin web dashboard. The only browser-facing UI is the minimal end-user authentication and consent surface.
@@ -60,7 +60,7 @@ Run the per-change gate before reporting any change as complete:
 cargo xtask gate
 ```
 
-This command runs `cargo fmt --all --check`, workspace Clippy with `-D warnings`, `cargo nextest run --workspace --locked` plus doc tests, offline `cargo deny` against [deny.toml](deny.toml), `cargo xtask gate-deps`, and `cargo xtask docs`. On Nix hosts, also run `nix flake check` to verify `nixfmt`, `fmt`, `clippy`, `nextest`, `doctest`, offline `deny`, `gate-deps`, and `docs` hermetically.
+This command runs `cargo fmt --all --check`, workspace Clippy and Rustdoc with warnings as errors, `cargo nextest run --workspace --locked` plus doc tests, offline `cargo deny` against [deny.toml](deny.toml), `cargo xtask gate-deps`, and `cargo xtask docs`. On Nix hosts, also run `nix flake check` to verify `nixfmt`, `fmt`, `clippy`, `rustdoc`, `nextest`, `doctest`, offline `deny`, `gate-deps`, and `docs` hermetically.
 
 When a change affects runtime behavior, protocol flows, packaging, persistence, or operations, run the full or targeted Rust verification suites:
 

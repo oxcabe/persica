@@ -1,14 +1,14 @@
 //! Per-change verification gate (`cargo xtask gate`).
 //!
-//! Runs formatting, Clippy, workspace unit and integration tests (preferring
-//! `cargo-nextest` plus doc tests when installed), offline `cargo-deny`,
-//! dependency purity checks, and living documentation checks in fail-fast
-//! order.
+//! Runs formatting, Clippy, rustdoc, workspace tests, offline `cargo-deny`,
+//! dependency checks, and living documentation checks. The gate runs doc
+//! tests separately when it uses `cargo-nextest`.
 //!
 //! # Security Invariant
 //!
-//! Every Cargo invocation passes `--locked` and runs offline without querying
-//! external registries or advisory databases.
+//! Cargo keeps the lockfile fixed during builds, tests, and dependency checks.
+//! Clippy and rustdoc treat warnings as errors. The dependency policy checks
+//! run offline.
 
 use std::path::Path;
 use std::process::Command;
@@ -37,6 +37,14 @@ pub async fn run(root: &Path) -> Result<(), String> {
         "warnings",
     ]);
     run_streaming_async(&mut clippy, "cargo clippy").await?;
+
+    let mut rustdoc = Command::new("cargo");
+    rustdoc
+        .current_dir(root)
+        // Cargo gives the encoded options precedence over RUSTDOCFLAGS.
+        .env("CARGO_ENCODED_RUSTDOCFLAGS", "-Dwarnings")
+        .args(["doc", "--workspace", "--no-deps", "--locked"]);
+    run_streaming_async(&mut rustdoc, "cargo doc --workspace --no-deps --locked").await?;
 
     if has_tool("cargo-nextest") {
         let mut nextest = Command::new("cargo");
@@ -73,6 +81,8 @@ pub async fn run(root: &Path) -> Result<(), String> {
     gate_deps::run(root)?;
     docs::run(root)?;
 
-    println!("gate: ok: formatting, clippy, tests, cargo-deny, gate-deps, and docs passed");
+    println!(
+        "gate: ok: formatting, Clippy, rustdoc, tests, cargo-deny, gate-deps, and docs passed"
+    );
     Ok(())
 }

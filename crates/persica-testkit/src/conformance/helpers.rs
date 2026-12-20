@@ -17,7 +17,7 @@ pub(super) const ROUNDS: u32 = 32;
 /// The number of concurrent callers in one session or grant contention round.
 pub(super) const CALLERS: usize = 6;
 
-/// The maximum attempt limit that [`attempt_limiter`] drives concurrently.
+/// The highest attempt limit that [`super::attempt_limiter()`] accepts.
 pub(super) const MAX_LIMIT: u32 = 64;
 
 /// The client identifier used by session and grant conformance fixtures.

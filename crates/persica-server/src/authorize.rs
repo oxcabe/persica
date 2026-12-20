@@ -167,11 +167,11 @@ pub async fn serve_request(
 /// # Security invariant
 ///
 /// Rejects any non-empty query string with `400 Bad Request` so parked handles
-/// never traverse browser URLs, logs, or `Referer` headers. Delegates session
-/// liveness, `AwaitingConsent` step verification, and principal ownership
-/// checks to [`carozo::inspect_consent`] without consuming the parked handle,
-/// persists the returned [`carozo::AuditTrail`], and renders the prompt through
-/// the shared [`render_consent_page`] helper.
+/// never traverse browser URLs, logs, or `Referer` headers.
+/// [`carozo::inspect_consent`] checks session liveness, the `AwaitingConsent`
+/// step, and principal ownership without consuming the parked handle.
+/// The handler sends the [`carozo::AuditTrail`] to the sink before rendering
+/// the prompt and setting the correlator cookie.
 pub async fn serve_consent_page(
     endpoint: &EndpointConfig,
     adapters: &Adapters,

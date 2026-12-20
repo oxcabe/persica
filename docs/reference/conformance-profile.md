@@ -1,10 +1,11 @@
 # OpenID Connect Conformance Profile and Traceability Matrix
 
-This reference specifies the local OpenID Connect conformance profile enforced by the workspace release gate. It maps every applicable upstream OpenID Foundation test module identifier to its automated Rust check in `persica-testkit` and `persica-server`, and lists excluded profile options with their architectural rationale.
+Persica supports a restricted OAuth and OpenID Connect authorization-code profile. The matrix maps protocol behaviors to local Rust tests. These tests do not establish [OpenID Foundation certification](https://openid.net/certification/connect_op_testing/).
 
 ## Adopted Profile and Execution Cadence
 
-- **Profile:** OpenID Connect **Basic OP** (`response_type=code`, static client registration, `private_key_jwt` with RFC 10070 issuer-only `aud`, `client_secret_basic`, public clients with mandatory PKCE `S256`, and `ES256`, `Ed25519`, `ES384`, and `ML-DSA` signing). The profile adds **RP-Initiated Logout 1.0**, **Pushed Authorization Requests (RFC 9126)**, **Demonstrating Proof of Possession (RFC 9449)**, **`client_credentials` (RFC 6749 section 4.4)**, and **RFC 9700 / RFC 9207** security controls.
+- **Authorization requests.** Clients start a browser flow with `GET /oauth2/authorize`, `response_type=code`, and PKCE `S256`. `POST /oauth2/authorize` continues an existing sign-in or consent interaction. Clients can push authorization parameters to `/oauth2/par` first.
+- **Client authentication and signing.** The profile includes `private_key_jwt` with an issuer-only `aud` and `client_secret_basic`. Persica signs ID tokens with `ES256`, `Ed25519`, `ES384`, or `ML-DSA`. See [Excluded Profile Capabilities](#excluded-profile-capabilities) for interoperability limits.
 - **Companion workload and agent verification suites:** Run `cargo nextest run -p persica-server --test e2e_workloads --locked` to verify RFC 8705 mutual TLS, RFC 8693 token exchange, RFC 8707 resource indicators, and RFC 7523 `jwt-bearer` federation. Run `cargo nextest run -p persica-server --test e2e_mcp_agents --locked` to verify Client ID Metadata Documents (CIMD), two-leg ID-JAG, RFC 9396 Rich Authorization Requests (RAR), and RFC 9470 step-up authentication.
 - **Reproducible local commands:**
 
@@ -17,9 +18,9 @@ cargo xtask verify-all
 
 ## Traceability Matrix for Applicable Modules
 
-Every module below executes over real TLS 1.3 with ALPN `h2` against a live `persica` binary using `crates/persica-testkit/src/suites/conformance.rs`, companion protocol suites in `crates/persica-testkit/src/suites/`, and differential `openidconnect 4.1.0` verification driven by `crates/persica-server/tests/e2e_protocols.rs` and `crates/persica-server/tests/e2e_services_dpop.rs`:
+The local suites exercise a running `persica` server over TLS 1.3 and HTTP/2. [Protocol tests](../../crates/persica-server/tests/e2e_protocols.rs) and [service tests](../../crates/persica-server/tests/e2e_services_dpop.rs) use the [shared suites](../../crates/persica-testkit/src/suites/). Selected checks use the independent `openidconnect` client.
 
-| OpenID Foundation test module ID | Specification requirement | Local verification status |
+| Scenario identifier | Behavior under test | Local verification status |
 | --- | --- | --- |
 | `oidcc-discovery-endpoint-verification` | Discovery document serves every required RFC 8414, RFC 9126, RFC 9449, and OIDC Discovery 1.0 member matching `issuer` | Automated (`suites::conformance` and `suites::metadata`) |
 | `oidcc-jwks-endpoint` | `/oauth2/jwks` serves valid RFC 7517 public signing keys without private members | Automated (`suites::conformance` and `suites::interop`) |
@@ -30,7 +31,7 @@ Every module below executes over real TLS 1.3 with ALPN `h2` against a live `per
 | `oidcc-prompt-none-not-logged-in` | `prompt=none` without active session returns `login_required`, `state`, and `iss` | Automated (`suites::conformance`) |
 | `oidcc-prompt-none-logged-in` | `prompt=none` with active session returns `consent_required` rather than bypassing explicit consent | Automated (`suites::conformance`) |
 | `oidcc-prompt-login` | `prompt=login` forces fresh authentication even when a live session cookie is present | Automated (`suites::conformance`) |
-| `oidcc-max-age-0` | `max_age=0` forces fresh authentication and emits `auth_time` in the ID token | Automated (`suites::conformance` and `suites::oidc`) |
+| `oidcc-max-age-0` | `max_age=0` presents a fresh sign-in form even with a live session | Automated (`suites::conformance` and `suites::oidc`) |
 | `oidcc-ensure-request-with-unknown-parameter-succeeds` | Unrecognized authorization query parameters are ignored per OIDC Core section 3.1.2.1 | Automated (`suites::conformance`) |
 | `oidcc-server` | Authorization code flow issues ES256 ID token validated by independent `openidconnect 4.1.0` (`iss`, `sub`, `aud`, `exp`, `nonce`, `auth_time`, `at_hash`) | Automated (`suites::conformance` and `suites::oidc`) |
 | `oidcc-userinfo-get` | `GET /oauth2/userinfo` with Bearer header returns matching `sub` and scope-filtered claims | Automated (`suites::conformance`) |
@@ -57,13 +58,13 @@ Every module below executes over real TLS 1.3 with ALPN `h2` against a live `per
 
 ## Excluded Profile Capabilities
 
-The following upstream OpenID Foundation test plans and modules sit deliberately outside this profile:
+Clients that depend on these capabilities require a different configuration or a different provider.
 
 | Excluded capability or OIDF module | Architectural rationale |
 | --- | --- |
-| `RS256` default ID token signing (`oidcc-idtoken-rs256`) | Deferred in the pure-Rust default build. First-party token signing uses `ES256`, `Ed25519`, `ES384`, and `ML-DSA`; external `RS256` and `PS256` support stays isolated strictly to verify-only federated assertions, and opt-in `legacy-rsa` signing remains deferred (see [Deliberate Scope Boundaries](../architecture/architecture.md#deliberate-scope-boundaries)). |
-| Implicit and Hybrid OP profiles (`id_token`, `code id_token`, `code token`, `code id_token token`) | Prohibited by RFC 9700 and the OAuth 2.1 baseline; Persica serves `response_type=code` with mandatory PKCE `S256` only. |
+| `RS256` ID token signing (`oidcc-idtoken-rs256`) | Persica verifies external RSA signatures but does not sign ID tokens with `RS256`. This restriction excludes full Basic OP support under [OpenID Connect Core section 15.1](https://openid.net/specs/openid-connect-core-1_0.html#ServerMTI). |
+| Implicit and Hybrid OP profiles (`id_token`, `code id_token`, `code token`, `code id_token token`) | Persica supports only `response_type=code`. [RFC 9700 section 2.1.2](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.2) discusses the risks of returning access tokens in the authorization response. |
 | Dynamic Client Registration (`Dynamic OP`) | Omitted by design; operators provision clients statically through TOML, declaratively through `persica reconcile`, through the isolated `[admin]` API, or dynamically through opt-in Client ID Metadata Documents. |
-| `client_secret_post` and `client_secret_jwt` | Confidential and workload clients authenticate with `private_key_jwt`, `tls_client_auth`, `self_signed_tls_client_auth`, secretless `federated_jwt`, or `client_secret_basic`; `client_secret_post` stays rejected. |
+| `client_secret_post` and `client_secret_jwt` | Clients with a shared secret use `client_secret_basic`. Persica rejects secrets in the form body, which differs from [OAuth 2.1 draft 17 section 2.4.1](https://www.ietf.org/archive/id/draft-ietf-oauth-v2-1-17.html#section-2.4.1). |
 | JAR `request` objects (RFC 9101) and JWE encryption | JAR request objects and JWE remain deferred (see [Deliberate Scope Boundaries](../architecture/architecture.md#deliberate-scope-boundaries)). RFC 8705 mutual TLS runs on the dedicated `[mtls]` listener and passes automated verification in `e2e_workloads` (`suites::workloads`) under `cargo xtask gate`. |
 | Front-channel and back-channel logout and Session Management iframe | RP-Initiated Logout 1.0 is implemented. Back-Channel Logout 1.0 remains deferred (see [Deliberate Scope Boundaries](../architecture/architecture.md#deliberate-scope-boundaries)), while third-party cookie iframes remain omitted per [Specifications Reference](specifications.md). |

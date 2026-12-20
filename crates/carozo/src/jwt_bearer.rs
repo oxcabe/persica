@@ -4,7 +4,7 @@
 //! Workloads present a short-lived signed JWT from a registered
 //! [`TrustedIssuer`] (such as Kubernetes ServiceAccount OIDC tokens or CI/CD
 //! workload identity tokens) and exchange it for a first-party RFC 9068
-//! `at+jwt` access token bound to a registered [`Client`].
+//! `at+jwt` access token bound to a registered [`crate::Client`].
 //!
 //! # Security invariant
 //!
@@ -316,8 +316,9 @@ pub(crate) async fn commit_external_assertion_replay(
 /// enforces post-authentication quotas only after cryptographic identity
 /// verification, intersects scopes without `openid`, enforces RFC 8707
 /// `resource` narrowing, applies mutually exclusive DPoP or mutual TLS sender
-/// binding, signs the access token before persisting [`GrantKind::JwtBearer`],
-/// and never issues a refresh token or identifier token.
+/// binding, and signs the access token before storing the grant as
+/// [`crate::GrantKind::JwtBearer`]. The function never issues a refresh token
+/// or identifier token.
 ///
 /// # Faults
 ///

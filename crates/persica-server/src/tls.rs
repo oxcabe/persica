@@ -132,8 +132,7 @@ pub struct Tls {
 }
 
 impl Tls {
-    /// Builds a [`Tls`] handle starting in [`TlsState::PendingBootstrap`] for
-    /// initial ACME issuance.
+    /// Builds a [`Tls`] handle without a certificate for initial ACME issuance.
     ///
     /// Non-challenge handshakes fail closed inside `rustls` until the ACME
     /// manager installs the first validated certificate via

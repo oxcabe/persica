@@ -1,11 +1,7 @@
-//! Deterministic stable-Rust fuzz harnesses for every untrusted parser and
-//! verification entry point in `carozo`.
+//! Property tests and fixed regression cases for `carozo` parsers and verifiers.
 //!
-//! Runs automatically inside `cargo test --workspace --locked` (default 256
-//! cases per target) and under deep sweeps via `cargo xtask fuzz`
-//! (`PROPTEST_CASES=2000+`), guaranteeing termination, panic-freedom, and
-//! security invariants on arbitrary and seed-mutated byte streams without
-//! requiring a nightly compiler.
+//! The workspace test suite runs these checks on stable Rust. The
+//! `cargo xtask fuzz` command sets `PROPTEST_CASES` for the property tests.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;

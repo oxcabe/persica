@@ -1,5 +1,4 @@
-//! Deterministic stable-Rust fuzz harnesses for every untrusted parser and
-//! router surface in `persica-server`.
+//! Property tests for parsers and routing in `persica-server`.
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;

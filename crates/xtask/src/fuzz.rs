@@ -1,8 +1,7 @@
-//! Deterministic parser fuzzing sweep (`cargo xtask fuzz [--cases 2000]`).
+//! Parser property tests and regression cases (`cargo xtask fuzz [--cases 2000]`).
 //!
-//! Runs all twenty-two named `proptest` parser fuzz targets across
-//! `persica-testkit` and `persica-server` and verifies that every expected
-//! target remains registered.
+//! Runs both test binaries and checks that every required target remains
+//! registered. Each binary can also contain ordinary regression tests.
 //!
 //! # Security Invariant
 //!
@@ -43,7 +42,7 @@ const SERVER_TARGETS: &[&str] = &[
     "fuzz_outbound_ip_ssrf_guard_denies_all_non_global",
 ];
 
-/// Runs deterministic parser fuzzing across all 22 named targets.
+/// Runs the full suites and checks the required target lists.
 ///
 /// # Errors
 ///
@@ -122,17 +121,9 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
         }
     }
 
-    let tk_count = tk_list
-        .lines()
-        .filter(|line| line.trim().ends_with(": test"))
-        .count();
-    let srv_count = srv_list
-        .lines()
-        .filter(|line| line.trim().ends_with(": test"))
-        .count();
-    let total = tk_count + srv_count;
+    let required = TESTKIT_TARGETS.len() + SERVER_TARGETS.len();
     println!(
-        "fuzz: ok: all {total} deterministic parser fuzz targets passed ({cases} cases per target)"
+        "fuzz: ok: both suites passed with PROPTEST_CASES={cases}. Verified {required} required targets."
     );
     Ok(())
 }

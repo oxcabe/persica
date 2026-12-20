@@ -1,10 +1,10 @@
 # carozo-crypto Cryptographic Primitives
 
-`carozo-crypto` provides the pure-Rust cryptographic primitives used by [`carozo`](https://github.com/oxcabe/persica) for JOSE, OAuth 2.1, and OpenID Connect. Use this crate directly for pure-Rust JOSE signing, Argon2id, and TOTP primitives with caller-supplied entropy; use `carozo` or deploy `persica` for complete OAuth 2.1 and OpenID Connect flows.
+`carozo-crypto` provides pure-Rust JOSE signing, Argon2id, and TOTP primitives with caller-supplied entropy. Use [`carozo`](https://github.com/oxcabe/persica/tree/main/crates/carozo) to embed the protocol state machines or deploy `persica` for browser and service sign-in.
 
 ## Architecture Guarantees
 
-- Zero `unsafe` code (`#![forbid(unsafe_code)]`), zero C dependencies, and zero assembly in the default build.
+- The crate forbids `unsafe` code. Its default build uses Rust dependencies without C or assembly crates.
 - Zero ambient IO, clock, or OS entropy access: signing and hashing operations accept explicit keys, salts, and randomness from callers.
 - Automatic secret zeroization on drop (`zeroize`) and constant-time equality checks (`subtle`).
 

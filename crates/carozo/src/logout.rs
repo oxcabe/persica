@@ -27,13 +27,11 @@ use crate::port::Recognized;
 use crate::principal::PrincipalId;
 use crate::redirect::Redirect;
 use crate::session::ClientState;
+use crate::token::CLIENT_ID_FIELD;
 use crate::wire::Form;
 
 /// Wire parameter naming the previously issued ID token hint.
 pub const ID_TOKEN_HINT_FIELD: &str = "id_token_hint";
-
-/// Wire parameter naming the relying party client identifier.
-pub const CLIENT_ID_FIELD: &str = "client_id";
 
 /// Wire parameter naming the post-logout redirect destination.
 pub const POST_LOGOUT_REDIRECT_URI_FIELD: &str = "post_logout_redirect_uri";

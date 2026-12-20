@@ -10,23 +10,17 @@
 all-features = true
 
 [advisories]
-# A yanked crate has no supported version, so the check refuses one.
+# A lockfile can retain yanked versions. Replace them before release.
 yanked = "deny"
 # Each entry below records one finding that the locked graph triggers and that a
 # release cannot avoid without a change outside this file. The reason states the
 # path from a workspace member to the crate and the condition that removes the
 # entry.
 ignore = [
-    # openidconnect 4.1.0 declares rsa 0.9.2 unconditionally, so no feature of
-    # the development client removes it, and Cargo.lock resolves 0.9.10. The
-    # client is a development dependency of persica-testkit, which is unpublished,
-    # so no release target links rsa 0.9. The verification path builds an
-    # RsaPublicKey, so no private key exists for the timing attack to recover.
-    { id = "RUSTSEC-2023-0071", reason = "reaches the graph only through openidconnect, a development dependency of the unpublished persica-testkit, and the client verifies signatures with a public key" },
-    # chrono arrives through oauth2 5.0.0 and openidconnect 4.1.0, both
-    # development dependencies of the unpublished persica-testkit. jiff is the
-    # workspace clock crate, so no release target links chrono.
-    { id = "RUSTSEC-2026-0543", reason = "reaches the graph only through oauth2 and openidconnect, development dependencies of the unpublished persica-testkit" },
+    # xtask and persica-testkit use openidconnect for interoperability checks.
+    # Remove each exception when that client drops the affected dependency.
+    { id = "RUSTSEC-2023-0071", reason = "only the verification tools use rsa 0.9 through openidconnect, and the client verifies signatures with public keys" },
+    { id = "RUSTSEC-2026-0543", reason = "only the verification tools use chrono through openidconnect and oauth2" },
 ]
 
 [licenses]
@@ -102,7 +96,7 @@ skip = [
     { crate = "sha2@0.10.9", reason = "openidconnect 4.1.0 and oauth2 5.0.0 declare sha2 0.10, and the workspace declares 0.11" },
     { crate = "signature@2.2.0", reason = "rsa 0.9.10 declares signature 2, and the 0.10 line uses 3" },
     { crate = "spki@0.7.3", reason = "pkcs1 0.7.5 and pkcs8 0.10.2 reach it through rsa 0.9.10, and the 0.8 line serves p256" },
-    { crate = "syn@2.0.119", reason = "tracing-attributes 0.1.31 declares syn 2, and serde_derive 1.0.229 and displaydoc 0.2.7 declare syn 3" },
+    { crate = "syn@2.0.119", reason = "tracing-attributes 0.1.31 declares syn 2, and serde_derive 1.0.230 and displaydoc 0.2.7 declare syn 3" },
     { crate = "thiserror@1.0.69", reason = "openidconnect 4.1.0 and oauth2 5.0.0 declare thiserror 1, and the workspace declares 2" },
     { crate = "thiserror-impl@1.0.69", reason = "thiserror 1.0.69 reaches it through openidconnect 4.1.0, and thiserror 2.0.21 uses 2" },
 ]

@@ -3,8 +3,9 @@
 //! # Security invariant
 //!
 //! Runs strictly after [`AdminControl::authorize`] and framing validation
-//! succeed. Every handler maps [`AdminError`] and [`ProtoError`] values into
-//! closed [`RpcError`] status codes without echoing caller input.
+//! succeed. Every handler maps [`AdminError`] and
+//! [`crate::proto_wire::ProtoError`] values to closed [`RpcError`] status codes
+//! without echoing caller input.
 
 use carozo::{
     AuditEventKind, AuditQuery, ClientId, DEFAULT_AUDIT_QUERY_LIMIT, DEFAULT_LIST_LIMIT, KeyId,

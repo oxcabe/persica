@@ -118,6 +118,15 @@ impl OwnerContact {
     /// Returns [`OwnerContactError`] when the value is empty, exceeds
     /// [`MAX_OWNER_CONTACT_BYTES`], or carries any byte outside printable
     /// ASCII (`0x20..=0x7E`).
+    ///
+    /// ```
+    /// use carozo::{OwnerContact, OwnerContactError};
+    ///
+    /// assert_eq!(
+    ///     OwnerContact::parse("ops\n"),
+    ///     Err(OwnerContactError::ForbiddenCharacter),
+    /// );
+    /// ```
     pub fn parse(value: &str) -> Result<OwnerContact, OwnerContactError> {
         if value.is_empty() {
             return Err(OwnerContactError::Empty);
@@ -152,7 +161,11 @@ impl FromStr for OwnerContact {
     }
 }
 
-/// Reason that an [`OwnerContact`] value was refused.
+/// The reason [`OwnerContact::parse`] rejects a contact.
+///
+/// # Security invariant
+///
+/// The error identifies the failed check without retaining the contact.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Error)]
 pub enum OwnerContactError {
     /// The owner contact string is empty.
@@ -299,6 +312,15 @@ impl WorkloadGovernance {
     /// Returns [`WorkloadGovernanceError`] when `tokens_per_minute` lies
     /// outside `1..=60_000` or when `max_token_lifetime` is shorter than 1
     /// second.
+    ///
+    /// ```
+    /// use carozo::{WorkloadGovernance, WorkloadGovernanceError};
+    ///
+    /// assert_eq!(
+    ///     WorkloadGovernance::new(None, Some(0)),
+    ///     Err(WorkloadGovernanceError::TokensPerMinuteOutOfRange),
+    /// );
+    /// ```
     pub const fn new(
         max_token_lifetime: Option<Lifetime>,
         tokens_per_minute: Option<u32>,
@@ -332,7 +354,11 @@ impl WorkloadGovernance {
     }
 }
 
-/// Reason that a [`WorkloadGovernance`] policy was refused.
+/// The reason [`WorkloadGovernance::new`] rejects a policy.
+///
+/// # Security invariant
+///
+/// The error identifies the invalid limit without retaining its value.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Error)]
 pub enum WorkloadGovernanceError {
     /// `tokens_per_minute` is zero or exceeds [`MAX_WORKLOAD_TOKENS_PER_MINUTE`].
