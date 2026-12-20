@@ -48,6 +48,8 @@ use crate::scan;
 use crate::url::Url;
 use crate::wire::{self, Request, Response};
 
+mod resource;
+
 const PUBLIC_CLIENT: &str = "sample-app";
 const PUBLIC_REDIRECT: &str = "http://127.0.0.1:5173/callback";
 const CONF_CLIENT: &str = "sample-confidential";
@@ -889,6 +891,8 @@ fn run_single_inner(report: &mut Report, cfg: &SingleConfig<'_>) -> Result<(), S
             && es_verified.cnf_jkt().map(|j| j.as_str()) == Some(jkt_es.as_str()),
         "ES256 client_credentials DPoP token verification failed",
     )?;
+
+    resource::check(report, &parsed_issuer, &server_keys, &es_cc_token, &dpop_es)?;
 
     // 3. Ed25519 private_key_jwt + Ed25519 DPoP using proactively rotated nonce.
     let ed_ok_proof = sign_ed25519_dpop(

@@ -160,6 +160,7 @@
           opentelemetry-collector
           openssl
           curl
+          jq
           grpcurl
           nodejs
           kubectl
