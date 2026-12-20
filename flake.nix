@@ -160,6 +160,7 @@
           opentelemetry-collector
           openssl
           curl
+          jq
           grpcurl
           nodejs
           kubectl
@@ -266,12 +267,33 @@
           mbxShellHook = ''
             export PATH="${mbxPackage}/libexec/mbx:$PATH"
           '';
-        in
-        {
           default = pkgs.mkShell {
             packages = [ rustToolchain ] ++ commonTools pkgs;
             shellHook = mbxShellHook;
           };
+        in
+        {
+          inherit default;
+
+          browser =
+            let
+              # Only the unmodified Mozilla build has the macOS passkey entitlement.
+              # Limit the exception for its distribution terms to this shell.
+              macFirefox =
+                (import nixpkgs {
+                  inherit (pkgs.stdenv.hostPlatform) system;
+                  config.allowUnfreePredicate = pkg: pkg.pname == "firefox-bin-unwrapped";
+                }).firefox-bin-unwrapped;
+            in
+            pkgs.mkShell {
+              inputsFrom = [ default ];
+              packages = [ pkgs.nss.tools ];
+              PERSICA_FIREFOX =
+                if pkgs.stdenv.hostPlatform.isDarwin then
+                  "${macFirefox}/Applications/Firefox.app/Contents/MacOS/firefox"
+                else
+                  "${pkgs.firefox}/bin/firefox";
+            };
 
           ide = pkgs.mkShell {
             packages = [ rustToolchainIde ] ++ commonTools pkgs;

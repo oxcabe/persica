@@ -1,13 +1,9 @@
-# Persica Architecture Documentation
+# Persica Architecture
 
-These architecture documents explain how Persica and `carozo` are structured, why key boundaries exist, what threats the system defends against, and which durable decisions shaped the workspace.
+Persica separates protocol decisions from the code that handles network traffic and stored state. Start with the question that brought you here.
 
-## Recommended Reading Order
-
-Read these documents in sequence for a complete architectural review, or jump directly to the topic you are auditing:
-
-1. [System Architecture](architecture.md): Review ranked quality goals, architectural constraints, system context, deliberate scope boundaries, building blocks, runtime flows, and deployment topology.
-2. [Domain Model](domain-model.md): Study bounded contexts, ubiquitous domain vocabulary, aggregate lifecycles and invariants, wire-to-domain boundaries, and the security audit catalog.
-3. [Ports and Adapters](ports-and-adapters.md): Review port existence tests, interface rules, narrow capability contexts, driven port contracts, and automated core purity enforcement.
-4. [Threat Model](threat-model.md): Examine trust boundaries, protected assets, adversary profiles, implemented cryptographic and runtime controls, and residual risks.
-5. [Architecture Decision Records](../adr/README.md): Browse the immutable, sequentially numbered log of durable architectural decisions and rejected alternatives.
+- [How does a request cross the system?](architecture.md) Follow the main components and see what changes when several replicas serve one issuer.
+- [What does a decision mean?](domain-model.md) Distinguish principals, clients, and token subjects. Follow their lifecycles and the audit events they produce.
+- [Where does an adapter belong?](ports-and-adapters.md) See how the protocol core asks for time, storage, and other capabilities.
+- [Which risks remain?](threat-model.md) Review trust boundaries, controls, and their limits.
+- [Why did the design take this shape?](../adr/README.md) Read the decisions and the alternatives each one considered.

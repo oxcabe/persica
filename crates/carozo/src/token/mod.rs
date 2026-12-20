@@ -1,22 +1,12 @@
-//! The token endpoint: authorization-code exchange, refresh-token rotation,
-//! and the access and refresh tokens they mint.
+//! Process token requests for interactive clients and workloads.
 //!
-//! This module serves both `grant_type=authorization_code` (RFC 6749 section
-//! 4.1.3 and RFC 7636 section 4.6) and `grant_type=refresh_token` (RFC 6749
-//! section 6 and RFC 9700 section 4.14.2).
+//! # Security Invariant
 //!
-//! # Security invariant
-//!
-//! Every request authenticates its calling client before touching any grant:
-//! confidential clients must present valid HTTP `Authorization: Basic`
-//! credentials verified in constant time, and public clients identify
-//! themselves with `client_id`. Replaying a consumed authorization code or a
-//! rotated refresh token revokes the entire owning grant atomically. Every
-//! issued access token carries a freshly minted per-token `jti` recorded as a
-//! domain-separated [`TokenHash`] inside the grant store. On
-//! `authorization_code` exchanges, the access token and any identifier token
-//! are signed before `Grants::issue` commits so a transient signer outage
-//! leaves issuance uncommitted.
+//! Check the client and the requested grant before issuing tokens. When a
+//! client replays a consumed authorization code or rotated refresh token,
+//! revoke the owning grant. Sign access and ID tokens for an authorization
+//! code before committing issuance. Store token identifiers as
+//! domain-separated [`TokenHash`] values.
 
 use core::fmt;
 
@@ -426,15 +416,14 @@ impl TokenResponse {
     }
 }
 
-/// Closed outcome of a `/oauth2/token` exchange or issuance request.
+/// The value inside [`crate::Outcome::Granted`] for a token request.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// Carries the server-issued `DPoP-Nonce` directly inside
-/// [`TokenOutcome::UseDpopNonce`] so HTTP adapters return the exact challenge
-/// nonce without minting a second nonce independently, and carries the exact
-/// `Retry-After` lifetime inside [`TokenOutcome::RateLimited`] when a
-/// per-client issuance quota is exceeded.
+/// Only [`TokenOutcome::Issued`] contains a token response. For
+/// [`TokenOutcome::UseDpopNonce`], send the returned nonce with the
+/// `use_dpop_nonce` error. For [`TokenOutcome::RateLimited`], tell the
+/// client how long to wait before retrying.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenOutcome {
     /// Tokens were issued and persisted atomically.
@@ -481,36 +470,47 @@ impl TokenOutcome {
     }
 }
 
-/// Processes one `/oauth2/token` request for `authorization_code`,
-/// `refresh_token`, or `client_credentials` with RFC 9449 DPoP proof
-/// verification, `DPoP-Nonce` rotation, and sender binding.
+/// Processes a token request and returns a decision for the calling client.
 ///
-/// # Security invariant
+/// This entry point handles authorization codes, refresh tokens, client
+/// credentials, token exchange, and JWT bearer grants. Emit the trail before
+/// matching the [`crate::Outcome`]. For a granted value, match [`TokenOutcome`]
+/// to distinguish issuance from a challenge or a retry delay.
 ///
-/// Authenticates the calling client before consulting or mutating grants. Every
-/// authorization code redeems once, every refresh token rotates atomically
-/// through a single-use compare-and-swap, and replaying either a consumed code
-/// or a rotated refresh token revokes the entire owning grant. Verifies any
-/// presented `DPoP` proof before redeeming codes or rotating refresh tokens so
-/// a `use_dpop_nonce` challenge never burns live grants. Enforces client
-/// `dpop_bound_access_tokens`, authorization-code `dpop_jkt` binding, and
-/// public-client refresh-token key binding while enabling confidential clients
-/// to rotate DPoP keys on refresh.
+/// # Security Invariant
 ///
-/// # Faults
+/// Verify sender binding before redeeming a code or rotating a refresh token.
+/// A nonce challenge leaves the grant available. A replay of a consumed code
+/// or rotated refresh token revokes the owning grant. Only
+/// [`TokenOutcome::Issued`] carries tokens.
 ///
-/// Returns [`Fault::Unavailable`] with the capability name `grants`,
-/// `replay_store`, `client_lookup`, `entropy`, or `signer` when the
-/// corresponding capability cannot be reached, and [`Fault::Invariant`] when a
-/// lifetime, freshly minted token digest, or claim leaves the representable
-/// range.
+/// # Error Conditions
 ///
-/// # Examples
+/// Returns [`Fault::Unavailable`] if a required capability fails, including
+/// the signer, grant store, or quota limiter. Returns [`Fault::Invariant`] if
+/// an internal constraint fails, such as a token expiry outside the
+/// representable range.
 ///
-/// A body that carries an unknown code for a registered public client is
-/// denied with `invalid_grant`.
+/// # Reject an Unknown Code
+///
+/// A registered public client submits a code that the grant store does not
+/// recognize. The caller receives a protocol denial. For all response paths,
+/// see the [Persica token handler](https://github.com/oxcabe/persica/blob/main/crates/persica-server/src/token.rs).
 ///
 /// ```
+/// use carozo::{Decision, ErrorCode, Fault, TokenCaps, exchange};
+///
+/// async fn check_unknown_code(caps: &TokenCaps<'_>) -> Result<(), Fault> {
+///     let body = concat!(
+///         "grant_type=authorization_code&client_id=sample-app",
+///         "&code=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+///     );
+///     let Decision { outcome, audit } = exchange(caps, None, None, body).await?;
+///     assert!(audit.is_empty());
+///     let code = outcome.denial().map(|error| error.code());
+///     assert_eq!(code, Some(ErrorCode::InvalidGrant));
+///     Ok(())
+/// }
 /// # use carozo::{
 /// #     ActiveSigningKey, Algorithm, Audience, CimdRejectionReason, Client, ClientId,
 /// #     ClientIdentifier, ClientLookup, ClientMetadataResolution, ClientMetadataResolver,
@@ -519,8 +519,8 @@ impl TokenOutcome {
 /// #     IssuedTokens, Issuer, KeyDirectory, KeyFetchMode, KeyId, Lifetime, Policy, PolicyLifetimes,
 /// #     PortFuture, PublicKeySet, QuotaLimiter, QuotaOutcome, RandomSource, Redemption,
 /// #     RegisteredRedirects, ReplayJtiHash, ReplayJtiKind, ReplayOutcome, ReplayStore, Rotation,
-/// #     RotationRequest, Scope, Signature, Signer, SigningInput, Timestamp, TokenCaps, TokenHash,
-/// #     TokenLookup, TrustedIssuer, TrustedIssuerId, TrustedIssuers, Unavailable, exchange,
+/// #     RotationRequest, Scope, Signature, Signer, SigningInput, Timestamp, TokenHash,
+/// #     TokenLookup, TrustedIssuer, TrustedIssuerId, TrustedIssuers, Unavailable,
 /// # };
 /// # struct OneClient(Client);
 /// # impl ClientLookup for OneClient {
@@ -625,67 +625,52 @@ impl TokenOutcome {
 /// #         Ok(())
 /// #     }
 /// # }
-/// # fn block_on<F: core::future::Future>(future: F) -> F::Output {
-/// #     let mut future = core::pin::pin!(future);
-/// #     let waker = core::task::Waker::noop();
-/// #     let mut context = core::task::Context::from_waker(waker);
-/// #     loop {
-/// #         if let core::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
-/// #             return output;
-/// #         }
-/// #     }
-/// # }
-/// let issuer = Issuer::parse("https://issuer.example").unwrap();
-/// let key = ActiveSigningKey::new(KeyId::parse("2026-11-signing").unwrap(), Algorithm::Es256);
-/// let policy = Policy::new(PolicyLifetimes {
-///     access_token: Lifetime::from_millis(900_000),
-///     refresh_token: Lifetime::from_millis(86_400_000),
-///     authorization_code: Lifetime::from_millis(600_000),
-///     identifier_token: Lifetime::from_millis(300_000),
-///     parked_request: Lifetime::from_millis(450_000),
-///     session: Lifetime::from_millis(3_600_000),
-/// });
-/// let client = Client::new(
-///     ClientId::parse("sample-app").unwrap(),
-///     RegisteredRedirects::new(ClientType::Web, &["https://client.example/cb"]).unwrap(),
-///     Scope::parse("example:read").unwrap(),
-///     Audience::parse(&["https://api.example.test"]).unwrap(),
-/// );
-/// let clients = OneClient(client);
-/// let grants = NoGrants;
-/// let signer = NoSigner;
-/// let source = ZeroSource;
-/// let entropy = Entropy::new(&source);
-/// let nonce_key = DpopNonceKey::from_bytes([0x42_u8; 32]);
-/// let caps = TokenCaps {
-///     now: Timestamp::from_millis(1_700_000_000_000),
-///     policy: &policy,
-///     issuer: &issuer,
-///     clients: &clients,
-///     client_metadata: &clients,
-///     grants: &grants,
-///     replay: &grants,
-///     signer: &signer,
-///     key: &key,
-///     federation: FederationCaps {
-///         keys: &grants,
-///         trusted_issuers: &grants,
-///         external_keys: &grants,
-///     },
-///     quota: &grants,
-///     entropy,
-///     dpop_nonce_key: &nonce_key,
-///     dpop_origin: None,
-///     presented_cert: None,
-/// };
-/// let body = "grant_type=authorization_code&code=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
-///             &client_id=sample-app";
-/// let decision =
-///     block_on(exchange(&caps, None, None, body)).expect("the fixture answers");
-/// assert_eq!(
-///     decision.outcome.denial().map(|error| error.code().as_str()),
-///     Some("invalid_grant")
-/// );
+/// # let issuer = Issuer::parse("https://issuer.example").unwrap();
+/// # let key = ActiveSigningKey::new(KeyId::parse("2026-11-signing").unwrap(), Algorithm::Es256);
+/// # let policy = Policy::new(PolicyLifetimes {
+/// #     access_token: Lifetime::from_millis(900_000),
+/// #     refresh_token: Lifetime::from_millis(86_400_000),
+/// #     authorization_code: Lifetime::from_millis(600_000),
+/// #     identifier_token: Lifetime::from_millis(300_000),
+/// #     parked_request: Lifetime::from_millis(450_000),
+/// #     session: Lifetime::from_millis(3_600_000),
+/// # });
+/// # let client = Client::new(
+/// #     ClientId::parse("sample-app").unwrap(),
+/// #     RegisteredRedirects::new(ClientType::Web, &["https://client.example/cb"]).unwrap(),
+/// #     Scope::parse("example:read").unwrap(),
+/// #     Audience::parse(&["https://api.example.test"]).unwrap(),
+/// # );
+/// # let clients = OneClient(client);
+/// # let grants = NoGrants;
+/// # let signer = NoSigner;
+/// # let source = ZeroSource;
+/// # let entropy = Entropy::new(&source);
+/// # let nonce_key = DpopNonceKey::from_bytes([0x42_u8; 32]);
+/// # let caps = TokenCaps {
+/// #     now: Timestamp::from_millis(1_700_000_000_000),
+/// #     policy: &policy,
+/// #     issuer: &issuer,
+/// #     clients: &clients,
+/// #     client_metadata: &clients,
+/// #     grants: &grants,
+/// #     replay: &grants,
+/// #     signer: &signer,
+/// #     key: &key,
+/// #     federation: FederationCaps {
+/// #         keys: &grants,
+/// #         trusted_issuers: &grants,
+/// #         external_keys: &grants,
+/// #     },
+/// #     quota: &grants,
+/// #     entropy,
+/// #     dpop_nonce_key: &nonce_key,
+/// #     dpop_origin: None,
+/// #     presented_cert: None,
+/// # };
+/// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// # let test = check_unknown_code(&caps);
+/// # assert_eq!(std::pin::pin!(test).poll(&mut cx), std::task::Poll::Ready(Ok(())));
 /// ```
 pub async fn exchange(
     caps: &TokenCaps<'_>,

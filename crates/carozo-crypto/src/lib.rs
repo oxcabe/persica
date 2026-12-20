@@ -1,47 +1,48 @@
-//! Pure key material, signing, verification, hashing, and password hashing.
-//! This is the only crate inside the pure protocol core boundary that names a
-//! cryptographic library.
+//! Sign and verify messages, hash passwords, and verify one-time codes in Rust.
+//! Your application supplies the keys, time, salts, and any required randomness.
+//! The crate performs no I/O and reads no clock or entropy source.
 //!
-//! # Purity invariant
+//! # Sign and Verify a Message
 //!
-//! This crate performs no input and no output. It reaches no clock, no file
-//! system, no socket, and no entropy source, and it carries no runtime. Key
-//! material arrives as a value from the caller, so the choice of storage
-//! belongs to the adapter.
-//!
-//! The crate enables `clippy::disallowed_methods` with the list in
-//! `clippy.toml`, so a call that reaches ambient authority fails the build.
-//!
-//! # Public Surface
-//!
-//! [`Es256SigningKey`] imports a private key, signs a byte string, and exports
-//! the key as a zeroizing [`PemDocument`]. [`Es256PublicKey`] verifies a
-//! signature and computes the RFC 7638 thumbprint. [`sha256`] returns the
-//! digest that the PKCE S256 derivation and the hashing at rest use.
-//! [`hash_password`] mints an Argon2id verifier, and [`verify_password`]
-//! returns a [`PasswordVerdict`] for one. [`RsaVerifyingKey`] provides
-//! verify-only `RS256` and `PS256` signature verification for external keys.
-//! [`CryptoError`] and [`RsaKeyError`] name why this crate refuses an
-//! operation, and neither type renders key material.
-//!
-//! No type from the underlying cryptographic library appears in the public
-//! surface, so a caller uses this crate without knowing which library
-//! implements it.
-//!
-//! # Worked Example
+//! This example uses a fixed P-256 private key as a test fixture. For an
+//! application key, import an unencrypted PKCS#8 document with
+//! [`Es256SigningKey::from_pkcs8_pem`] or [`Es256SigningKey::from_pkcs8_der`].
 //!
 //! ```
-//! use carozo_crypto::Es256SigningKey;
+//! use carozo_crypto::{CryptoError, Es256SigningKey};
 //!
-//! # fn main() -> Result<(), carozo_crypto::CryptoError> {
-//! let key = Es256SigningKey::from_scalar([1_u8; 32])?;
-//! let public = key.public_key();
-//! let signature = key.sign(b"the signing input");
-//! assert!(public.verify(b"the signing input", &signature));
-//! # Ok(())
-//! # }
+//! fn main() -> Result<(), CryptoError> {
+//!     let key = Es256SigningKey::from_scalar([1_u8; 32])?;
+//!     let public = key.public_key();
+//!     let message = b"example message";
+//!     let signature = key.sign(message);
+//!
+//!     assert!(public.verify(message, &signature));
+//!     assert!(!public.verify(b"changed message", &signature));
+//!     Ok(())
+//! }
 //! ```
+//!
+//! [`Es256PublicKey::verify`] checks the exact bytes with the supplied public
+//! key. Your application chooses which keys to trust and validates any token
+//! claims separately. Protect the original key buffer even after import.
+//! An exported [`PemDocument`] contains plaintext and erases its buffer on drop.
+//!
+//! # Choose an Operation
+//!
+//! - Sign with [`Es256SigningKey`], [`Es384SigningKey`], [`Ed25519SigningKey`],
+//!   or [`MlDsaSigningKey`]. Supply fresh randomness to [`MlDsaSigningKey::sign_hedged`].
+//! - Verify external `RS256` or `PS256` signatures with [`RsaVerifyingKey`].
+//!   The crate has no RSA signing API.
+//! - Create a verifier with [`hash_password`] and a fresh random salt per
+//!   credential. Check it with [`verify_password`] and handle [`PasswordVerdict`].
+//! - Verify a time-based one-time password with [`verify_totp_6`]. Record
+//!   each accepted time step to prevent reuse.
+//!
+//! Key imports report [`CryptoError`] or [`RsaKeyError`]. Both types omit
+//! the rejected key material.
 
+#![cfg_attr(doctest, doc = include_str!("../README.md"))]
 #![forbid(unsafe_code)]
 
 mod digest;

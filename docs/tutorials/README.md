@@ -1,16 +1,8 @@
-# Persica Learning Tutorials
+# Local Tutorials
 
-These tutorials walk first-time users through concrete, repeatable local exercises from start to finish. All four walkthroughs use committed development fixtures so you can inspect live protocol traffic without provisioning external infrastructure.
+Choose one exercise. Each starts its own server and discards its in-memory state when you stop it.
 
-## Recommended Learning Progression
+- [Sign in to a local application](first-sign-in.md) with a demo account. Approve access and see the identity that the application verifies in Firefox.
+- [Inspect a local issuer](local-quickstart.md) from two terminals. Check readiness and find the endpoints and public key a client uses.
 
-Follow these exercises in order to build familiarity from basic server startup through interactive browser sign-in and agent authorization:
-
-1. [Local Server Quickstart](local-quickstart.md): Start `persica` with the sample in-memory configuration, check `/healthz` and `/readyz`, and fetch discovery metadata and the JSON Web Key Set over TLS 1.3 HTTP/2.
-2. [Sample Browser Client](../../examples/browser-client/README.md): Run a zero-dependency browser application to complete an OpenID Connect PKCE `S256` login, enroll a WebAuthn passkey, and verify the signed ID token locally.
-3. [Sample MCP Protected Resource Server](../../examples/mcp-resource-server/README.md): Start a local Model Context Protocol protected resource server that publishes RFC 9728 metadata, verifies `at+jwt` signatures and DPoP proofs, validates `authorization_details`, and issues step-up challenges.
-4. [Sample MCP Agent Client](../../examples/mcp-agent-client/README.md): Drive an end-to-end agent client across discovery, Client ID Metadata Documents (CIMD), Pushed Authorization Requests (PAR), Rich Authorization Requests (RAR), DPoP, step-up authentication, and two-leg ID-JAG federation.
-
-## Next Steps After Local Walkthroughs
-
-When you are ready to move beyond development fixtures, browse the operational guides in [How-To Guides Index](../how-to/README.md) or return to the [Documentation Hub](../README.md).
+Both exercises use port `8080`. Stop one server before you start the other. To use your own application, [register a web client](../how-to/connect-a-web-app.md).

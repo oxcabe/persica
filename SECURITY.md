@@ -1,51 +1,39 @@
 # Security Policy
 
-Persica and Carozo are pre-1.0 software and have not yet undergone an independent third-party cryptographic or security audit. Review the [Threat Model](docs/architecture/threat-model.md) and evaluate security controls against your operational requirements before deploying Persica in production.
+**Use Persica 0.1.0 for evaluation only.** Do not use it in production. Persica and the Carozo libraries have not undergone an independent security or cryptographic audit. Persica has no OpenID certification.
 
-## Supported Versions
-
-Security fixes target the active `0.1.x` release line and the `main` branch.
-
-| Version | Supported |
-| --- | --- |
-| `0.1.x` / `main` | Yes |
-| Older commits and branches | No |
-
-## Security Scope
-
-Vulnerability reports cover both the deployable Persica server stack and the publishable pure-Rust protocol and cryptographic crates:
-
-- **`persica` server and transport stack:** `persica-server`, `persica-tls`, the `persica` CLI, and declarative `persica reconcile`.
-- **Publishable pure-Rust crates:** `carozo` and `carozo-crypto`, including protocol state machines, JOSE codecs, signature verification, constant-time comparisons, and password verification.
-- **Deployment security boundaries:** TLS 1.3 and mutual TLS enforcement, SPIFFE trust-domain isolation, SSRF pinning on outbound JWKS and CIMD fetches, administrative listener isolation, and PostgreSQL transport guards.
-
-The following items fall outside the security boundary of this project:
-
-- Committed development keys, certificates, and password verifiers under `fixtures/tls/`, `fixtures/keys/`, `fixtures/credentials/`, and `config/example.toml`.
-- Deployments that waive built-in protections through `store.allow_insecure_tcp = true`, fixture-key opt-ins, or counter entropy.
-- Compromise of the host operating system, root account, container runtime, or external PostgreSQL host.
-- Downstream misconfiguration, including unsafe client redirect URIs, leaked administrative bearer tokens, or world-readable secret files.
+The [threat model](docs/architecture/threat-model.md) describes the trust assumptions and residual risks. The [protocol profile](docs/reference/conformance-profile.md) distinguishes local test coverage from certification.
 
 ## Reporting a Vulnerability
 
-Report suspected security vulnerabilities exclusively through [GitHub Private Vulnerability Reporting](https://github.com/oxcabe/persica/security/advisories/new). Do not open public GitHub issues, pull requests, or public discussions for undisclosed security vulnerabilities.
+Use [GitHub private vulnerability reporting](https://github.com/oxcabe/persica/security/advisories/new) for this repository. Do not disclose a suspected vulnerability in a public issue, pull request, or discussion.
 
-Include the following information in your report to help maintainers reproduce and triage the issue:
+Include enough information for maintainers to reproduce the issue with test data.
 
-- Affected crate, binary subcommand, endpoint, or configuration surface.
-- Exact release version or Git commit hash and Rust toolchain version.
-- Minimal reproduction steps, request payloads, or test cases.
-- Impact summary describing the violated security invariant and required attacker capabilities.
+- Identify the affected crate, command, endpoint, or configuration.
+- Give the release or Git commit and the Rust toolchain version.
+- Describe the minimum steps, sample requests, or test case.
+- Explain the impact and the access that someone needs to trigger it.
+
+Remove real tokens, credentials, private keys, and personal data from the report.
+
+## Supported Versions
+
+Security fixes target `main`. Support for the `0.1.x` release line starts with the first published release. Older commits and branches do not receive separate fixes.
+
+## Security Scope
+
+Reports can cover the `persica` server and CLI, the TLS provider, and the `carozo` and `carozo-crypto` libraries. The scope includes the boundaries between listeners, workload identity checks, outbound requests, administrative access, and PostgreSQL transport controls.
+
+The following conditions fall outside the scope of this policy.
+
+- Public development keys, certificates, and password verifiers in the example configurations and fixtures
+- Deployments that opt into fixture keys, counter entropy, or insecure database transport
+- Compromise of the host operating system, root account, container runtime, or external database host
+- Downstream configuration mistakes such as leaked administrative tokens, unsafe redirect URIs, or world-readable secret files
 
 ## Disclosure Timeline and Remediation
 
-Maintainers follow a coordinated disclosure schedule for verified vulnerability reports:
+Maintainers acknowledge a report within 48 hours and assess severity within 5 business days. For confirmed vulnerabilities, the target for a patch is 14 to 30 days, depending on complexity. The coordinated disclosure period lasts up to 90 days. The reporter and maintainers can agree to disclose earlier after a patched release ships.
 
-- **Initial acknowledgment:** Within 48 hours of submission.
-- **Triage and severity assessment:** Within 5 business days.
-- **Patch target:** Within 14 to 30 days depending on protocol or cryptographic complexity.
-- **Coordinated disclosure ceiling:** Up to 90 days from initial report, or earlier by mutual agreement after a patched release ships.
-
-For published Rust crates on `crates.io` (`carozo` and `carozo-crypto`), maintainers remediate confirmed vulnerabilities by releasing patched versions and publishing GitHub Security Advisories (GHSA). Maintainers avoid disruptive crate yanks unless active exploitation or silent cryptographic failure warrants yanking an affected release.
-
-Consult the [Threat Model](docs/architecture/threat-model.md) for documented assets, adversary profiles, trust boundaries, and known security assumptions.
+For published Rust crates, maintainers release patched versions and publish GitHub Security Advisories. Maintainers reserve crate yanks for cases such as active exploitation or silent cryptographic failure.

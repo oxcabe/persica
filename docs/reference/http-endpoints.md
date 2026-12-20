@@ -48,7 +48,7 @@ Every listener enforces the following cross-route transport and request rules:
 
 ## Discovery Metadata Endpoints
 
-Clients fetch authorization server metadata from either well-known path before interacting with the server. Both paths serve identical bytes rendered and cached once at startup.
+OpenID Connect and OAuth clients use different paths to discover the issuer. Both paths return the same metadata for the current publication.
 
 ```sh
 curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
@@ -57,13 +57,20 @@ curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
   https://127.0.0.1:8080/.well-known/openid-configuration
 ```
 
-Both commands return HTTP `200` with `content-type: application/json` and this JSON body under [config/example.toml](../../config/example.toml):
+Both requests return HTTP `200` and `content-type: application/json`. With [the local example](../../config/example.toml), the response includes these fields.
 
 ```json
-{"issuer":"https://127.0.0.1:8080","authorization_endpoint":"https://127.0.0.1:8080/oauth2/authorize","pushed_authorization_request_endpoint":"https://127.0.0.1:8080/oauth2/par","token_endpoint":"https://127.0.0.1:8080/oauth2/token","revocation_endpoint":"https://127.0.0.1:8080/oauth2/revoke","introspection_endpoint":"https://127.0.0.1:8080/oauth2/introspect","userinfo_endpoint":"https://127.0.0.1:8080/oauth2/userinfo","end_session_endpoint":"https://127.0.0.1:8080/oauth2/session/end","jwks_uri":"https://127.0.0.1:8080/oauth2/jwks","response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token","client_credentials","urn:ietf:params:oauth:grant-type:token-exchange","urn:ietf:params:oauth:grant-type:jwt-bearer"],"token_endpoint_auth_methods_supported":["none","client_secret_basic","private_key_jwt"],"token_endpoint_auth_signing_alg_values_supported":["ES256","Ed25519","ES384","ML-DSA-44","ML-DSA-65","ML-DSA-87"],"revocation_endpoint_auth_methods_supported":["none","client_secret_basic","private_key_jwt"],"revocation_endpoint_auth_signing_alg_values_supported":["ES256","Ed25519","ES384","ML-DSA-44","ML-DSA-65","ML-DSA-87"],"introspection_endpoint_auth_methods_supported":["client_secret_basic","private_key_jwt"],"introspection_endpoint_auth_signing_alg_values_supported":["ES256","Ed25519","ES384","ML-DSA-44","ML-DSA-65","ML-DSA-87"],"code_challenge_methods_supported":["S256"],"dpop_signing_alg_values_supported":["ES256","Ed25519","ES384","ML-DSA-44","ML-DSA-65","ML-DSA-87"],"scopes_supported":["email","example:read","openid","profile"],"claims_supported":["sub","name","preferred_username","email","email_verified","auth_time","nonce","acr","amr"],"acr_values_supported":["urn:carozo:acr:1","urn:carozo:acr:2"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["ES256"],"authorization_response_iss_parameter_supported":true,"require_pushed_authorization_requests":false}
+{
+  "issuer": "https://127.0.0.1:8080",
+  "authorization_endpoint": "https://127.0.0.1:8080/oauth2/authorize",
+  "token_endpoint": "https://127.0.0.1:8080/oauth2/token",
+  "jwks_uri": "https://127.0.0.1:8080/oauth2/jwks",
+  "id_token_signing_alg_values_supported": ["ES256"],
+  "code_challenge_methods_supported": ["S256"]
+}
 ```
 
-Discovery metadata adapts automatically to optional deployment features and key reloads:
+The full response depends on the configuration, registered clients, and published signing keys.
 
 - **Issuer and paths:** The `issuer` member reproduces `server.issuer` byte for byte, and each endpoint URL appends its fixed path to that root issuer.
 - **Mutual TLS aliases:** When `[mtls]` is configured, discovery sets `"tls_client_certificate_bound_access_tokens":true` and appends `"tls_client_auth"` and `"self_signed_tls_client_auth"` to `token_endpoint_auth_methods_supported`, `revocation_endpoint_auth_methods_supported`, and `introspection_endpoint_auth_methods_supported`.

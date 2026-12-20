@@ -153,19 +153,16 @@ impl ConsentRedirect {
     }
 }
 
-/// What the consent endpoint returns.
+/// The redirect for an approval or a refusal after [`decide`].
 ///
-/// One variant carries the approved redirect and the other carries the denied
-/// redirect as an [`AuthorizationError`] with `access_denied`. A refusal of the
-/// submitted form is a protocol denial on the outcome channel, so it never
-/// reaches this type.
+/// [`crate::Outcome::Granted`] can contain [`ConsentOutcome::Denied`]. This
+/// variant directs the browser back to the client with an error. For
+/// [`crate::Outcome::Denied`], show a local error without redirecting.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// Only the approved variant carries a code, so a caller cannot turn a denial
-/// into an approval and cannot read one variant as the other. Neither variant
-/// carries received text beyond the validated client state, so a rendering layer
-/// cannot reflect a submitted value into the `Location` header.
+/// Only [`ConsentOutcome::Redirect`] carries an authorization code. Use the
+/// validated destination and state from the returned value.
 ///
 /// ```compile_fail,E0308
 /// # use carozo::{AuthorizationError, ConsentOutcome, ConsentRedirect};
@@ -181,7 +178,8 @@ impl ConsentRedirect {
 pub enum ConsentOutcome {
     /// The person approved, and the browser returns to the client with a code.
     Redirect(ConsentRedirect),
-    /// The person denied, and the browser returns to the client with an error.
+    /// Redirect with an error. The principal declined or the request no
+    /// longer meets the client policy.
     Denied(AuthorizationError),
 }
 
@@ -214,53 +212,48 @@ impl ConsentOutcome {
         }
     }
 
-    /// Reports whether the person approved.
+    /// Reports whether the redirect carries an authorization code.
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The predicate reads the variant and never a field, so a caller selects
-    /// the rendering path before it consumes the outcome.
+    /// An error redirect returns `false`, including when the principal
+    /// approved a request that no longer meets the client policy.
     #[must_use]
     pub const fn is_redirect(&self) -> bool {
         matches!(self, ConsentOutcome::Redirect(_))
     }
 
-    /// Reports whether the person denied.
+    /// Reports whether the redirect carries an authorization error.
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The predicate names the denial variant, so a caller that records the
-    /// refusal cannot miss it by reading an approval.
+    /// Check the error before attributing a denial to the principal.
     #[must_use]
     pub const fn is_denied(&self) -> bool {
         matches!(self, ConsentOutcome::Denied(_))
     }
 }
 
-/// Answers the consent form with a redirect that carries a code or an error.
+/// Processes a consent form for a parked authorization request.
 ///
-/// The function reads a parsed consent [`Form`], consumes the parked request,
-/// and either creates the grant and mints a code or returns the denial. The
-/// module documentation states the check order of both use cases.
+/// Match the [`crate::Outcome`] first. A protocol denial has no destination.
+/// A granted value contains a [`ConsentOutcome`] with either a code or an
+/// error for the client. If the principal declines, the error is
+/// [`ErrorCode::AccessDenied`].
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The parked request is consumed before the grant is created, so one submitted
-/// handle produces at most one grant and a replayed submit names no live
-/// request. The client, the scope set, the challenge, and the redirect come from
-/// the parked request, and the principal comes from
-/// [`ParkedStep::AwaitingConsent`], so the form cannot widen the grant or name
-/// another principal. The audience comes from the registration, which is the
-/// same value that the authorization request validated. The grant stores the
-/// digest of the code and never the code.
+/// A valid submission consumes the parked request before grant creation.
+/// The principal and permissions come from that request. Before issuing a
+/// code, the function checks the current client registration, redirect,
+/// scopes, audience, and authorization details. The grant stores only a
+/// digest of the code.
 ///
-/// # Faults
+/// # Error Conditions
 ///
-/// Returns [`Fault::Unavailable`] with the capability name `sessions`,
-/// `client_lookup`, `grants`, or `entropy` when the corresponding capability
-/// cannot be reached, and [`Fault::Invariant`] when an expiry leaves the
-/// representable range or when the minted code digest already names a grant. A
-/// protocol refusal is an outcome and never a fault.
+/// Returns [`Fault::Unavailable`] if a required capability fails. Returns
+/// [`Fault::Invariant`] if the expiry is out of range or a new grant
+/// collides with an existing entry.
 pub async fn decide(
     caps: &ConsentCaps<'_>,
     form: &Form<'_>,

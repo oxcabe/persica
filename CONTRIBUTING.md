@@ -1,12 +1,10 @@
 # Contributing to Persica
 
-Contributions to Persica and Carozo are welcome, from documentation improvements and conformance tests to protocol features and bug fixes. Open an issue before starting large architectural or protocol changes so maintainers can align on scope, purity boundaries, and design tradeoffs early.
-
-This guide defines the contributor workflow, development environment, verification gates, core purity rules, documentation standards, and Git conventions.
+For a documentation correction, test, or bug fix, open a focused pull request. Discuss large architectural or protocol changes in an issue before you start. Follow the [security policy](SECURITY.md) for private reports.
 
 ## Development Environment
 
-Enter the reproducible Nix development shell from [flake.nix](flake.nix) to obtain the pinned Rust `1.94.1` toolchain from [rust-toolchain.toml](rust-toolchain.toml), the `mbx` Cargo shim, and all local test tools. Do not install secondary toolchain managers alongside Nix.
+From the repository root, enter the [Nix development shell](flake.nix). It supplies the [pinned Rust toolchain](rust-toolchain.toml), the `mbx` Cargo shim, and the verification tools.
 
 ```sh
 nix develop
@@ -14,51 +12,51 @@ command -v cargo
 mbx doctor
 ```
 
-Use `nix develop .#ide` when your editor requires `rust-src` and `rust-analyzer`. Verify that `command -v cargo` resolves under `libexec/mbx` and that `mbx doctor` reports healthy cache state before running builds or tests.
+Check that the Cargo path ends in `libexec/mbx/cargo` and that the cache has no failures. Use `nix develop .#ide` if your editor needs `rust-src` and `rust-analyzer`. Do not install a second toolchain manager alongside Nix.
+
+## Documentation Changes
+
+Give each page one job. Use the [documentation index](docs/README.md) to find the page that owns the answer. Follow Diátaxis for reader tasks and arc42 for architecture.
+
+- Guide a beginner to a visible result in `docs/tutorials/`.
+- Help a reader complete a specific task in `docs/how-to/`. Include prerequisites, a check, and recovery steps for changes to stored state.
+- Define exact options, defaults, and responses in `docs/reference/`.
+- Explain design choices and tradeoffs in `docs/architecture/`.
+
+Update the existing explanation when behavior changes. Keep each fact in one canonical place. Include the values and precautions a reader needs at the point of use. Link to the full contract for details.
+
+Run `cargo xtask docs` while you edit. It checks Markdown at the root and under `crates/`, `deploy/`, `docs/`, and `examples/`. The offline checks cover relative links, GitHub file and directory links to this repository on `main`, heading anchors, style, decision records, and attribution.
+
+Follow the Red Hat Technical Writing Style Guide (edition 7.1) for Markdown, Rust documentation, CLI messages, HTML, and errors. Use active voice and present tense. Omit contractions, em dashes, Latin abbreviations, and optional plurals. Use descriptive multiword headings. The root and crate README titles can use just the product or crate name. Keep the standard headings in `CHANGELOG.md`.
+
+Leave accepted architecture decision records intact. Add a record only for a change that meets the [decision criteria](docs/adr/README.md#when-a-record-is-required). Explain implementation details in comments and commit messages.
+
+## Code Changes
+
+Keep `carozo` and `carozo-crypto` independent of `persica-*`. They perform no I/O and draw no ambient entropy. Callers supply time, randomness, and storage. Implement I/O adapters in `persica-server`.
+
+- Match the transitive dependencies of `carozo` to the [allowlist](crates/xtask/core-deps.allow). Record the verified version and minimum Rust version of each direct dependency in the [dependency reference](docs/reference/dependencies.md). Keep [Clippy](clippy.toml), [dependency policy](deny.toml), and `cargo xtask gate-deps` strict.
+- Preserve `unsafe_code = "forbid"` and `missing_docs = "deny"`. Use bounded linear byte scanners. Keep the default build free of C and assembly crates. Review the [excluded dependencies](docs/reference/dependencies.md#rejected-dependency-candidates) before adding a crate.
+- Keep protocol outcomes (`Outcome<T>`) separate from internal failures (`Fault`). Return audit events in `#[must_use]` decisions and emit the trail in the server. Preserve constant-time authentication parity, zeroize secrets on drop, and escape values when rendering HTML.
+- Implement automation in `crates/xtask` or native Rust integration tests. Do not add shell scripts or embedded Python verification scripts.
 
 ## Verification Gates
 
-Run the per-change verification gate from the repository root before marking any change ready for review:
+During development, run the [checks for your change](docs/how-to/verify-and-rollback.md#selecting-the-checks-to-repeat). Include unit and property tests for new behavior. Test ports with the shared conformance suites on a real async runtime.
+
+After code changes, make a dedicated documentation pass. Then review a clean checkout. Render the affected pages, follow the instructions in order, and compare the results with the examples. Include setup and cleanup in the review.
+
+Before requesting review, run the workspace gate. On Nix hosts, also run the flake checks.
 
 ```sh
 cargo xtask gate
+nix flake check
 ```
-
-On Nix hosts, also run `nix flake check` to verify formatting, lints, API documentation, tests, offline dependency checks, core purity, and documentation hermetically. See [Verifying Builds, Running Gates, and Rolling Back](docs/how-to/verify-and-rollback.md) for the exact check breakdown and the targeted runtime suites (`verify-all`, `verify-postgres`, `verify-interop`, `verify-cloud-scale`, `package`, `load`, `fuzz`, and `release`).
-
-Implement all repository automation and verification checks in `crates/xtask` or native Rust integration tests. Never add shell scripts or embedded Python verification scripts.
-
-## Core Purity and Delivery Standards
-
-One architectural rule outranks every other rule in this repository: `carozo` and `carozo-crypto` perform zero IO, draw zero ambient entropy, and never depend on `persica-*`. Pass clocks, randomness, and storage as explicit parameters through port traits declared in `carozo` and implemented by adapters in `persica-server`.
-
-Every contribution must satisfy the following engineering and delivery standards:
-
-- **Strict dependency budget:** Match `carozo` transitive dependencies exactly to [crates/xtask/core-deps.allow](crates/xtask/core-deps.allow), and record every direct dependency with its verified version and MSRV in [Dependencies Reference](docs/reference/dependencies.md). Never weaken [clippy.toml](clippy.toml), [deny.toml](deny.toml), or `cargo xtask gate-deps`.
-- **Safety and parser bounds:** Preserve `#![forbid(unsafe_code)]` and `missing_docs = "deny"` across every crate. Write bounded linear byte scanners for all parsers, keep default builds free of C and assembly crates, and respect [Rejected Dependency Candidates](docs/reference/dependencies.md#rejected-dependency-candidates).
-- **Explicit result and audit channels:** Separate protocol outcomes (`Outcome<T>`) from internal failures (`Fault`), and return security audit events inside `#[must_use]` `Decision<T>`. Preserve constant-time authentication parity, zeroize secret material on drop, and escape HTML values in rendering adapters.
-- **Thin vertical slices and Definition of Done:** Deliver focused, reviewable vertical slices. A slice is complete only when unit, property, and `persica-testkit` async port conformance tests pass on a real async runtime, living documentation matches present behavior, and `cargo xtask gate` succeeds cleanly.
-
-## Documentation Structure and Style
-
-Persica organizes reader-facing documentation by Diátaxis quadrant so that each fact lives in one canonical location. Keep living documentation synchronized through a three-stage delivery flow: code iteration, dedicated documentation pass, and clean-checkout review. Rewrite existing prose to reflect present truth rather than appending caveats.
-
-| Directory | Diátaxis quadrant | Purpose |
-| --- | --- | --- |
-| `docs/tutorials/` | Tutorial | Guided, repeatable learning exercises for first-time readers |
-| `docs/how-to/` | How-to guide | Step-by-step operational, integration, and rollback procedures |
-| `docs/reference/` | Reference | Authoritative schemas, endpoints, specifications, benchmarks, and dependency audits |
-| `docs/architecture/` | Explanation and arc42 | System structure, domain model, port contracts, and threat model |
-
-All Markdown files, ADRs, CLI messages, HTML copy, error strings, and Rust doc comments follow the Red Hat Technical Writing Style Guide (Edition 7.1). Use active voice, present tense, zero contractions, zero em dashes, zero Latin abbreviations, zero optional plurals, and multi-word headings outside `CHANGELOG.md`. Run `cargo xtask docs` to verify links, anchors, style rules, ADR integrity, and attribution hygiene.
-
-Publish a new Architecture Decision Record only when a change meets one of the six durable categories in [When a Record Is Required](docs/adr/README.md#when-a-record-is-required). Record implementation details and routine refactors in code comments and commit messages instead.
 
 ## Branch and Commit Conventions
 
-Follow conventional Git naming and clean integration practices across every pull request:
+Name branches `<type>/<kebab-case-slug>`. Use `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, or `chore`.
 
-- **Branches:** Name branches `<type>/<kebab-case-slug>` using `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, or `chore`.
-- **Commits:** Format commit subjects as `<type>(<scope>): <summary>` in imperative mood, lowercase, 72 characters or fewer, with no trailing period. Valid scopes are `carozo`, `crypto`, `tls`, `server`, `testkit`, `xtask`, `ci`, `docs`, `agents`, `deps`, `nix`, and `examples`. Mark breaking changes with `!` before the colon and a `BREAKING CHANGE:` footer.
-- **Integration:** Integrate changes onto `main` through clean merges or squash commits without non-conventional messages or local harness files.
-- **Workspace rules:** Consult [Agent and Contributor Guide](AGENTS.md) for workspace boundary rules and verification commands.
+Write commit subjects in the form `<type>(<scope>): <summary>`. Use the imperative mood, lowercase letters, at most 72 characters, and no trailing period. Valid scopes are `carozo`, `crypto`, `tls`, `server`, `testkit`, `xtask`, `ci`, `docs`, `agents`, `deps`, `nix`, and `examples`. Mark breaking changes with `!` before the colon and a `BREAKING CHANGE:` footer.
+
+Use a clean merge or squash commit on `main`. Keep local harness files out of the repository. See the [workspace rules](AGENTS.md) for the full contribution requirements.

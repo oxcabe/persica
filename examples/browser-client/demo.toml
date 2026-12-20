@@ -1,0 +1,24 @@
+# Settings for the local sign-in exercise. The launcher appends these tables
+# to the configuration that persica init creates for this run.
+[webauthn]
+rp_id = "localhost"
+rp_name = "Persica tutorial"
+allowed_origins = ["https://localhost:8080"]
+
+[[clients]]
+identifier = "sample-app"
+client_type = "native"
+redirect_uris = ["http://127.0.0.1:5173/callback"]
+scopes = ["openid", "example:read"]
+audience = ["https://api.example.test"]
+
+[cors]
+origins = ["http://127.0.0.1:5173"]
+
+[principals]
+accept_fixture_credential = true
+
+[[principals.accounts]]
+subject = "demo"
+name = "demo"
+verifier = "fixtures/credentials/demo.phc"

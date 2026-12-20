@@ -1,8 +1,4 @@
-//! Internal failures, which never reach a client.
-//!
-//! A fault is an infrastructure failure or a violated invariant, and it is not
-//! a protocol result. The type carries no serialization, so an adapter cannot
-//! render it into a response.
+//! Keep internal failures separate from protocol responses.
 
 use thiserror::Error;
 
@@ -37,24 +33,20 @@ impl Unavailable {
     }
 }
 
-/// An internal failure.
+/// An unavailable capability or a violated invariant.
 ///
-/// The core has two result channels. A protocol denial travels as
-/// [`crate::Outcome::Denied`], because the specification defines its rendering.
-/// A fault travels here, because it describes this server and not the protocol.
+/// A protocol operation that returns `Err(Fault)` has no [`crate::Decision`].
+/// Report a server failure. Keep the diagnostic detail internal.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The type has no serialization, so a rendering layer cannot turn a fault into
-/// a response and cannot disclose an internal detail to a client. The invariant
-/// variant carries a static description that a developer writes, never a
-/// received value.
+/// Faults support diagnostic formatting but do not implement `Serialize`.
+/// Never send a fault message to a client or convert it into a protocol
+/// denial. Use [`crate::Outcome::Denied`] only for a protocol error.
 ///
 /// ```compile_fail,E0277
 /// # use carozo::Fault;
 /// let fault = Fault::invariant("a decision reached an impossible state");
-/// // `Fault` has no `Serialize` implementation, so an adapter cannot render a
-/// // server fault into a client response.
 /// let _ = serde_json::to_string(&fault);
 /// ```
 #[non_exhaustive]

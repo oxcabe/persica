@@ -49,11 +49,11 @@ When `persica serve` finishes startup and binds its socket, it writes one `"list
 | `mtls_address` | `"127.0.0.1:8444"` or `""` | Actual bound dedicated mutual TLS local socket address when `[mtls]` is configured; empty string when omitted. |
 | `issuer` | `"https://127.0.0.1:8080"` | Configured deployment issuer identifier. |
 | `key` | `"es256-fixture"` | Active signing key identifier after joining the current publication. |
-| `clients` | `1` | Count of registered clients loaded from `[[clients]]`. |
+| `clients` | `2` | Number of registered clients at startup. |
 | `accounts` | `1` | Count of registered principals loaded from `[[principals.accounts]]`. |
 | `store` | `"memory"` or `"postgres"` | Active persistence backend for runtime state, entities, and audit records. |
 | `alpn` | `"h2"` | Application protocol negotiated by the TLS listeners. |
-| `tls` | `"TLSv1.3"` | Transport security protocol version enforced by the listeners. |
+| `tls` | `"TLS1.3"` | Transport security protocol version enforced by the listeners. |
 | `tls_mode` | `"files"`, `"internal"`, or `"acme"` | Active `[tls]` provisioning mode. |
 | `ca_certificate` | `"/var/lib/persica/tls/ca-cert.pem"` or `""` | Path to the exported local Root CA certificate when `tls.mode = "internal"`; empty string in other modes. |
 

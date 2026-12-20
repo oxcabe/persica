@@ -155,7 +155,7 @@ Review every new finding. The [.gitleaksignore](../../.gitleaksignore) file iden
 
 ## Updating the Internal TLS 1.3 Provider
 
-The server terminates TLS 1.3 using the internal pure-Rust `crates/persica-tls` workspace crate over audited RustCrypto and dalek crates, keeping the default build free of C and assembly (see [Workspace Dependency Budget and Policy Reference](../reference/dependencies.md)). When updating `crates/persica-tls` or its underlying cryptographic dependencies in `Cargo.toml` and `Cargo.lock`, run the complete verification pipeline plus release audit and hermetic flake checks from the repository root:
+When you change `persica-tls` or its cryptographic dependencies, review the [transport provider policy](../reference/dependencies.md#transport-security-provider-policy). Run the full verification suite, release dependency checks, and hermetic flake checks from the repository root.
 
 ```sh
 cargo xtask verify-all

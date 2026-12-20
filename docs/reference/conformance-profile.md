@@ -1,71 +1,109 @@
-# OpenID Connect Conformance Profile and Traceability Matrix
+# OpenID Connect Compatibility
 
-Persica supports a restricted OAuth and OpenID Connect authorization-code profile. The matrix maps protocol behaviors to local Rust tests. These tests do not establish [OpenID Foundation certification](https://openid.net/certification/connect_op_testing/).
+Persica supports a restricted OAuth and OpenID Connect profile. Check the client settings below before you register an application. **Clients that require `RS256` ID tokens cannot use Persica.**
 
-## Adopted Profile and Execution Cadence
+## Client Requirements
 
-- **Authorization requests.** Clients start a code flow with a query or a form at [`/oauth2/authorize`](http-endpoints.md#authorization-request-processing). Both methods require PKCE `S256` and support pushed requests.
-- **Client authentication and signing.** The profile includes `private_key_jwt` with an issuer-only `aud` and `client_secret_basic`. Persica signs ID tokens with `ES256`, `Ed25519`, `ES384`, or `ML-DSA`. See [Excluded Profile Capabilities](#excluded-profile-capabilities) for interoperability limits.
-- **Companion workload and agent verification suites:** Run `cargo nextest run -p persica-server --test e2e_workloads --locked` to verify RFC 8705 mutual TLS, RFC 8693 token exchange, RFC 8707 resource indicators, and RFC 7523 `jwt-bearer` federation. Run `cargo nextest run -p persica-server --test e2e_mcp_agents --locked` to verify Client ID Metadata Documents (CIMD), two-leg ID-JAG, RFC 9396 Rich Authorization Requests (RAR), and RFC 9470 step-up authentication.
-- **Reproducible local commands:**
+**Connection.** Persica accepts HTTP/2 over TLS 1.3. Configure the client with the exact HTTPS issuer from the [discovery document](http-endpoints.md#discovery-metadata-endpoints). A host alias or a trailing slash changes the issuer.
 
-```sh
-cargo nextest run -p persica-server --test e2e_protocols --locked
-cargo xtask verify-all
-```
+**Browser sign-in.** Use the authorization code flow with `response_type=code`, the `openid` scope, and Proof Key for Code Exchange (PKCE) with `S256`. Persica accepts a query or a form at [the authorization endpoint](http-endpoints.md#authorization-request-processing). A client or deployment can require pushed authorization requests (PAR).
 
-- **Cadence:** Executes offline on every change inside `cargo xtask gate`, on every release candidate inside `cargo xtask verify-all` (and `nix run .#verify-all`), and on any change touching protocol handlers, JWT serialization or verification, discovery metadata, PAR, DPoP, client authentication, or logout behavior.
+**ID tokens.** Check `id_token_signing_alg_values_supported` in discovery. The published key set determines which algorithms appear. Persica can sign with `ES256`, `ES384`, `Ed25519`, `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`. Check that the client can verify the active algorithm and any replacement before rotating keys.
 
-## Traceability Matrix for Applicable Modules
-
-The local suites exercise a running `persica` server over TLS 1.3 and HTTP/2. [Protocol tests](../../crates/persica-server/tests/e2e_protocols.rs) and [service tests](../../crates/persica-server/tests/e2e_services_dpop.rs) use the [shared suites](../../crates/persica-testkit/src/suites/). Selected checks use the independent `openidconnect` client.
-
-| Scenario identifier | Behavior under test | Local verification status |
-| --- | --- | --- |
-| `oidcc-discovery-endpoint-verification` | Discovery document serves every required RFC 8414, RFC 9126, RFC 9449, and OIDC Discovery 1.0 member matching `issuer` | Automated (`suites::conformance` and `suites::metadata`) |
-| `oidcc-jwks-endpoint` | `/oauth2/jwks` serves valid RFC 7517 public signing keys without private members | Automated (`suites::conformance` and `suites::interop`) |
-| `oidcc-ensure-registered-redirect-uri` | Exact redirect URI matching refuses unregistered targets with `400` and zero `Location` header | Automated (`suites::conformance`) |
-| `oidcc-response-type-missing` | Missing `response_type` redirects `invalid_request`, `state`, and `iss` after client and redirect checks | Automated (`suites::conformance`) |
-| `oidcc-unsupported-response-type` | Implicit `id_token` response type refused with `unsupported_response_type` and `iss` | Automated (`suites::conformance`) |
-| `oidcc-pkce-mandatory-s256` | Missing or `plain` PKCE challenge refused per RFC 9700 and OAuth 2.1 baseline | Automated (`suites::conformance` and `suites::authorization_code`) |
-| `oidcc-prompt-none-not-logged-in` | `prompt=none` without active session returns `login_required`, `state`, and `iss` | Automated (`suites::conformance`) |
-| `oidcc-prompt-none-logged-in` | `prompt=none` with active session returns `consent_required` rather than bypassing explicit consent | Automated (`suites::conformance`) |
-| `oidcc-prompt-login` | `prompt=login` forces fresh authentication even when a live session cookie is present | Automated (`suites::conformance`) |
-| `oidcc-max-age-0` | `max_age=0` presents a fresh sign-in form even with a live session | Automated (`suites::conformance` and `suites::oidc`) |
-| `oidcc-ensure-request-with-unknown-parameter-succeeds` | Unrecognized authorization query parameters are ignored per OIDC Core section 3.1.2.1 | Automated (`suites::conformance`) |
-| `oidcc-server` | GET and form POST flows issue ES256 ID tokens. The form flow verifies the token with the independent `openidconnect 4.1.0` client (`iss`, `sub`, `aud`, `exp`, `nonce`, `auth_time`, `at_hash`) | Automated (`suites::conformance` and `suites::oidc`) |
-| `oidcc-userinfo-get` | `GET /oauth2/userinfo` with Bearer header returns matching `sub` and scope-filtered claims | Automated (`suites::conformance`) |
-| `oidcc-userinfo-post-header` | `POST /oauth2/userinfo` with Bearer header returns identical claims | Automated (`suites::conformance`) |
-| `oidcc-userinfo-post-body` | `POST /oauth2/userinfo` with `application/x-www-form-urlencoded` `access_token` returns identical claims | Automated (`suites::conformance`) |
-| `oidcc-userinfo-bearer-header` | Invalid or revoked Bearer token returns `401` with `WWW-Authenticate: Bearer` | Automated (`suites::conformance`) |
-| `oidcc-refresh-token` | Refresh rotation preserves `sub` and `auth_time` on refreshed ID tokens; replay revokes the grant immediately | Automated (`suites::conformance` and `suites::token_lifecycle`) |
-| `oidcc-client-secret-basic` | Confidential client authenticates via HTTP Basic and rejects `client_secret` in form body | Automated (`suites::conformance`) |
-| `oidcc-codereuse` | Reusing an authorization code returns `400 invalid_grant` and revokes previously issued tokens | Automated (`suites::conformance` and `suites::authorization_code`) |
-| `oidcc-rp-initiated-logout-invalid-post-logout-redirect-uri` | Unregistered `post_logout_redirect_uri` fails closed with `400` and zero `Location` header | Automated (`suites::conformance`) |
-| `oidcc-rp-initiated-logout` | Valid `id_token_hint` and registered `post_logout_redirect_uri` clear `__Host-persica-session` (`Max-Age=0`) and redirect with `state` | Automated (`suites::conformance` and `suites::oidc`) |
-| `oidcc-rp-initiated-logout-session-invalidated` | Destroyed session cookie is no longer accepted on subsequent `prompt=none` requests | Automated (`suites::conformance`) |
-| `fapi2-security-profile-id2-discovery-metadata` | Discovery metadata advertises PAR endpoint, `require_pushed_authorization_requests`, DPoP signing algorithms, `private_key_jwt`, `client_credentials`, and endpoint auth signing algorithms | Automated (`suites::conformance` and `suites::metadata`) |
-| `oidcc-client-auth-private-key-jwt` | Confidential client authenticates with `private_key_jwt` (`ES256`, `aud == issuer`, `typ: "client-authentication+jwt"`) and obtains a `client_credentials` token | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `rfc10070-private-key-jwt-reject-endpoint-aud` | `private_key_jwt` assertions setting `aud` to `/oauth2/token` or `/oauth2/par` URLs fail closed with `invalid_client` per RFC 10070 | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `oidcc-client-auth-private-key-jwt-jti-replay` | Replaying a consumed `private_key_jwt` `jti` fails closed with `invalid_client` | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `par-push-and-authorize` | `POST /oauth2/par` returns `201 Created` with `urn:ietf:params:oauth:request_uri:...` and `expires_in`, and `GET /oauth2/authorize` completes exchange | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `par-form-start` | A form POST consumes a pushed request. A subsequent GET with the same handle returns `400` without a redirect. | Automated (`suites::conformance`) |
-| `par-request-uri-single-use-and-client-binding` | Reusing a consumed PAR `request_uri`, mismatching `client_id`, or adding extra query parameters fails closed with `400` and zero `Location` header | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `par-reject-nested-request-uri` | `POST /oauth2/par` carrying a nested `request_uri` parameter fails closed with `400 invalid_request` | Automated (`suites::conformance`) |
-| `dpop-token-binding-and-nonce-rotation` | `POST /oauth2/token` challenges with `400 use_dpop_nonce` and `DPoP-Nonce`, issues `token_type: "DPoP"` and `cnf.jkt` on retry, and `/oauth2/introspect` reports `cnf.jkt` | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `dpop-par-header-and-jkt-binding` | `POST /oauth2/par` with a `DPoP` header binds the authorization code so token exchange with a different proof key fails closed with `400 invalid_dpop_proof` | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `dpop-proof-replay-and-claim-mismatch` | Replayed DPoP `jti`, mismatched `htm`, and mismatched `htu` fail closed with `400 invalid_dpop_proof` | Automated (`suites::conformance` and `suites::services_dpop`) |
-| `dpop-userinfo-and-bearer-downgrade-refusal` | `/oauth2/userinfo` succeeds with `Authorization: DPoP`, RS `DPoP-Nonce`, and `ath`, and fails closed (`401`) on `Authorization: Bearer` downgrade or wrong DPoP key | Automated (`suites::conformance` and `suites::services_dpop`) |
+**Client authentication.** Public clients identify themselves by client ID. Confidential clients can use HTTP Basic (`client_secret_basic`) or `private_key_jwt`. For a signed client assertion, set the audience to the issuer itself. Mutual TLS clients use the dedicated listener and the endpoint aliases in discovery.
 
 ## Excluded Profile Capabilities
 
-Clients that depend on these capabilities require a different configuration or a different provider.
+The following limits affect application and provider selection.
 
-| Excluded capability or OIDF module | Architectural rationale |
+- **RSA signing.** Persica can verify external RSA signatures but does not issue `RS256` ID tokens. This restriction prevents full Basic OpenID Provider support under [OpenID Connect Core section 15.1](https://openid.net/specs/openid-connect-core-1_0.html#ServerMTI).
+- **Other flows.** Persica omits implicit, hybrid, password, and device grants. See the [standards reference](specifications.md) for individual extensions.
+- **Shared secrets.** Persica rejects `client_secret_post` and `client_secret_jwt`. Requiring Basic for shared secrets differs from [OAuth 2.1 draft 17 section 2.4.1](https://www.ietf.org/archive/id/draft-ietf-oauth-v2-1-17.html#section-2.4.1).
+- **Dynamic registration.** Persica has no OpenID Connect Dynamic Client Registration endpoint. Operators can use configuration, reconciliation, or the administrative API. [Client ID Metadata Documents](../how-to/authorize-mcp-agents.md) require explicit configuration.
+- **Request objects and encryption.** Persica omits JWT-secured authorization request objects and JSON Web Encryption.
+- **Logout.** Persica supports [RP-Initiated Logout](http-endpoints.md#rp-initiated-end-session-endpoint). It omits front-channel logout, back-channel logout, and the session management iframe.
+
+## Local Verification
+
+Persica has no [OpenID Foundation certification](https://openid.net/certification/connect_op_testing/). The identifiers below name local assertions. A passing test covers the behavior in the same row.
+
+The [protocol tests](../../crates/persica-server/tests/e2e_protocols.rs) start a server and run the [conformance suite](../../crates/persica-testkit/src/suites/conformance.rs). An independent `openidconnect` client parses discovery and keys and verifies selected ID tokens. The [service tests](../../crates/persica-server/tests/e2e_services_dpop.rs) exercise PAR and Demonstrating Proof of Possession (DPoP).
+
+```sh
+cargo nextest run --locked -p persica-server \
+  --test e2e_protocols --test e2e_services_dpop
+```
+
+The workspace gate also runs [workload tests](../../crates/persica-server/tests/e2e_workloads.rs) for federation, mutual TLS, and token exchange and [agent tests](../../crates/persica-server/tests/e2e_mcp_agents.rs) for delegated access and step-up authentication. The [verification guide](../how-to/verify-and-rollback.md#selecting-the-checks-to-repeat) covers additional checks that require PostgreSQL or external tools.
+
+### Discovery and Authorization
+
+These checks follow an application from discovery to a validated ID token.
+
+| Local assertion | Expected result |
 | --- | --- |
-| `RS256` ID token signing (`oidcc-idtoken-rs256`) | Persica verifies external RSA signatures but does not sign ID tokens with `RS256`. This restriction excludes full Basic OP support under [OpenID Connect Core section 15.1](https://openid.net/specs/openid-connect-core-1_0.html#ServerMTI). |
-| Implicit and Hybrid OP profiles (`id_token`, `code id_token`, `code token`, `code id_token token`) | Persica supports only `response_type=code`. [RFC 9700 section 2.1.2](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.1.2) discusses the risks of returning access tokens in the authorization response. |
-| Dynamic Client Registration (`Dynamic OP`) | Omitted by design; operators provision clients statically through TOML, declaratively through `persica reconcile`, through the isolated `[admin]` API, or dynamically through opt-in Client ID Metadata Documents. |
-| `client_secret_post` and `client_secret_jwt` | Clients with a shared secret use `client_secret_basic`. Persica rejects secrets in the form body, which differs from [OAuth 2.1 draft 17 section 2.4.1](https://www.ietf.org/archive/id/draft-ietf-oauth-v2-1-17.html#section-2.4.1). |
-| JAR `request` objects (RFC 9101) and JWE encryption | JAR request objects and JWE remain deferred (see [Deliberate Scope Boundaries](../architecture/architecture.md#deliberate-scope-boundaries)). RFC 8705 mutual TLS runs on the dedicated `[mtls]` listener and passes automated verification in `e2e_workloads` (`suites::workloads`) under `cargo xtask gate`. |
-| Front-channel and back-channel logout and Session Management iframe | RP-Initiated Logout 1.0 is implemented. Back-Channel Logout 1.0 remains deferred (see [Deliberate Scope Boundaries](../architecture/architecture.md#deliberate-scope-boundaries)), while third-party cookie iframes remain omitted per [Specifications Reference](specifications.md). |
+| `oidcc-discovery-endpoint-verification` | Both discovery documents match. The client recognizes the issuer and the `iss` response parameter. |
+| `oidcc-jwks-endpoint` | The client parses a nonempty public key set. |
+| `oidcc-ensure-registered-redirect-uri` | An unregistered redirect returns `400` without a redirect. |
+| `oidcc-response-type-missing` | The redirect includes `invalid_request`, `state`, and `iss`. |
+| `oidcc-unsupported-response-type` | An implicit ID token request returns `unsupported_response_type`. |
+| `oidcc-pkce-mandatory-s256` | A missing PKCE challenge returns `invalid_request`. |
+| `oidcc-ensure-request-with-unknown-parameter-succeeds` | An unknown parameter leaves the authorization redirect intact. |
+| `oidcc-server` | The client verifies the ES256 ID token and nonce. The suite checks `sub`, `auth_time`, and `at_hash`. |
+
+### Sessions and Logout
+
+These checks distinguish an existing session from permission to issue a code.
+
+| Local assertion | Expected result |
+| --- | --- |
+| `oidcc-prompt-none-not-logged-in` | Without a session, `prompt=none` returns `login_required`. |
+| `oidcc-prompt-none-logged-in` | With a session, `prompt=none` returns `consent_required`. |
+| `oidcc-prompt-login` | An existing session still leads to a fresh sign-in form. |
+| `oidcc-max-age-0` | A zero maximum age requires fresh authentication. |
+| `oidcc-rp-initiated-logout-invalid-post-logout-redirect-uri` | An unregistered destination returns `400` without a redirect. |
+| `oidcc-rp-initiated-logout` | Logout clears the session cookie and returns `state` to the registered destination. |
+| `oidcc-rp-initiated-logout-session-invalidated` | The old session no longer satisfies a silent sign-in. |
+
+### Token Exchange and UserInfo
+
+The suite checks the identity returned by UserInfo and the lifetime of the underlying grant.
+
+| Local assertion | Expected result |
+| --- | --- |
+| `web-client-callback` | The web client checks the callback URI, `state`, and `iss` before exchanging the code. |
+| `web-client-userinfo` | The web client verifies the ID token, matches the UserInfo subject, and reads the requested email address. |
+| `web-client-logout` | Sign-out expires the session cookie and returns the logout state to the registered URL. |
+| `oidcc-client-secret-basic` | Basic authentication succeeds. A secret in the form body returns `invalid_client`. |
+| `oidcc-codereuse` | A second exchange fails and the earlier access token no longer works at UserInfo. |
+| `oidcc-refresh-token` | Rotation preserves `sub` and `auth_time`. Reuse invalidates access under that grant. |
+| `oidcc-userinfo-get` | The subject matches and the requested scopes determine the claims. |
+| `oidcc-userinfo-post-header` | A POST with a Bearer header returns the same claims. |
+| `oidcc-userinfo-post-body` | A POST with `access_token` in the form returns the same claims. |
+| `oidcc-userinfo-bearer-header` | An invalid token returns `401` with a Bearer challenge. |
+
+### Client Assertions and Pushed Requests
+
+The suite exercises the audience of a client assertion and the binding between a pushed request and its client.
+
+| Local assertion | Expected result |
+| --- | --- |
+| `fapi2-security-profile-id2-discovery-metadata` | Discovery advertises the PAR endpoint and the supported authentication, grant, and proof settings. |
+| `oidcc-client-auth-private-key-jwt` | An ES256 client assertion authenticates a service requesting a token. |
+| `rfc10070-private-key-jwt-reject-endpoint-aud` | An audience naming the token or PAR endpoint returns `invalid_client`. |
+| `oidcc-client-auth-private-key-jwt-jti-replay` | Repeating the assertion ID returns `invalid_client`. |
+| `par-push-and-authorize` | The PAR endpoint returns `201`. The client completes authorization with the request URI. |
+| `par-form-start` | A form starts the request once. A later GET cannot reuse the handle. |
+| `par-request-uri-single-use-and-client-binding` | Reuse, a different client, and extra query parameters each fail without a redirect. |
+| `par-reject-nested-request-uri` | A nested `request_uri` returns `invalid_request`. |
+
+### Proof-Bound Tokens
+
+These checks cover DPoP at the token, PAR, and UserInfo endpoints.
+
+| Local assertion | Expected result |
+| --- | --- |
+| `dpop-token-binding-and-nonce-rotation` | The retry after a nonce challenge returns a bound token. Introspection includes `cnf.jkt`. |
+| `dpop-par-header-and-jkt-binding` | The token exchange requires the proof key used for the pushed request. |
+| `dpop-proof-replay-and-claim-mismatch` | Repeated proof IDs and mismatched methods or targets return `invalid_dpop_proof`. |
+| `dpop-userinfo-and-bearer-downgrade-refusal` | UserInfo accepts a valid bound request and refuses a different key or Bearer presentation. |

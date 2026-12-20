@@ -1,90 +1,62 @@
-# Local Server Quickstart
+# Inspect a Local Issuer
 
-This tutorial guides developers and operators through starting Persica locally with the committed development configuration. The steps cover entering the development environment, starting the TLS 1.3 HTTP/2 listener, checking liveness, readiness, discovery metadata, and the public key set, and stopping the server cleanly. You need a local checkout of this repository and either Nix or the pinned Rust toolchain.
+Start Persica and find the information an OpenID Connect client needs before a user can sign in. You need two terminals and a checkout of this repository. Leave ports `8080` and `8443` free.
 
-## Prerequisites and Environment Setup
+This exercise uses [the in-memory configuration](../../config/example.toml). The keys and credentials in the checkout are public. Keep the server on loopback and use only test data.
 
-Before you start `persica`, prepare a shell with the pinned Rust 1.94.1 toolchain from [rust-toolchain.toml](../../rust-toolchain.toml) and a `curl` binary that supports TLS 1.3 and HTTP/2. Choose one of the following environment options from the repository root:
+## Start the Server
 
-- **Nix development shell:** Run `nix develop` to enter a reproducible shell that provides the pinned Rust `1.94.1` toolchain and `curl` with TLS 1.3 and HTTP/2 support. See [Contributing Guide](../../CONTRIBUTING.md#development-environment) for the complete contributor toolchain.
-- **Host toolchain:** Confirm that `rustc --version` reports `1.94.1` and that `curl --version` lists HTTP/2 support.
+Open both terminals at the repository root. In each terminal, enter the [development shell](../../CONTRIBUTING.md#development-environment).
 
-This tutorial uses [config/example.toml](../../config/example.toml), which configures in-memory storage, the committed development signing key (`fixtures/keys/es256-fixture.pem`), the committed development TLS certificate (`fixtures/tls/dev-certificate.pem`), two sample clients (`sample-app` and `sample-confidential`), and one development account (`demo` with password `demo-password-for-development`). Those fixture credentials are public material and apply only to local development.
+```sh
+nix develop
+```
 
-## Starting the Local Server
+If you already have [the pinned Rust toolchain](../../rust-toolchain.toml) and a version of `curl` with HTTP/2 and TLS 1.3 support, you can use those instead.
 
-Start `persica` from the repository root with the locked workspace dependency graph and the sample configuration file:
+In the first terminal, start Persica.
 
 ```sh
 cargo run -p persica-server --locked -- serve --config config/example.toml
 ```
 
-Use the exact same command inside `nix develop` or on a host toolchain. At startup, the process reads [config/example.toml](../../config/example.toml), loads the TLS certificate pair, signing key, and `demo` password hash, caches the discovery document and key set, and binds `127.0.0.1:8080`.
+Wait for the `listening` log entry. Under `fields`, find `"issuer":"https://127.0.0.1:8080"`, `"alpn":"h2"`, and `"tls":"TLS1.3"`. Leave this terminal open.
 
-When startup succeeds, the server prints one structured JSON record with `"message":"listening"` to standard output. Verify that this record reports `"address":"127.0.0.1:8080"`, `"issuer":"https://127.0.0.1:8080"`, `"key":"es256-fixture"`, `"store":"memory"`, `"alpn":"h2"`, and `"tls":"TLSv1.3"`. Leave this terminal open while you run the verification commands in a second terminal.
+## Check Readiness
 
-## Checking Liveness and Readiness
-
-The listener serves TLS 1.3 with ALPN `h2` exclusively and offers no cleartext or HTTP/1.1 mode. Because no operating system trust store holds `fixtures/tls/dev-certificate.pem`, pass `--cacert fixtures/tls/dev-certificate.pem` on every `curl` command and pass `--http2` to state the protocol requirement explicitly.
-
-1. Check process liveness at `/healthz` from a second terminal in the repository root:
+In the second terminal, set the issuer and the path to the development certificate. The `--cacert` option trusts the certificate for that request alone.
 
 ```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  https://127.0.0.1:8080/healthz
+issuer=https://127.0.0.1:8080
+cert=fixtures/tls/dev-certificate.pem
+curl -fsS --http2 --cacert "$cert" "$issuer/healthz"
+curl -fsS --http2 --cacert "$cert" "$issuer/readyz"
 ```
 
-Verify that the server returns HTTP `200` with `{"status":"ok"}`. This response confirms that the process is running and accepts TLS 1.3 HTTP/2 connections.
+The first request returns `{"status":"ok"}`. The process can answer requests. The second returns `{"status":"ready","checks":{"signing":"ok"}}`. Persica can also sign tokens.
 
-2. Check signing readiness at `/readyz`:
+## Find the Issuer and Signing Key
+
+Use the same terminal to fetch the OpenID Connect discovery document.
 
 ```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  https://127.0.0.1:8080/readyz
+curl -fsS --http2 --cacert "$cert" "$issuer/.well-known/openid-configuration"
 ```
 
-Verify that the server returns HTTP `200` with `{"status":"ready","checks":{"signing":"ok"}}`. Because `[store]` is absent in [config/example.toml](../../config/example.toml), the readiness document reports signing readiness alone.
+Find three fields in the response.
 
-## Reading Discovery Metadata and Key Sets
+- `issuer` matches `https://127.0.0.1:8080` exactly. Keep the IP address even if `localhost` resolves to the same machine.
+- `authorization_endpoint` ends in `/oauth2/authorize`. This is where a client sends the browser to start sign-in.
+- `jwks_uri` ends in `/oauth2/jwks`. This is where a client finds the public keys for checking signatures.
 
-Clients read the server metadata documents and public signing keys before starting an OAuth 2.1 authorization flow. Run the following checks from the second terminal.
-
-1. Fetch both well-known discovery endpoints:
+Fetch the public key set.
 
 ```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  https://127.0.0.1:8080/.well-known/oauth-authorization-server
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  https://127.0.0.1:8080/.well-known/openid-configuration
+curl -fsS --http2 --cacert "$cert" "$issuer/oauth2/jwks"
 ```
 
-Verify that both commands return HTTP `200` with identical JSON documents naming `https://127.0.0.1:8080` as `issuer` and advertising `/oauth2/authorize`, `/oauth2/token`, and `/oauth2/jwks`.
+Look for `"kid":"es256-fixture"` and `"alg":"ES256"`. The key ID matches the active signing key in the first terminal. The [HTTP reference](../reference/http-endpoints.md#discovery-metadata-endpoints) also shows how OAuth clients get the same metadata.
 
-2. Fetch the JSON Web Key Set at `/oauth2/jwks`:
+## Stop the Server
 
-```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  https://127.0.0.1:8080/oauth2/jwks
-```
-
-Verify that the server returns HTTP `200` with one ECDSA P-256 public key whose `kid` equals `es256-fixture` and whose `alg` equals `ES256`. The response carries only public coordinates and never exposes private key fields.
-
-## Completing the Interactive Browser Flow
-
-After the local server responds to discovery and key set requests, you can complete an interactive authorization-code flow with PKCE in a browser. Follow the step-by-step walkthrough in [Sample Browser Client](../../examples/browser-client/README.md) to trust `fixtures/tls/dev-certificate.pem` locally, serve `examples/browser-client/` on `http://127.0.0.1:5173`, sign in as `demo`, approve consent for `sample-app`, and inspect the signed ES256 access token.
-
-The sample client in `examples/browser-client/` is a development tool for local inspection. Do not adapt that sample into a production client without a security review.
-
-## Stopping the Local Server
-
-Return to the terminal running `persica` and press `Ctrl+C` to send `SIGINT`, or send `SIGTERM` with `kill`. The server stops accepting new connections, lets in-flight requests complete within 5 seconds, prints a JSON `"stopped"` record, and exits with status `0`.
-
-## Next Documentation Steps
-
-Continue exploring operations and specifications with the following guides:
-
-- [Managing Signing Keys, Automatic HTTPS, and Credentials](../how-to/manage-keys-and-tls.md) shows how to scaffold a non-fixture deployment with `persica init`, enable embedded `internal` or `acme` automatic HTTPS, and run the Compose stack.
-- [Deploying with PostgreSQL Persistence](../how-to/deploy-with-postgresql.md) explains how to persist sessions, parked requests, lockout windows, and grants across restarts.
-- [Configuration Reference](../reference/configuration.md) lists every CLI argument, TOML configuration field, and startup refusal rule.
-- [HTTP Endpoints Reference](../reference/http-endpoints.md) specifies every implemented route, security header, cookie attribute, and resource bound.
-- [Documentation Hub](../README.md) maps all architecture, design, and operational documents in this repository.
+Press `Ctrl+C` in the first terminal. Wait for Persica to stop before starting [the sign-in tutorial](first-sign-in.md). It starts its own server on port `8080` and uses a different issuer.
