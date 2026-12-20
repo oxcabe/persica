@@ -35,7 +35,9 @@ You have verified a password sign-in. You can [stop here](#stop-the-exercise) or
 
 ## Try a Passkey
 
-Use a test authenticator that supports discoverable credentials. Keep Persica running so that it retains your enrollment in memory.
+Use a test authenticator that supports discoverable credentials. On macOS, the browser shell uses the Firefox release signed by Mozilla so that you can save a passkey with Touch ID. If Firefox asks only for a USB security key, cancel and check that you opened the exercise with `nix develop .#browser` and `cargo xtask browser`.
+
+Keep Persica running so that it retains your enrollment in memory.
 
 1. On the sample page, select **Enroll a passkey**. Check that the **Enroll passkey** page identifies `demo`.
 2. Select **Register passkey** and follow the authenticator prompts. Wait for **Passkey enrolled**.
