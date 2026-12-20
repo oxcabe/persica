@@ -29,7 +29,6 @@ pub struct WorkspaceMetadata {
     #[allow(dead_code)]
     pub workspace_members: Vec<String>,
     /// Target directory reported by Cargo.
-    #[allow(dead_code)]
     pub target_directory: PathBuf,
 }
 
@@ -39,7 +38,6 @@ pub struct PackageMeta {
     /// Crate name from `[package].name`.
     pub name: String,
     /// Crate version from `[package].version`.
-    #[allow(dead_code)]
     pub version: String,
     /// Absolute path to the package `Cargo.toml`.
     #[allow(dead_code)]

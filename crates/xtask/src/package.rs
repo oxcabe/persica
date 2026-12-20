@@ -25,7 +25,9 @@ use persica_testkit::cert::mint_p256_certificate;
 use persica_testkit::suites::operations::mint_keys;
 use persica_testkit::wire::{self, Request};
 
-use crate::cargo_meta::{cargo_tree_packages, load_workspace_metadata, workspace_bin};
+use crate::cargo_meta::{
+    WorkspaceMetadata, cargo_tree_packages, load_workspace_metadata, workspace_bin,
+};
 use crate::gate_deps;
 use crate::process::{
     DEFAULT_STARTUP_TIMEOUT, PersicaProcess, TempWorkDir, has_tool, probe_free_port,
@@ -83,19 +85,7 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "ok: carozo and carozo-crypto are publishable and persica-tls, persica-server, persica-testkit, and xtask keep publish = false"
     );
 
-    // Offline cargo package check for publishable core crates.
-    let mut pkg_cmd = Command::new("cargo");
-    pkg_cmd.current_dir(root).args([
-        "package",
-        "--locked",
-        "--offline",
-        "--allow-dirty",
-        "-p",
-        "carozo-crypto",
-        "-p",
-        "carozo",
-    ]);
-    run_checked_async(&mut pkg_cmd, "cargo package carozo-crypto carozo").await?;
+    package_libraries(root, &meta).await?;
     println!("ok: cargo package verified carozo-crypto and carozo offline");
 
     // 2. Verify zero C or assembly crates in persica-server default build graph.
@@ -297,4 +287,124 @@ pub async fn run(root: &Path, args: &[String]) -> Result<(), String> {
         "package: ok: local release packaging, purity, TLS rotation, and clean shutdown passed"
     );
     Ok(())
+}
+
+/// Replaces each library archive only after Cargo verifies both packages offline.
+async fn package_libraries(root: &Path, meta: &WorkspaceMetadata) -> Result<(), String> {
+    let output = meta.target_directory.join("package");
+    fs::create_dir_all(&output).map_err(|err| format!("create {}: {err}", output.display()))?;
+    // Cargo 1.94.1 can leave old bytes at the end of a shorter archive in
+    // both the temporary registry and the output directory. Isolate both.
+    let work = TempWorkDir::new_in(&output, "libraries")?;
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .env("CARGO_BUILD_BUILD_DIR", work.path())
+        .args([
+            "package",
+            "--locked",
+            "--offline",
+            "--allow-dirty",
+            "--target-dir",
+        ])
+        .arg(work.path());
+    let mut archives = Vec::new();
+    for lib in meta.packages.iter().filter(|pkg| pkg.publish.is_none()) {
+        cmd.arg("-p").arg(&lib.name);
+        archives.push(format!("{}-{}.crate", lib.name, lib.version));
+    }
+    run_checked_async(&mut cmd, "cargo package carozo-crypto carozo").await?;
+    for name in archives {
+        fs::rename(work.path().join("package").join(&name), output.join(&name))
+            .map_err(|err| format!("replace {name}: {err}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Keep the path dependency so Cargo must verify the temporary registry.
+    async fn libraries() -> Result<(TempWorkDir, WorkspaceMetadata), String> {
+        let project = TempWorkDir::new("repackage")?;
+        project.write_file(
+            "Cargo.toml",
+            r#"[workspace]
+members = ["carozo", "carozo-crypto"]
+resolver = "3"
+"#,
+            0o600,
+        )?;
+        for name in ["carozo", "carozo-crypto"] {
+            let mut manifest = format!(
+                r#"[package]
+name = "{name}"
+version = "1.2.3"
+edition = "2024"
+"#
+            );
+            if name == "carozo" {
+                manifest.push_str(
+                    r#"[dependencies]
+carozo-crypto = { path = "../carozo-crypto", version = "1.2.3" }
+"#,
+                );
+            }
+            project.write_file(&format!("{name}/Cargo.toml"), manifest, 0o600)?;
+            project.write_file(&format!("{name}/src/lib.rs"), "", 0o600)?;
+        }
+        let root = project.path();
+        let mut lock = Command::new("cargo");
+        lock.current_dir(root)
+            .args(["generate-lockfile", "--offline"]);
+        run_checked_async(&mut lock, "generate test lockfile").await?;
+        let mut meta = load_workspace_metadata(root)?;
+        meta.target_directory = root.join("isolated-target");
+        Ok((project, meta))
+    }
+
+    #[tokio::test]
+    async fn repackaging_replaces_longer_archives_exactly() -> Result<(), String> {
+        let (project, meta) = libraries().await?;
+        let root = project.path();
+        let package = meta.target_directory.join("package");
+        package_libraries(root, &meta).await?;
+        let registry = package.join("tmp-registry/carozo-crypto-1.2.3.crate");
+        fs::create_dir_all(package.join("tmp-registry")).unwrap();
+        let stale = vec![0; 8192];
+        fs::write(&registry, &stale).unwrap();
+        let archive = package.join("carozo-1.2.3.crate");
+        let expected = fs::read(&archive).unwrap();
+        assert!(!expected.is_empty());
+        fs::write(&archive, vec![0; expected.len() + 100]).unwrap();
+        package_libraries(root, &meta).await?;
+        let actual = fs::read(&archive).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+        assert_eq!(fs::read(registry).unwrap(), stale);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_verification_preserves_both_previous_archives() -> Result<(), String> {
+        let (project, meta) = libraries().await?;
+        let package = meta.target_directory.join("package");
+        fs::create_dir_all(&package).unwrap();
+        let archives = ["carozo-1.2.3.crate", "carozo-crypto-1.2.3.crate"];
+        for name in archives {
+            fs::write(package.join(name), name).unwrap();
+        }
+        project.write_file(
+            "carozo/src/lib.rs",
+            r#"compile_error!("verification sentinel");"#,
+            0o600,
+        )?;
+        let error = package_libraries(project.path(), &meta).await.unwrap_err();
+        assert!(error.contains("verification sentinel"), "{error}");
+        for name in archives {
+            assert_eq!(fs::read_to_string(package.join(name)).unwrap(), name);
+        }
+        assert_eq!(fs::read_dir(package).unwrap().count(), archives.len());
+        Ok(())
+    }
 }
