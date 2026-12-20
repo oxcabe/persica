@@ -1,37 +1,41 @@
 # Persica How-To Guides
 
-These task-oriented guides provide step-by-step procedures for deploying, securing, operating, and verifying `persica`. Each guide covers prerequisites, exact commands, verification checks, and rollback steps.
+If you have yet to run Persica, [try a local sign-in](../tutorials/first-sign-in.md). Use these guides when you have a specific task.
 
-## Deployment and Core Infrastructure
+## Applications and Sign-In
 
-Use these guides to provision keys, enable TLS 1.3, and run `persica` with durable storage:
+Choose the guide that matches how a user or service gets access.
 
-- [Managing Signing Keys, Automatic HTTPS, and Credentials](manage-keys-and-tls.md): Scaffold a non-fixture deployment offline, generate mode-`0600` keys and password verifiers, and configure `files`, `internal`, or `acme` TLS 1.3 transport.
-- [Deploying with PostgreSQL Persistence](deploy-with-postgresql.md): Store runtime grants, sessions, and audit logs in PostgreSQL 18 with embedded migrations and loopback transport guards.
-- [Deploying on Kubernetes at Cloud Scale](deploy-on-kubernetes.md): Run stateless replicas with hardened Kustomize manifests, a PostgreSQL 18 mutual TLS sidecar, `cert-manager` P-384 renewal, declarative reconciliation, and OTLP trace export.
-- [Backing Up and Restoring PostgreSQL State](backup-and-restore.md): Take logical PostgreSQL backups, restore state into a clean target database, and confirm that active grants survive.
+- [Connect a server-side web application](connect-a-web-app.md)
+- [Configure passkeys and one-time passwords](configure-passkeys-and-totp.md)
+- [Request a service token](configure-services-par-and-dpop.md)
+- [Push an authorization request](push-authorization-requests.md)
+- [Verify a proof-bound request at an API](verify-dpop-requests.md)
+- [Check or revoke a token](revoke-and-introspect-tokens.md)
 
-## Day-2 Operations and Protection
+## Workloads and Delegation
 
-Use these guides to administer live instances, rotate keys, revoke tokens, and tune abuse controls:
+Choose the source of the workload identity or the delegated access.
 
-- [Operate the Administrative API and Prometheus Metrics](operate-admin-api-and-metrics.md): Enable the isolated `[admin]` listener, manage clients and principals over REST or unary gRPC, query audit logs, and scrape Prometheus metrics.
-- [Rotating Signing Keys Without Downtime](rotate-signing-keys.md): Pre-publish classical or `ML-DSA` replacement keys, promote active keys live via `SIGHUP` or the admin API, honor retention windows, and roll back safely.
-- [Revoke and Introspect Tokens](revoke-and-introspect-tokens.md): Provision confidential client verifiers, rotate refresh tokens, revoke active grants, introspect token state, and verify revocation latency guarantees.
-- [Configure Lockout Policy and Per-Peer Rate Limits](configure-lockout-and-rate-limits.md): Tune sign-in lockout thresholds and per-peer HTTP rate limits, clear active lockouts, and roll back policy changes.
+- [Exchange a cloud workload identity](federate-cloud-workloads.md)
+- [Use SPIRE with mutual TLS](integrate-spire.md)
+- [Authorize an MCP agent](authorize-mcp-agents.md)
 
-## MFA, Services, Workloads, and AI Agents
+## Deployment and Recovery
 
-Use these guides to configure phishing-resistant human sign-in, backend service authentication, workload federation, and MCP agent authorization:
+Use an isolated environment to rehearse startup, migration, and recovery.
 
-- [Configuring WebAuthn Passkeys and TOTP Multi-Factor Authentication](configure-passkeys-and-totp.md): Enable resident passkeys, RFC 6238 TOTP codes, and single-use recovery codes, verify assurance claims, and reset lost factors.
-- [Configuring Service Accounts, Pushed Authorization Requests, and DPoP](configure-services-par-and-dpop.md): Provision confidential clients with `private_key_jwt`, require pushed authorization requests, and enforce DPoP sender-constrained access tokens.
-- [Federating Cloud Workloads and Governing Non-Human Identities](federate-cloud-workloads.md): Configure external trusted issuers, dedicated mutual TLS and SPIFFE trust bundles, delegation-only token exchange, per-client quotas, and instant workload suspension.
-- [Integrate SPIRE Workload Identities](integrate-spire.md): Connect SPIRE X.509-SVID live-reloading mutual TLS or JWT-SVID federation to `persica` OAuth 2.1 token brokering.
-- [Authorizing MCP Clients and Enterprise Agents](authorize-mcp-agents.md): Enable Client ID Metadata Documents (CIMD), configure RFC 9396 `authorization_details`, enforce RFC 9470 step-up authentication, and configure two-leg ID-JAG federation.
+- [Generate keys, configure HTTPS, and start with Compose](manage-keys-and-tls.md)
+- [Run Persica with PostgreSQL](deploy-with-postgresql.md)
+- [Deploy replicas on Kubernetes](deploy-on-kubernetes.md)
+- [Back up and restore PostgreSQL](backup-and-restore.md)
+- [Verify a build or roll back a deployment](verify-and-rollback.md)
 
-## Builds, Verification Gates, and Release Checks
+## Administration and Monitoring
 
-Use this guide to run local quality gates, runtime evidence suites, and safe rollbacks:
+Use the separate administrative listener to manage a running deployment.
 
-- [Verifying Builds, Running Gates, and Rolling Back](verify-and-rollback.md): Enter the Nix shell, run `cargo xtask` gates and hermetic flake checks, audit dependencies, stop `persica` cleanly, and reverse binary or configuration changes.
+- [Manage clients, read audit events, and collect metrics](operate-admin-api-and-metrics.md)
+- [Rotate signing keys across replicas](rotate-signing-keys.md)
+- [Set lockout and rate limits](configure-lockout-and-rate-limits.md)
+- [Diagnose a failure](../reference/failure-analysis.md)

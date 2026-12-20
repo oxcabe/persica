@@ -16,8 +16,7 @@ PostgreSQL mark
     Trademarks remain the property of their respective owners.
     Source: https://simpleicons.org/
 
-IBM Plex Sans, IBM Plex Mono, and Cormorant Garamond
+IBM Plex Sans and IBM Plex Mono
     The embedded font subsets use the SIL Open Font License 1.1.
-    Sources: https://github.com/IBM/plex/blob/master/LICENSE.txt
-             https://github.com/CatharsisFonts/Cormorant/blob/master/OFL.txt
+    Source: https://github.com/IBM/plex/blob/master/LICENSE.txt
     Copyright and license terms: licenses/fonts.txt
