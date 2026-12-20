@@ -562,10 +562,10 @@ fn postgres_client_capacity_preserves_discovery_at_restart() {
     .expect("discovery at both limits");
     assert_eq!(response.status(), 200);
     let metadata: Value = serde_json::from_slice(response.body()).unwrap();
-    assert_eq!(
-        metadata["scopes_supported"].as_array().unwrap().len(),
-        MAX_DISCOVERY_TOKENS
-    );
+    let scopes = metadata["scopes_supported"].as_array().unwrap();
+    assert_eq!(scopes.len(), MAX_DISCOVERY_TOKENS);
+    assert!(scopes.iter().any(|scope| scope == "scope:0"));
+    assert!(scopes.iter().any(|scope| scope == "Scope:0"));
     let _ = server.shutdown_graceful(Duration::from_secs(5));
 }
 

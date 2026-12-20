@@ -106,8 +106,9 @@ pub async fn client_scope_capacity(
     assert_eq!(admin.put(client("shared", "extra:d"), now).await, Err(full));
     assert_eq!(lookup.find(shared_id.clone()).await, Ok(Some(shared)));
     assert_eq!(admin.delete(shared_id).await, Ok(Deletion::Deleted));
+    // The registry already contains `scope:0`. Changing the case uses a new slot.
     assert_eq!(
-        admin.register(client("retry", "extra:d"), now).await,
+        admin.register(client("retry", "Scope:0"), now).await,
         Err(full)
     );
 
@@ -116,7 +117,7 @@ pub async fn client_scope_capacity(
         Ok(Deletion::Deleted)
     );
     assert_eq!(
-        admin.put(client("retry", "extra:d"), now).await,
+        admin.put(client("retry", "Scope:0"), now).await,
         Ok(ClientPutOutcome::Created)
     );
 }

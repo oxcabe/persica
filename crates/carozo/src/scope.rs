@@ -17,47 +17,21 @@ const MAX_TOKEN_LENGTH: usize = 128;
 
 /// A parsed set of permissions that a client requests or receives.
 ///
-/// RFC 6749 section 3.3 defines the value as one or more space-delimited
-/// tokens, states that their order carries no meaning, and states that each
-/// token adds an access range. A scope therefore has one canonical form: the
-/// distinct tokens in byte order, separated by one space.
-///
-/// # The Case Rule
-///
-/// The RFC calls the tokens case-sensitive, and the same section leaves the
-/// token vocabulary to the authorization server. This server defines its
-/// vocabulary in the lower case and folds the ASCII upper case on input, so
-/// `Example:Read`, `example:read`, and `EXAMPLE:READ` are one value. The fold is
-/// total over the accepted alphabet and idempotent, so a registered scope
-/// cannot be shadowed by a case variant of itself, and no second representation
-/// of one set can exist. A token that carries a byte outside the accepted
-/// alphabet is refused rather than folded.
-///
-/// # The Accepted Alphabet
-///
-/// The accepted alphabet is the exact RFC 6749 section 3.3 `scope-token`
-/// grammar (`%x21 / %x23-5B / %x5D-7E`), excluding only space (`0x20`), double
-/// quote (`0x22`), and backslash (`0x5C`). HTML output encoding belongs
-/// strictly to the HTML rendering adapter rather than to
-/// domain token parsing.
+/// RFC 6749 section 3.3 defines a scope as a space-delimited set of
+/// case-sensitive tokens. The parser accepts the `scope-token` alphabet
+/// (`%x21 / %x23-5B / %x5D-7E`). HTML renderers must escape these tokens.
 ///
 /// # Security invariant
 ///
-/// Duplicate, reordered, and mixed-case input produce one representation,
-/// because construction sorts, removes duplicates, and folds case. A caller
-/// that compares two `Scope` values therefore compares two sets, and a
-/// duplicated or reordered grant cannot widen an access range. The type has no
-/// `From<String>` and no public field, so a value that this type did not
-/// canonicalize cannot enter the domain.
+/// Construction preserves each token, sorts the tokens in byte order, and
+/// removes exact duplicates. Reordering or repeating a token cannot widen a
+/// grant. Only the exact `openid` token requests OpenID Connect.
 ///
 /// ```
 /// # use carozo::Scope;
-/// let first = Scope::parse("Example:Read example:write").unwrap();
-/// let second = Scope::parse("example:write  example:read").ok();
-/// assert!(second.is_none(), "a repeated space is a malformed value");
-/// let third = Scope::parse("EXAMPLE:WRITE example:read").unwrap();
-/// assert_eq!(first.to_string(), third.to_string());
-/// assert_eq!(first.to_string(), "example:read example:write");
+/// let scope = Scope::parse("example:read Example:Read example:read").unwrap();
+/// assert_eq!(scope.to_string(), "Example:Read example:read");
+/// assert!(!scope.contains("EXAMPLE:READ"));
 /// ```
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Scope {
@@ -86,12 +60,8 @@ impl Scope {
     ///
     /// # Security invariant
     ///
-    /// The scan is linear in the input length and touches each byte once, so a
-    /// hostile value cannot cause backtracking. The token count and the token
-    /// length are bounded, so a received value cannot grow the stored set
-    /// without limit. Every accepted token is folded to the lower case and the
-    /// result is sorted and deduplicated, so two inputs that denote one set
-    /// produce one value.
+    /// The linear scan bounds token length and counts all input tokens,
+    /// including duplicates, before sorting and removing exact duplicates.
     ///
     /// # Error Conditions
     ///
@@ -108,7 +78,7 @@ impl Scope {
             if tokens.len() == MAX_TOKENS {
                 return Err(ScopeError::TooManyTokens);
             }
-            tokens.push(fold_token(raw)?);
+            tokens.push(parse_token(raw)?);
         }
         tokens.sort_unstable();
         tokens.dedup();
@@ -142,16 +112,13 @@ impl Scope {
     ///
     /// # Security invariant
     ///
-    /// The argument is folded and validated by the same rule as
-    /// [`Scope::parse`], so `contains` and `parse` cannot disagree about which
-    /// token a value denotes. A malformed argument reports `false`, so a check
-    /// that names a token outside the alphabet cannot widen a grant.
+    /// Only an exact match for a validated token grants access. A malformed
+    /// token or a different spelling cannot match.
     #[must_use]
     pub fn contains(&self, token: &str) -> bool {
-        let Ok(folded) = fold_token(token) else {
-            return false;
-        };
-        self.tokens.binary_search(&folded).is_ok()
+        self.tokens
+            .binary_search_by(|candidate| candidate.as_str().cmp(token))
+            .is_ok()
     }
 
     /// Returns the tokens in the canonical order.
@@ -195,9 +162,7 @@ impl Scope {
     /// variants or duplicate tokens.
     #[must_use]
     pub fn is_subset_of(&self, other: &Scope) -> bool {
-        self.tokens
-            .iter()
-            .all(|token| other.tokens.binary_search(token).is_ok())
+        self.tokens().all(|token| other.contains(token))
     }
 
     /// Returns the canonical intersection of `self` and `other`.
@@ -211,7 +176,7 @@ impl Scope {
         let tokens = self
             .tokens
             .iter()
-            .filter(|token| other.tokens.binary_search(token).is_ok())
+            .filter(|token| other.contains(token))
             .cloned()
             .collect();
         Scope { tokens }
@@ -221,17 +186,13 @@ impl Scope {
     ///
     /// # Security invariant
     ///
-    /// Applies the same case-folding validation as [`Scope::contains`] so
-    /// removing `"openid"` removes every case variant unambiguously.
+    /// Removing `openid` leaves distinct tokens such as `OpenID` intact.
     #[must_use]
     pub fn without(&self, token: &str) -> Scope {
-        let Ok(folded) = fold_token(token) else {
-            return self.clone();
-        };
         let tokens = self
             .tokens
             .iter()
-            .filter(|candidate| candidate.as_str() != folded.as_str())
+            .filter(|candidate| candidate.as_str() != token)
             .cloned()
             .collect();
         Scope { tokens }
@@ -257,30 +218,22 @@ impl fmt::Display for Scope {
     }
 }
 
-/// Validates one scope token and folds ASCII uppercase bytes to lowercase.
-fn fold_token(raw: &str) -> Result<String, ScopeError> {
+/// Validates one scope token before copying its exact bytes.
+fn parse_token(raw: &str) -> Result<String, ScopeError> {
     if raw.is_empty() {
         return Err(ScopeError::EmptyToken);
     }
     if raw.len() > MAX_TOKEN_LENGTH {
         return Err(ScopeError::TokenTooLong);
     }
-    let mut token = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        let folded = byte.to_ascii_lowercase();
-        if !is_token_byte(folded) {
-            return Err(ScopeError::ForbiddenCharacter);
-        }
-        token.push(char::from(folded));
+    if !raw.bytes().all(is_token_byte) {
+        return Err(ScopeError::ForbiddenCharacter);
     }
-    Ok(token)
+    Ok(raw.to_owned())
 }
 
-/// Reports whether a folded byte belongs to the RFC 6749 section 3.3 scope
+/// Reports whether a byte belongs to the RFC 6749 section 3.3 scope
 /// token alphabet (`%x21 / %x23-5B / %x5D-7E`).
-///
-/// The double quote, the backslash, and the space are outside it, and
-/// uppercase letters are absent because the caller folds them first.
 const fn is_token_byte(byte: u8) -> bool {
     byte == b'!' || (byte >= b'#' && byte <= b'[') || (byte >= b']' && byte <= b'~')
 }
@@ -447,9 +400,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// The bytes that a scope token can carry, including uppercase bytes that
-    /// the parser folds and the four HTML punctuation bytes admitted by
-    /// RFC 6749 section 3.3 (`&`, `'`, `<`, and `>`).
+    /// Sample scope bytes include both letter cases and HTML punctuation.
     const ALPHABET: &[u8] = b"abcxyz019:.-_~/!@#$%&'()*+,;<=>?[]^`{|}ABCXYZ";
 
     fn token_strategy() -> impl Strategy<Value = String> {
@@ -461,43 +412,22 @@ mod tests {
         proptest::collection::vec(token_strategy(), 1..=8)
     }
 
-    fn fold(token: &str) -> String {
-        token
-            .bytes()
-            .map(|byte| char::from(byte.to_ascii_lowercase()))
-            .collect()
-    }
-
-    fn canonical(tokens: &[String]) -> String {
-        let mut distinct: Vec<String> = tokens.iter().map(|token| fold(token)).collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        distinct.join(" ")
-    }
-
     proptest! {
-        // Duplicates, a new order, and a mixed case all produce the one
-        // canonical serialization of the set.
         #[test]
-        fn duplicates_order_and_case_have_one_representation(
+        fn duplicates_and_order_do_not_change_token_spelling(
             tokens in token_set_strategy(),
             order in proptest::collection::vec(any::<u8>(), 1..=8),
             repeats in 1usize..=3,
         ) {
-            let mut value = tokens
-                .iter()
-                .map(|token| fold(token).to_ascii_uppercase())
-                .collect::<Vec<String>>();
-            for _ in 1..repeats {
-                value.extend(tokens.iter().map(|token| fold(token)));
-            }
+            let expected: BTreeSet<_> = tokens.iter().map(String::as_str).collect();
+            let mut value = tokens.iter().map(String::as_str).collect::<Vec<_>>().repeat(repeats);
             value.sort_by_key(|token| {
                 let sum: u32 = token.bytes().map(u32::from).sum();
                 sum + u32::from(order[sum as usize % order.len()])
             });
             let input = value.join(" ");
             let parsed = Scope::parse(&input).expect("the tokens are in the alphabet");
-            prop_assert_eq!(parsed.to_string(), canonical(&tokens));
+            prop_assert!(parsed.tokens().eq(expected));
             let rendered = parsed.to_string();
             let reparsed = Scope::parse(&rendered).expect("the canonical form parses");
             prop_assert_eq!(&reparsed, &parsed);
@@ -510,7 +440,8 @@ mod tests {
             let parsed = Scope::parse(&tokens.join(" ")).expect("the tokens are in the alphabet");
             for token in &tokens {
                 prop_assert!(parsed.contains(token));
-                prop_assert!(parsed.contains(&fold(token).to_ascii_uppercase()));
+                let upper = token.to_ascii_uppercase();
+                prop_assert_eq!(parsed.contains(&upper), tokens.contains(&upper));
             }
             prop_assert!(!parsed.contains("a-token-that-nobody-registered"));
         }
@@ -525,10 +456,23 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_token_appears_once() {
+    fn only_exact_duplicates_collapse() {
         let scope = Scope::parse("read read READ Read").expect("a valid value");
-        assert_eq!(scope.len(), 1);
-        assert_eq!(scope.to_string(), "read");
+        assert_eq!(scope.len(), 3);
+        assert_eq!(scope.to_string(), "READ Read read");
+    }
+
+    #[test]
+    fn set_operations_match_reserved_tokens_exactly() {
+        let scopes = Scope::parse("OpenID Profile Email openid").unwrap();
+        let oidc = Scope::parse("openid profile email").unwrap();
+        let custom = scopes.without("openid");
+        assert_eq!(custom.to_string(), "Email OpenID Profile");
+        assert!(!custom.contains("openid"));
+        assert!(!custom.is_subset_of(&oidc));
+        assert!(!oidc.is_subset_of(&scopes));
+        assert_eq!(scopes.intersection(&oidc).to_string(), "openid");
+        assert_eq!(scopes.without("OPENID"), scopes);
     }
 
     #[test]
@@ -634,7 +578,7 @@ mod tests {
         assert_eq!(at_limit.len(), MAX_DISCOVERY_TOKENS);
 
         // Adding a 1,025th distinct token fails cleanly without panicking.
-        let overflow_scope = Scope::parse("overflow:token").expect("valid scope");
+        let overflow_scope = Scope::parse("C00:t00").expect("case variant of c00:t00");
         exact_scopes.push(overflow_scope);
         assert_eq!(
             DiscoveryScopes::from_scopes(exact_scopes.iter()),
@@ -652,10 +596,10 @@ mod tests {
         let single = Scope::parse("Write Read").expect("valid scope");
         let converted = DiscoveryScopes::from_scope(&single);
         assert_eq!(converted.len(), 2);
-        assert_eq!(converted.to_string(), "read write");
+        assert_eq!(converted.to_string(), "Read Write");
         assert_eq!(
             converted.tokens().collect::<Vec<_>>(),
-            vec!["read", "write"]
+            vec!["Read", "Write"]
         );
     }
 

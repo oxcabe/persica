@@ -1911,7 +1911,7 @@ introspect_audiences = ["https://api.example.test"]
     let create_payload = serde_json::json!({
         "identifier": "ephemeral-svc",
         "client_type": "web",
-        "scopes": ["api:read"],
+        "scopes": ["Api:Read", "OpenID"],
         "audience": ["https://api.example.test"],
         "secret_verifier": secret_hash,
         "grant_types": ["client_credentials"],
@@ -1946,13 +1946,14 @@ introspect_audiences = ["https://api.example.test"]
             Method::POST,
             "/oauth2/token",
             tok_headers,
-            Bytes::from_static(b"grant_type=client_credentials&scope=api:read"),
+            Bytes::from_static(b"grant_type=client_credentials&scope=OpenID+Api:Read"),
         )
         .await;
     assert_eq!(tok_resp.status(), StatusCode::OK);
     let tok_json: serde_json::Value =
         serde_json::from_slice(&tok_resp.into_body().collect().await.unwrap().to_bytes())
             .expect("token json");
+    assert_eq!(tok_json["scope"], "Api:Read OpenID");
     let access_token = tok_json["access_token"].as_str().expect("access token");
 
     // 3. Introspect before deletion -> active: true.
@@ -1983,6 +1984,7 @@ introspect_audiences = ["https://api.example.test"]
         serde_json::from_slice(&before_resp.into_body().collect().await.unwrap().to_bytes())
             .expect("introspect json");
     assert_eq!(before_json["active"], true);
+    assert_eq!(before_json["scope"], "Api:Read OpenID");
 
     // 4. Delete the client via Admin API.
     let del_resp = admin_routes

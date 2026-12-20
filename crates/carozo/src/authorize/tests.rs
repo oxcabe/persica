@@ -505,6 +505,31 @@ fn a_scope_outside_the_registration_is_refused() {
 }
 
 #[test]
+fn authorization_requires_the_registered_scope_spelling() {
+    let registered = Client::new(
+        ClientId::parse(CLIENT_ID).unwrap(),
+        RegisteredRedirects::new(ClientType::Web, &[REDIRECT]).unwrap(),
+        Scope::parse("Example:Read").unwrap(),
+        Audience::parse_single("https://api.example.test").unwrap(),
+    );
+    let harness = Harness::new(vec![registered]);
+    let denied = harness.run(&with("scope", "example:read")).unwrap();
+    assert_eq!(
+        redirected_of(&denied).map(|error| error.error().code()),
+        Some(ErrorCode::InvalidScope)
+    );
+    assert!(harness.sessions.parked_entries().is_empty());
+
+    let accepted = harness.run(&with("scope", "Example:Read")).unwrap();
+    let form = form_of(&accepted).expect("the registered scope matches");
+    assert_eq!(form.scopes().to_string(), "Example:Read");
+    assert_eq!(
+        harness.sessions.parked_entries()[0].1.scopes(),
+        form.scopes()
+    );
+}
+
+#[test]
 fn a_malformed_scope_is_refused() {
     for value in ["example:read%20%20example:write", "%22", "read%22write"] {
         let harness = Harness::new(vec![client()]);
