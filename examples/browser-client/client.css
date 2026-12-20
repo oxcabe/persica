@@ -1,0 +1,91 @@
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#111214, #f2f3f5);
+  --paper: light-dark(#fff, #16191d);
+  --accent: light-dark(#0f4c81, #6cb0f5);
+  --hover: light-dark(#0b3a63, #8cc2f8);
+  --muted: light-dark(#52555a, #b6bbc3);
+  --line: light-dark(#c6c8cb, #474c53);
+  font: 1rem/1.5 system-ui, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  accent-color: var(--accent);
+  scrollbar-color: var(--muted) var(--paper);
+}
+
+body { margin: 0; }
+main {
+  max-width: 39rem;
+  margin: clamp(2rem, 9vh, 6rem) auto;
+  padding-inline: 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+h1, h2 {
+  margin: 0;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+h1 { font-size: clamp(1.625rem, 5vw, 2rem); }
+h2 { font-size: 1.125rem; }
+p { margin: 0.75rem 0 0; }
+section { margin-block: 2rem; }
+dl {
+  margin: 0.75rem 0 0;
+  display: grid;
+  grid-template-columns: 13rem minmax(0, 1fr);
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--line);
+}
+
+dt, dd { padding-block: 0.625rem; border-top: 1px solid var(--line); }
+dt { color: var(--muted); }
+dt:last-of-type, dd:last-of-type { padding-bottom: 0; }
+dd, pre, code { font: 0.9375rem/1.6 ui-monospace, monospace; }
+dd { margin: 0; user-select: all; }
+#claim-status, #claim-sub { font-weight: 700; }
+pre { white-space: pre-wrap; font-size: 0.875rem; }
+details { margin-block: 1rem; }
+a, summary { color: var(--accent); text-underline-offset: 0.2em; }
+summary { padding-block: 0.625rem; cursor: pointer; font-weight: 600; }
+a:hover, summary:hover { color: var(--hover); text-decoration: underline; }
+label { display: block; margin-block: 0.75rem 0.25rem; }
+input, button {
+  min-height: 2.75rem;
+  box-sizing: border-box;
+  font: inherit;
+  border-radius: 4px;
+}
+
+input {
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  background: var(--paper);
+  color: inherit;
+  border: 1px solid var(--muted);
+  caret-color: var(--accent);
+}
+
+button {
+  background: var(--accent);
+  color: var(--paper);
+  border: 1px solid transparent;
+  cursor: pointer;
+  padding: 0.625rem 1.5rem;
+  font-weight: 600;
+}
+
+button:enabled:hover { background: var(--hover); }
+button:active { border-color: currentColor; }
+button:disabled { background: var(--muted); cursor: wait; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+::selection { color: var(--paper); background: var(--accent); }
+
+@media (max-width: 38rem) {
+  dl { display: block; }
+  dt { padding-bottom: 0; font-size: 0.875rem; }
+  dd { padding-top: 0.125rem; border-top: none; }
+  button { width: 100%; }
+}

@@ -1,7 +1,7 @@
 //! Local sign-in exercise with fresh server keys and a disposable Firefox profile.
 //!
 //! Only the new profile trusts the temporary CA. The callback listener serves
-//! two fixed assets and never writes authorization responses to a log.
+//! three fixed assets and never writes authorization responses to a log.
 
 use std::env;
 use std::fs;
@@ -39,6 +39,7 @@ pub(super) async fn run(root: &Path) -> Result<(), String> {
     let assets = Assets {
         page: read("index.html")?,
         script: read("app.js")?,
+        style: read("client.css")?,
     };
     let listener = TcpListener::bind(CALLBACK_HOST)
         .await
@@ -126,10 +127,11 @@ async fn serve(listener: TcpListener, assets: Arc<Assets>) -> Result<(), String>
     }
 }
 
-/// Both files come from the checkout before the listener starts.
+/// All files come from the checkout before the listener starts.
 struct Assets {
     page: String,
     script: String,
+    style: String,
 }
 
 impl Assets {
@@ -168,6 +170,9 @@ impl Assets {
             (Some(CALLBACK_HOST), Some("/app.js")) => {
                 ("200 OK", "text/javascript", self.script.as_str())
             }
+            (Some(CALLBACK_HOST), Some("/client.css")) => {
+                ("200 OK", "text/css", self.style.as_str())
+            }
             _ => ("404 Not Found", "text/plain", ""),
         };
         let headers = format!(
@@ -197,6 +202,7 @@ mod tests {
         let assets = Assets {
             page: "page".into(),
             script: "script".into(),
+            style: "style".into(),
         };
         assets.respond(server).await.unwrap();
         let mut response = String::new();
@@ -219,6 +225,9 @@ mod tests {
         let script = request("GET", "/app.js", CALLBACK_HOST).await;
         assert!(script.contains("Content-Type: text/javascript"));
         assert!(script.ends_with("\r\n\r\nscript"));
+        let style = request("GET", "/client.css", CALLBACK_HOST).await;
+        assert!(style.contains("Content-Type: text/css"));
+        assert!(style.ends_with("\r\n\r\nstyle"));
     }
 
     #[tokio::test]

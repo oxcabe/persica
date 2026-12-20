@@ -519,6 +519,8 @@
     const scopeInput = document.getElementById("scope");
     const startButton = document.getElementById("start");
     const enrollLink = document.getElementById("enroll-passkey");
+    const demo = document.getElementById("demo");
+    const results = document.getElementById("results");
     const statusLine = document.getElementById("status");
     const outputBlock = document.getElementById("output");
 
@@ -541,15 +543,13 @@
       outputBlock.textContent = value;
     }
 
-    function resetClaims(statusText) {
-      claimNodes.status.textContent = statusText;
-      claimNodes.sub.textContent = "-";
-      claimNodes.acr.textContent = "-";
-      claimNodes.amr.textContent = "-";
-      claimNodes.strength.textContent = "-";
-      claimNodes.authTime.textContent = "-";
-      claimNodes.nonce.textContent = "-";
-      claimNodes.algKid.textContent = "-";
+    function resetClaims() {
+      results.hidden = true;
+      demo.hidden = false;
+      for (const node of Object.values(claimNodes)) {
+        node.textContent = "";
+      }
+      showOutput("");
     }
 
     function renderVerifiedClaims(result) {
@@ -562,6 +562,8 @@
       claimNodes.authTime.textContent = formatAuthTime(claims.auth_time);
       claimNodes.nonce.textContent = claims.nonce;
       claimNodes.algKid.textContent = header.alg + " / " + header.kid;
+      demo.hidden = true;
+      results.hidden = false;
     }
 
     function syncEnrollLink() {
@@ -628,9 +630,8 @@
         nonce,
       });
 
-      resetClaims("Pending authorization");
+      resetClaims();
       showStatus("Redirecting to the authorization endpoint at " + issuer + ".");
-      showOutput("");
       window.location.assign(issuer + "/oauth2/authorize?" + query.toString());
     }
 
@@ -687,13 +688,7 @@
       });
 
       renderVerifiedClaims(verification);
-      showStatus(
-        "ID token verified for subject " +
-          verification.claims.sub +
-          " (" +
-          verification.authStrength +
-          ").",
-      );
+      showStatus("The app verified the ID token for " + verification.claims.sub + ".");
       showOutput(
         JSON.stringify(
           {
@@ -731,7 +726,7 @@
       history.replaceState(null, "", window.location.pathname);
 
       if (flow === null) {
-        resetClaims("Not verified");
+        resetClaims();
         showStatus(
           "This page holds no verifier, state, or nonce for this callback. Start the flow again.",
         );
@@ -744,7 +739,7 @@
       syncEnrollLink();
 
       if (!constantTimeEqual(state, flow.state)) {
-        resetClaims("Verification failed");
+        resetClaims();
         showStatus(
           "The returned state does not match the stored state, so this page discards the callback.",
         );
@@ -753,7 +748,7 @@
 
       // RFC 9207 section 2 requires exact issuer identification on the callback.
       if (iss !== flow.issuer) {
-        resetClaims("Verification failed");
+        resetClaims();
         showStatus(
           "The callback names issuer " +
             String(iss) +
@@ -769,14 +764,13 @@
       clearFlowStorage();
 
       if (error !== null) {
-        resetClaims("Authorization refused");
+        resetClaims();
         showStatus("The server refused the authorization request with error " + error + ".");
-        showOutput("");
         return;
       }
 
       if (code === null || code.length === 0) {
-        resetClaims("Verification failed");
+        resetClaims();
         showStatus("The callback carries no authorization code. Start the flow again.");
         return;
       }
@@ -784,12 +778,11 @@
       try {
         await exchangeAndVerify(code, flow);
       } catch (exchangeError) {
-        resetClaims("Verification failed");
+        resetClaims();
         showStatus(
           "Token exchange or ID token verification failed: " +
             describeNetworkError(exchangeError, flow.issuer),
         );
-        showOutput("");
       }
     }
 
@@ -800,7 +793,7 @@
       event.preventDefault();
       startButton.disabled = true;
       startFlow().catch((error) => {
-        resetClaims("Not verified");
+        resetClaims();
         showStatus("The flow stopped: " + errorText(error));
         startButton.disabled = false;
       });
@@ -818,9 +811,9 @@
     }
 
     showStatus(
-      "Configure the issuer and scope, then select Start the flow to sign in at " +
+      "Sign in at " +
         issuerInput.value +
-        ".",
+        " with the test account and approve access. This app checks the signed ID token and shows who signed in.",
     );
   }
 

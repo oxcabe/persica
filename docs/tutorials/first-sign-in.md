@@ -24,12 +24,12 @@ Wait for `Opening http://127.0.0.1:5173/`. Leave the command running. Use the Fi
 
 Stay in the same tab so that the application can match the response to your request.
 
-1. On **Sample OIDC and Passkey Client**, keep the issuer `https://localhost:8080`, client `sample-app`, and scope `openid example:read`. Select **Start the flow**.
+1. On **Persica sign-in example**, keep the defaults under **Request settings**. The app uses the issuer `https://localhost:8080`, client `sample-app`, and scope `openid example:read`. Select **Start the flow**.
 2. On **Sign in**, check that the issuer is `https://localhost:8080`. Enter `demo` in **Name** and `demo-password-for-development` in **Password**. Leave the authenticator code blank and select **Sign in**.
 3. On **Approve access**, check that `sample-app` requests `example:read` and `openid`. Select **Approve**.
-4. Firefox returns to `http://127.0.0.1:5173/callback`. Under **Verified ID Token Claims**, find **Verified** and the subject `demo`.
+4. Firefox returns to `http://127.0.0.1:5173/callback`. Under **Verified ID token claims**, find **Verified** and the subject `demo`.
 
-The authentication methods (`amr`) show `["pwd"]`. The authentication context (`acr`) is `urn:carozo:acr:1`. Under **Verification Details**, check that `iss` is `https://localhost:8080` and `aud` is `sample-app`. The application reports `"has_access_token": true` without displaying the access token.
+The authentication methods (`amr`) show `["pwd"]`. The authentication context (`acr`) is `urn:carozo:acr:1`. Expand **Verification details** and check that `iss` is `https://localhost:8080` and `aud` is `sample-app`. The application reports `"has_access_token": true` without displaying the access token.
 
 You have verified a password sign-in. You can [stop here](#stop-the-exercise) or compare the result with a passkey.
 
