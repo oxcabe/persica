@@ -1,10 +1,8 @@
-//! The token endpoint: the code exchange and the token response.
+//! The OAuth token endpoint (`POST /oauth2/token`).
 //!
-//! The endpoint validates the request media type, hands the body to the core
-//! exchange use case, emits the returned audit trail, and renders the minted
-//! token or denial as JSON. It performs no protocol decision of its own: code
-//! redemption, client binding, proof-key verification, and token signing belong
-//! to the core use case.
+//! Validates the request format and delegates all five grants to [`exchange`].
+//! After emitting the audit trail, the handler distinguishes token issuance,
+//! a DPoP nonce challenge, a client rate limit, and a protocol denial.
 //!
 //! # Security invariant
 //!
@@ -73,8 +71,7 @@ struct TokenJsonResponse<'a> {
     id_token: Option<&'a str>,
 }
 
-/// Answers a code exchange or refresh-token rotation that arrived in the
-/// request body.
+/// Handles a token request and maps the grant outcome to an HTTP response.
 ///
 /// # Security invariant
 ///

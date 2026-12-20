@@ -5,14 +5,10 @@
 //!
 //! # Security invariant
 //!
-//! Unauthenticated requests and public clients are always refused with
-//! `invalid_client` (HTTP 401 with `WWW-Authenticate: Basic`), preventing
-//! anonymous token scanning per RFC 7662 sections 2.1 and 4. A confidential
-//! caller receives active metadata only for tokens issued to its own
-//! `client_id` or carrying an audience matching its configured
-//! `introspect_audiences`. Revoked, rotated, expired, tampered, unknown, and
-//! unauthorized tokens all serialize to exact `{"active":false}` with zero
-//! extra members.
+//! Only authenticated confidential clients can introspect tokens. A caller
+//! can see active metadata for its own tokens and for tokens with a matching
+//! `introspect_audiences` entry. An inactive token and a token outside that
+//! visibility both serialize to `{"active":false}`.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -328,12 +324,11 @@ struct ActiveWire<'a> {
 ///
 /// # Security invariant
 ///
-/// Requires confidential HTTP Basic authentication (`AuthPolicy::ConfidentialOnly`),
-/// checks signature, time bounds, grant revocation state, and
-/// [`Client::can_introspect`] authorization, and returns exact
-/// [`IntrospectionResponse::Inactive`] for every inactive or unauthorized
-/// token. Always emits [`AuditEvent::TokenIntrospected`] without recording raw
-/// token text.
+/// Requires a confidential caller. Checks the stored token and grant state,
+/// validity period, and [`Client::can_introspect`] authorization. For a signed
+/// access token, also checks the signature and claims against the record.
+/// Both active and inactive responses include [`AuditEvent::TokenIntrospected`]
+/// in the decision's audit trail. The event omits the submitted token.
 ///
 /// # Faults
 ///
@@ -400,7 +395,7 @@ pub async fn introspect(
     Ok(Decision::granted(response, audit))
 }
 
-/// Checks whether `raw_token` is an active ES256 `at+jwt` access token that
+/// Checks whether `raw_token` is an active signed `at+jwt` access token that
 /// `caller` is authorized to introspect.
 async fn introspect_access(
     caps: &TokenValidationCaps<'_>,

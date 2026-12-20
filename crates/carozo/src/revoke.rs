@@ -1,18 +1,14 @@
 //! The OAuth 2.0 token revocation endpoint (RFC 7009).
 //!
-//! A client submits a refresh token or an access token to invalidate the
-//! owning grant. Both public clients (identified by `client_id`) and
-//! confidential clients (authenticated via HTTP Basic) can revoke tokens that
-//! belong to them.
+//! A public or confidential client can submit a refresh token or access
+//! token to invalidate the entire grant that issued it.
 //!
 //! # Security invariant
 //!
-//! Revoking either a refresh token or a tracked ES256 access token revokes the
-//! entire owning grant via [`crate::Grants::revoke`]. Submitting an unknown,
-//! expired, already-revoked, malformed, or cross-client token performs no
-//! mutation on another client's grant and still returns `Granted(())` (HTTP
-//! 200), preventing a token-existence oracle while auditing cross-client
-//! attempts as [`AuditEvent::RevocationClientMismatch`].
+//! Only a token record owned by the caller can trigger [`crate::Grants::revoke`].
+//! An unknown or already revoked token and a token owned by another client
+//! produce the same successful outcome. The latter also records
+//! [`AuditEvent::RevocationClientMismatch`].
 
 use crate::audit::{AuditEvent, AuditTrail, Decision, RevocationReason};
 use crate::caps::{ClientAuthCaps, TokenValidationCaps};
@@ -46,10 +42,9 @@ const INVALID_REQUEST: ProtocolError = ProtocolError::new(ErrorCode::InvalidRequ
 ///
 /// # Security invariant
 ///
-/// Authenticates the calling client before consulting the grant store or key
-/// directory. Ignores unrecognized `token_type_hint` values and searches
-/// across both refresh tokens and ES256 access tokens regardless of hint per
-/// RFC 7009 section 2.2. Never revokes a grant owned by another client.
+/// Checks the client before looking up the submitted token. A `token_type_hint`
+/// changes the lookup order only. The caller cannot revoke a grant owned by
+/// another client.
 ///
 /// # Faults
 ///
@@ -154,8 +149,8 @@ async fn resolve_refresh(
     }
 }
 
-/// Attempts to verify and resolve `raw_token` as an ES256 `at+jwt` access
-/// token.
+/// Looks up a signed `at+jwt` by token ID. An expired token can still
+/// identify a grant while the store retains its active record.
 async fn resolve_access(
     caps: &TokenValidationCaps<'_>,
     raw_token: &str,

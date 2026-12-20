@@ -713,20 +713,18 @@ async fn verify_id_jag_assertion(
     }))
 }
 
-/// Processes a Leg 2 Resource Authorization Server `jwt-bearer` exchange for
-/// an `oauth-id-jag+jwt` assertion.
+/// Exchanges an `oauth-id-jag+jwt` assertion at the resource authorization server.
 ///
 /// # Security invariant
 ///
-/// Authenticates the calling confidential client first, requires
-/// `has_jwt_bearer()` and `trusted_issuer.allowed_grants().allows_id_jag()`,
-/// verifies the ID-JAG through [`VerifiedIdJagAssertion::verify`] (strict
-/// single-string `aud == issuer`), enforces exact `verified.client_id() ==
-/// client.id()`, binds the issued access token audience to `verified.resource()`
-/// (verifying client audience authorization and optional requested `resource`
-/// agreement), narrows scopes and optional `authorization_details`, evaluates
-/// sender binding (DPoP or mTLS) BEFORE committing the unconditional single-use
-/// `jti` replay slot, preserves any `act` delegation chain, and emits
+/// The confidential caller must allow the JWT bearer grant. Its identifier
+/// must match the assertion's `client_id`. The trusted issuer must allow
+/// ID-JAG. [`VerifiedIdJagAssertion::verify`] checks that the local issuer is
+/// the sole audience.
+///
+/// The exchange restricts the token to the authorized resource and narrows
+/// scopes and authorization details. It checks sender binding before consuming
+/// the single-use `jti`. It preserves any `act` chain and reports issuance in
 /// [`AuditEvent::IdJagExchanged`].
 async fn issue_id_jag_for_request(
     caps: &TokenCaps<'_>,
