@@ -24,8 +24,17 @@
   const ALLOWED_ALGS = Object.freeze(["ES256", "Ed25519", "EdDSA"]);
   const FORBIDDEN_JWS_HEADERS = Object.freeze(["jwk", "jku", "x5u", "x5c", "crit", "b64"]);
   const PRIVATE_JWK_MEMBERS = Object.freeze(["d", "p", "q", "dp", "dq", "qi", "k"]);
-  const ALLOWED_ACR_VALUES = Object.freeze(["urn:carozo:acr:1", "urn:carozo:acr:2"]);
-  const ALLOWED_AMR_VALUES = Object.freeze(["pwd", "otp", "hwk", "user", "mfa"]);
+  // Persica defines these local assurance levels. The pop method leaves the
+  // key protection mechanism unspecified.
+  const AUTH_STRENGTHS = [
+    { acr: "urn:carozo:acr:1", amr: ["pwd"], label: "Password only" },
+    { acr: "urn:carozo:acr:2", amr: ["pwd", "otp", "mfa"], label: "Password and TOTP" },
+    { acr: "urn:carozo:acr:2", amr: ["pwd", "mfa"], label: "Password and recovery code" },
+    { acr: "urn:carozo:acr:1", amr: ["pop", "user"], label: "Key possession with user presence only" },
+    { acr: "urn:carozo:acr:2", amr: ["pop", "user", "mfa"], label: "Key possession with user verification (MFA)" },
+  ];
+  const ALLOWED_ACR_VALUES = Object.freeze([...new Set(AUTH_STRENGTHS.map((entry) => entry.acr))]);
+  const ALLOWED_AMR_VALUES = Object.freeze([...new Set(AUTH_STRENGTHS.flatMap((entry) => entry.amr))]);
 
   // Flow parameters live for one authorization round trip and are removed only
   // after callback state and issuer validation succeed.
@@ -181,20 +190,23 @@
     return parsed.toString();
   }
 
-  // Summarizes authentication strength from verified acr and amr claims.
+  // Match a complete method set in any order before displaying a strength.
   function describeAuthStrength(acr, amr) {
-    const hasPasskey = amr.includes("hwk");
-    const hasMfa = amr.includes("mfa");
-    if (hasPasskey && hasMfa) {
-      return "Phishing-resistant passkey (hwk) with multi-factor authentication (mfa) at " + acr;
+    if (!ALLOWED_ACR_VALUES.includes(acr)) {
+      throw new Error("The ID token acr claim is missing or unsupported.");
     }
-    if (hasPasskey) {
-      return "Phishing-resistant passkey (hwk) without multi-factor verification at " + acr;
+    if (!Array.isArray(amr) || amr.length === 0 || amr.length > ALLOWED_AMR_VALUES.length) {
+      throw new Error("The ID token amr claim must contain a nonempty array of supported methods.");
     }
-    if (hasMfa) {
-      return "Multi-factor authentication (mfa) using " + amr.join(", ") + " at " + acr;
+    const strength = AUTH_STRENGTHS.find((entry) =>
+      entry.acr === acr &&
+      entry.amr.length === amr.length &&
+      entry.amr.every((method) => amr.includes(method)),
+    );
+    if (!strength) {
+      throw new Error("The ID token acr and amr claims do not match a supported authentication method set.");
     }
-    return "Single-factor authentication (" + amr.join(", ") + ") at " + acr;
+    return strength.label + " at " + acr;
   }
 
   // Finds the unique JWK in jwks.keys matching the protected header kid.
@@ -426,24 +438,6 @@
       (typeof claims.auth_time !== "number" || !Number.isInteger(claims.auth_time))
     ) {
       throw new Error("The ID token has an invalid auth_time claim.");
-    }
-
-    if (typeof claims.acr !== "string" || !ALLOWED_ACR_VALUES.includes(claims.acr)) {
-      throw new Error("The ID token acr claim is missing or unsupported: " + String(claims.acr) + ".");
-    }
-
-    if (!Array.isArray(claims.amr) || claims.amr.length === 0) {
-      throw new Error("The ID token amr claim must be a non-empty array.");
-    }
-    const seenMethods = new Set();
-    for (const method of claims.amr) {
-      if (typeof method !== "string" || !ALLOWED_AMR_VALUES.includes(method)) {
-        throw new Error("The ID token amr claim contains an unsupported method: " + String(method) + ".");
-      }
-      if (seenMethods.has(method)) {
-        throw new Error("The ID token amr claim contains duplicate method " + method + ".");
-      }
-      seenMethods.add(method);
     }
 
     const authStrength = describeAuthStrength(claims.acr, claims.amr);

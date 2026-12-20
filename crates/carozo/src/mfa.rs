@@ -59,7 +59,7 @@ pub enum Acr {
     /// Single-factor authentication (password only or presence-only passkey).
     #[default]
     Level1,
-    /// Multi-factor or user-verified phishing-resistant passkey authentication.
+    /// Password with a second factor or a passkey with user verification.
     Level2,
 }
 
@@ -199,7 +199,7 @@ pub enum AcrValuesError {
     ForbiddenCharacter,
 }
 
-/// One RFC 8176 Authentication Method Reference (`amr`) value.
+/// One registered Authentication Method Reference (`amr`) value.
 ///
 /// # Security invariant
 ///
@@ -210,35 +210,36 @@ pub enum AuthMethod {
     Pwd,
     /// Time-based one-time password (`otp`).
     Otp,
-    /// Proof-of-possession of a hardware-secured cryptographic key (`hwk`).
-    Hwk,
-    /// User presence and verification test on an authenticator (`user`).
+    /// Proof of key possession (`pop`). OpenID Connect EAP ACR Values 1.0,
+    /// section 3, leaves the key protection mechanism unspecified.
+    Pop,
+    /// User presence test (`user`) under RFC 8176, section 2.
     User,
     /// Multiple-factor authentication (`mfa`).
     Mfa,
 }
 
 impl AuthMethod {
-    /// Parses one RFC 8176 `amr` token.
+    /// Parses one supported `amr` token.
     #[must_use]
     pub fn parse(value: &str) -> Option<AuthMethod> {
         match value {
             "pwd" => Some(AuthMethod::Pwd),
             "otp" => Some(AuthMethod::Otp),
-            "hwk" => Some(AuthMethod::Hwk),
+            "pop" => Some(AuthMethod::Pop),
             "user" => Some(AuthMethod::User),
             "mfa" => Some(AuthMethod::Mfa),
             _ => None,
         }
     }
 
-    /// Returns the canonical RFC 8176 token string.
+    /// Returns the registered token string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             AuthMethod::Pwd => "pwd",
             AuthMethod::Otp => "otp",
-            AuthMethod::Hwk => "hwk",
+            AuthMethod::Pop => "pop",
             AuthMethod::User => "user",
             AuthMethod::Mfa => "mfa",
         }
@@ -248,7 +249,7 @@ impl AuthMethod {
         match self {
             AuthMethod::Pwd => 1 << 0,
             AuthMethod::Otp => 1 << 1,
-            AuthMethod::Hwk => 1 << 2,
+            AuthMethod::Pop => 1 << 2,
             AuthMethod::User => 1 << 3,
             AuthMethod::Mfa => 1 << 4,
         }
@@ -265,12 +266,12 @@ impl fmt::Display for AuthMethod {
 const ALL_AUTH_METHODS: [AuthMethod; 5] = [
     AuthMethod::Pwd,
     AuthMethod::Otp,
-    AuthMethod::Hwk,
+    AuthMethod::Pop,
     AuthMethod::User,
     AuthMethod::Mfa,
 ];
 
-/// Non-empty, deduplicated, canonically ordered RFC 8176 `amr` set.
+/// Non-empty, deduplicated, canonically ordered set of registered `amr` values.
 ///
 /// # Security invariant
 ///
@@ -314,7 +315,7 @@ impl Amr {
             .collect()
     }
 
-    /// Returns the RFC 8176 string representation of each method.
+    /// Returns the registered name of each method in canonical order.
     #[must_use]
     pub fn as_strs(self) -> Vec<&'static str> {
         ALL_AUTH_METHODS
@@ -348,9 +349,9 @@ pub enum AuthStrength {
     PasswordAndTotp,
     /// Password plus single-use recovery code (`urn:carozo:acr:2`, `["pwd", "mfa"]`).
     PasswordAndRecoveryCode,
-    /// User-presence-only WebAuthn passkey (`urn:carozo:acr:1`, `["hwk"]`).
+    /// Passkey with user presence only (`urn:carozo:acr:1`, `["pop", "user"]`).
     PasskeyPresenceOnly,
-    /// User-verified resident WebAuthn passkey (`urn:carozo:acr:2`, `["hwk", "user", "mfa"]`).
+    /// Passkey with user verification (`urn:carozo:acr:2`, `["pop", "user", "mfa"]`).
     PasskeyUserVerified,
 }
 
@@ -359,9 +360,8 @@ impl AuthStrength {
     const AMR_PASSWORD_AND_TOTP: u8 =
         AuthMethod::Pwd.bit() | AuthMethod::Otp.bit() | AuthMethod::Mfa.bit();
     const AMR_PASSWORD_AND_RECOVERY: u8 = AuthMethod::Pwd.bit() | AuthMethod::Mfa.bit();
-    const AMR_PASSKEY_PRESENCE: u8 = AuthMethod::Hwk.bit();
-    const AMR_PASSKEY_USER_VERIFIED: u8 =
-        AuthMethod::Hwk.bit() | AuthMethod::User.bit() | AuthMethod::Mfa.bit();
+    const AMR_PASSKEY_PRESENCE: u8 = AuthMethod::Pop.bit() | AuthMethod::User.bit();
+    const AMR_PASSKEY_USER_VERIFIED: u8 = Self::AMR_PASSKEY_PRESENCE | AuthMethod::Mfa.bit();
 
     /// Reconstructs an [`AuthStrength`] from persisted `acr` and `amr` parts
     /// when they match one of the five closed authentication combinations.
@@ -405,13 +405,13 @@ impl AuthStrength {
         AuthStrength::PasswordAndRecoveryCode
     }
 
-    /// User-verified resident passkey (`urn:carozo:acr:2`, `["hwk", "user", "mfa"]`).
+    /// Returns level 2 for a signed passkey assertion with user presence and verification.
     #[must_use]
     pub const fn passkey_user_verified() -> AuthStrength {
         AuthStrength::PasskeyUserVerified
     }
 
-    /// User-presence-only passkey (`urn:carozo:acr:1`, `["hwk"]`).
+    /// Returns level 1 for a signed passkey assertion with user presence only.
     #[must_use]
     pub const fn passkey_presence_only() -> AuthStrength {
         AuthStrength::PasskeyPresenceOnly
@@ -1031,26 +1031,51 @@ mod tests {
         assert_eq!(amr.as_strs(), vec!["pwd", "otp", "mfa"]);
         assert!(Amr::parse_slice(&[]).is_none());
         assert!(Amr::parse_slice(&["unknown"]).is_none());
+        assert!(Amr::parse_slice(&["hwk", "user", "mfa"]).is_none());
+        assert!(Amr::parse_slice(&["swk", "user"]).is_none());
+    }
 
-        for strength in [
-            AuthStrength::PasswordOnly,
-            AuthStrength::PasswordAndTotp,
-            AuthStrength::PasswordAndRecoveryCode,
-            AuthStrength::PasskeyPresenceOnly,
-            AuthStrength::PasskeyUserVerified,
+    #[test]
+    fn auth_strength_requires_the_exact_assurance_and_method_pair() {
+        for (strength, acr, methods) in [
+            (AuthStrength::PasswordOnly, Acr::Level1, &["pwd"][..]),
+            (
+                AuthStrength::PasswordAndTotp,
+                Acr::Level2,
+                &["pwd", "otp", "mfa"],
+            ),
+            (
+                AuthStrength::PasswordAndRecoveryCode,
+                Acr::Level2,
+                &["pwd", "mfa"],
+            ),
+            (
+                AuthStrength::PasskeyPresenceOnly,
+                Acr::Level1,
+                &["pop", "user"],
+            ),
+            (
+                AuthStrength::PasskeyUserVerified,
+                Acr::Level2,
+                &["pop", "user", "mfa"],
+            ),
         ] {
-            assert_eq!(
-                AuthStrength::try_from_parts(strength.acr(), strength.amr()),
-                Some(strength)
-            );
+            assert_eq!(strength.acr(), acr);
+            assert_eq!(strength.amr().as_strs(), methods);
+            let amr = Amr::parse_slice(methods).expect("stored method set");
+            assert_eq!(AuthStrength::try_from_parts(acr, amr), Some(strength));
+            let other = if acr == Acr::Level1 {
+                Acr::Level2
+            } else {
+                Acr::Level1
+            };
+            assert_eq!(AuthStrength::try_from_parts(other, amr), None);
         }
-        assert_eq!(
-            AuthStrength::try_from_parts(Acr::Level2, AuthStrength::PasswordOnly.amr()),
-            None
-        );
-        assert_eq!(
-            AuthStrength::try_from_parts(Acr::Level1, AuthStrength::PasswordAndTotp.amr()),
-            None
-        );
+
+        for methods in [&["pop"][..], &["pop", "mfa"], &["user"], &["user", "mfa"]] {
+            let incomplete = Amr::parse_slice(methods).expect("known methods");
+            assert_eq!(AuthStrength::try_from_parts(Acr::Level1, incomplete), None);
+            assert_eq!(AuthStrength::try_from_parts(Acr::Level2, incomplete), None);
+        }
     }
 }

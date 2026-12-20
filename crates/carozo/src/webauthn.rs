@@ -12,10 +12,10 @@
 //! Every `clientDataJSON` buffer passes duplicate-key-free JSON parsing with a
 //! four-kibibyte ceiling, constant-time challenge comparison, exact origin
 //! membership in [`WebAuthnPolicy`], and rejection of `crossOrigin: true`.
-//! Every `authenticatorData` buffer validates its Relying Party identifier
-//! digest in constant time, enforces the User Presence flag (`UP`), validates
-//! CBOR extensions strictly against the Extension Data flag (`ED`), and maps
-//! the User Verification flag (`UV`) directly to [`AuthStrength`]. Failed
+//! For each `authenticatorData` buffer, the verifier checks the Relying Party
+//! identifier digest in constant time, requires the User Presence flag (`UP`),
+//! and checks CBOR extensions against the Extension Data flag (`ED`).
+//! Only a verified assertion establishes [`AuthStrength`]. Failed
 //! assertions count against [`crate::AttemptLimiter`], and regressed
 //! authenticator signature counters emit [`AuditEvent::PasskeyCloned`] and
 //! refuse admission.
@@ -631,7 +631,11 @@ impl VerifiedAssertion {
         self.sign_count
     }
 
-    /// Returns the [`AuthStrength`] derived from the User Verified (`UV`) flag.
+    /// Returns the [`AuthStrength`] for the signed assertion. The signature
+    /// proves key possession (`pop`), and `UP` indicates user presence (`user`).
+    /// WebAuthn Level 2, section 6.2.3, permits treating the signed User
+    /// Verified (`UV`) flag as evidence of an additional factor (`mfa`).
+    /// None of these checks establishes how the authenticator protects the key.
     #[must_use]
     pub const fn auth_strength(&self) -> AuthStrength {
         self.auth_strength

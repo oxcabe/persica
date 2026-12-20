@@ -123,9 +123,11 @@ Complete these steps to authenticate with the enrolled passkey and verify the ID
    - **Verification status** shows `Verified`.
    - **Subject (`sub`)** shows `demo`.
    - **Authentication Context Class Reference (`acr`)** shows `urn:carozo:acr:2`.
-   - **Authentication Method References (`amr`)** shows `["hwk", "user", "mfa"]`.
-   - **Authentication strength** reports phishing-resistant passkey (`hwk`) authentication with multi-factor authentication (`mfa`) at `urn:carozo:acr:2`.
+   - **Authentication Method References (`amr`)** shows `["pop", "user", "mfa"]`.
+   - **Authentication strength** shows **Key possession with user verification (MFA) at urn:carozo:acr:2**.
    - **Authentication time (`auth_time`)** and **Nonce (`nonce`)** match the completed login and stored request nonce.
+
+If the authenticator confirms only user presence, the page shows `urn:carozo:acr:1` and `["pop", "user"]`. In both cases, `pop` indicates key possession and `user` indicates presence. The claims do not identify how the authenticator protects the key.
 
 If you authenticate with a password and TOTP instead of a passkey, then the verified claims show `acr` as `urn:carozo:acr:2` and `amr` as `["pwd", "otp", "mfa"]`.
 
@@ -141,7 +143,7 @@ The `app.js` script executes the following protocol and cryptographic checks in 
 6. Verifies that `id_token` is present in the token response and fetches the published signing key set from `jwks_uri`.
 7. Parses the compact JWS into canonical base64url segments, rejects forbidden header parameters (`jwk`, `jku`, `x5u`, `x5c`, `crit`, and `b64`), rejects `typ: at+jwt`, and accepts only `ES256`, `Ed25519`, or `EdDSA`.
 8. Matches the unique `kid` in the JWKS, checks key type and curve pinning, and verifies the cryptographic signature with `crypto.subtle.importKey` and `crypto.subtle.verify`.
-9. Validates exact `iss`, `aud` (and `azp` for multi-audience tokens), `nonce`, integer `exp` in the future, closed `acr` (`urn:carozo:acr:1` or `urn:carozo:acr:2`), and non-empty RFC 8176 `amr` (`pwd`, `otp`, `hwk`, `user`, and `mfa`).
+9. Validates exact `iss`, `aud` (and `azp` for multi-audience tokens), `nonce`, and integer `exp` in the future. Checks that `acr` and `amr` match a [supported authentication strength](../../docs/architecture/domain-model.md#closed-authentication-strength-mapping) with no duplicate methods.
 10. Renders all verified claims and diagnostics strictly with `textContent`, with zero `innerHTML` writes.
 
 ## Sample Limitations

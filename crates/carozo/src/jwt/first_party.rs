@@ -358,6 +358,26 @@ fn verify_jws_envelope(
     })
 }
 
+/// Accepts an absent authentication context or one complete, consistent
+/// `acr` and `amr` pair from a first-party token.
+fn parse_auth_strength(
+    claims: &Map<String, Value>,
+) -> Result<Option<AuthStrength>, TokenVerificationError> {
+    match (claims.get("acr"), claims.get("amr")) {
+        (None, None) => Ok(None),
+        (Some(acr), Some(amr)) => {
+            let acr = acr
+                .as_str()
+                .and_then(Acr::parse)
+                .ok_or(TokenVerificationError::MalformedClaims)?;
+            AuthStrength::try_from_parts(acr, parse_amr_claim(amr)?)
+                .map(Some)
+                .ok_or(TokenVerificationError::MalformedClaims)
+        }
+        _ => Err(TokenVerificationError::MalformedClaims),
+    }
+}
+
 /// Parses a bounded JSON array `amr` claim into an [`Amr`] value.
 fn parse_amr_claim(value: &Value) -> Result<Amr, TokenVerificationError> {
     let items = value
@@ -556,21 +576,7 @@ impl VerifiedAccessToken {
                 Some(from_numeric_date(secs).ok_or(TokenVerificationError::MalformedClaims)?)
             }
         };
-        let auth_strength = match (env.claims.get("acr"), env.claims.get("amr")) {
-            (None, None) => None,
-            (Some(acr_val), Some(amr_val)) => {
-                let acr = acr_val
-                    .as_str()
-                    .and_then(Acr::parse)
-                    .ok_or(TokenVerificationError::MalformedClaims)?;
-                let amr = parse_amr_claim(amr_val)?;
-                Some(
-                    AuthStrength::try_from_parts(acr, amr)
-                        .ok_or(TokenVerificationError::MalformedClaims)?,
-                )
-            }
-            _ => return Err(TokenVerificationError::MalformedClaims),
-        };
+        let auth_strength = parse_auth_strength(&env.claims)?;
         let act = match env.claims.get("act") {
             None => None,
             Some(value) => Some(
@@ -753,8 +759,7 @@ pub struct VerifiedIdToken {
     iat: Timestamp,
     exp: Timestamp,
     auth_time: Option<Timestamp>,
-    acr: Option<Acr>,
-    amr: Option<Amr>,
+    auth_strength: Option<AuthStrength>,
     nonce: Option<Nonce>,
     at_hash: Option<String>,
     algorithm: Algorithm,
@@ -773,7 +778,8 @@ impl VerifiedIdToken {
     /// expected_client` when `aud` has multiple entries or when `azp` is
     /// present), checks `now < exp`, checks exact constant-time `nonce` match
     /// when `expected_nonce` is supplied, and verifies `at_hash` in constant
-    /// time when `expected_access_token` is supplied.
+    /// time when `expected_access_token` is supplied. If either `acr` or `amr`
+    /// is present, both claims must identify one supported [`AuthStrength`].
     ///
     /// # Error Conditions
     ///
@@ -847,20 +853,7 @@ impl VerifiedIdToken {
             }
         };
 
-        let acr = match env.claims.get("acr") {
-            None => None,
-            Some(value) => {
-                let raw = value
-                    .as_str()
-                    .ok_or(TokenVerificationError::MalformedClaims)?;
-                Some(Acr::parse(raw).ok_or(TokenVerificationError::MalformedClaims)?)
-            }
-        };
-
-        let amr = match env.claims.get("amr") {
-            None => None,
-            Some(value) => Some(parse_amr_claim(value)?),
-        };
+        let auth_strength = parse_auth_strength(&env.claims)?;
 
         let nonce = match env.claims.get("nonce") {
             None => None,
@@ -909,8 +902,7 @@ impl VerifiedIdToken {
             iat: env.iat,
             exp: env.exp,
             auth_time,
-            acr,
-            amr,
+            auth_strength,
             nonce,
             at_hash,
             algorithm: env.algorithm,
@@ -960,18 +952,31 @@ impl VerifiedIdToken {
         self.auth_time
     }
 
+    /// Returns the verified authentication strength when the ID token
+    /// contains a consistent `acr` and `amr` pair.
+    #[must_use]
+    pub const fn auth_strength(&self) -> Option<AuthStrength> {
+        self.auth_strength
+    }
+
     /// Returns the verified Authentication Context Class Reference (`acr`),
     /// when present.
     #[must_use]
     pub const fn acr(&self) -> Option<Acr> {
-        self.acr
+        match self.auth_strength {
+            Some(strength) => Some(strength.acr()),
+            None => None,
+        }
     }
 
     /// Returns the verified Authentication Method References (`amr`), when
     /// present.
     #[must_use]
     pub const fn amr(&self) -> Option<Amr> {
-        self.amr
+        match self.auth_strength {
+            Some(strength) => Some(strength.amr()),
+            None => None,
+        }
     }
 
     /// Returns the verified `nonce`, when present.
