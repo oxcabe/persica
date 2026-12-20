@@ -142,7 +142,7 @@ audience = ["https://api.example.test"]
 
 Run `persica reconcile` in a temporary container that shares the server network namespace. It can reach the private listener without publishing port `8443`. Use the Persica CA even when Caddy serves the public URL.
 
-The command mounts the private directory read-only at `/admin`. If you add verifier files, keep them at mode `0600` and refer to them by paths under `/admin`.
+The command uses `docker compose ps -q persica` to find the running server. It runs the client with your user and group IDs so it can read the token. The private directory mounts read-only at `/admin`. If you add verifier files, keep them at mode `0600` and use paths under `/admin`.
 
 ```sh
 docker run --rm --pull never \

@@ -14,7 +14,7 @@ The examples use the [two local replicas](deploy-with-postgresql.md#verify-a-sha
 
 Before you begin and **after each change**, check readiness, public keys, and signing state. Stop if the replicas disagree.
 
-1. Check that each replica is ready. Both commands must exit successfully.
+1. Check that each replica is ready. The `probe` command connects to loopback. Run it on each host or request `/readyz` directly on each replica over HTTPS. Both local commands must exit successfully.
 
    ```sh
    ./persica probe --url https://localhost:8080/readyz --ca-bundle ca-cert.pem

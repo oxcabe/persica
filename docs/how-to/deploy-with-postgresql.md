@@ -21,11 +21,12 @@ In the administration terminal, initialize a new issuer. Keep the one-time token
 ```sh
 cd ~/persica-lab
 umask 077
+set -o noclobber
 ./persica init --dir issuer --issuer https://localhost:8080 --store postgres |
   jq -er .admin.token > admin.token
 ```
 
-Check that `admin.token` is nonempty. Open `issuer/persica.toml`. Both replicas need the same issuer, policy, and key material. Running `init` again would generate different keys.
+Check that `admin.token` is nonempty. The `noclobber` option prevents the shell from overwriting an existing token. Both replicas use the issuer, policy, and key material that you just created.
 
 ### Prepare a Test Client
 
@@ -61,7 +62,7 @@ Look for `migrated`, issuer `https://localhost:8080`, and `schema_version` `13`.
 
 ## Grant Runtime Access
 
-Run [grant-runtime.sql](../../deploy/postgres/grant-runtime.sql) as the owner after migration and after restoring a dump without privileges. The script grants access across the entire `public` schema. Use it only in a dedicated database. It limits writes to the issuer, migration, signing, and audit records in the same transaction.
+Run [grant-runtime.sql](../../deploy/postgres/grant-runtime.sql) as the owner after migration and after restoring a dump without privileges. The script grants access across the entire `public` schema. Use it only in a dedicated database. In the same transaction, it limits which issuer fields the application can change and protects the migration history, signing key records, and audit log.
 
 ```sh
 psql -X -h "$PWD" -U persica_migrator -d persica \

@@ -24,24 +24,26 @@ Leave ports `8080` and `8443` free. Create a private directory outside the check
 mkdir -m 700 ~/persica-local
 cd ~/persica-local
 umask 077
+set -o noclobber
 ```
 
-Initialize the issuer. Save the raw token in `admin.token`. The server stores only a verifier and cannot recover the token later.
+Initialize the issuer once. Save the raw token in `admin.token`. The server stores only a verifier and cannot recover the token later.
 
 ```sh
 persica init --dir issuer --issuer https://localhost:8080 --tls internal |
   jq -er .admin.token > admin.token
 ```
 
-Check that `admin.token` is nonempty. Start the server from the same directory so that its relative paths resolve correctly.
+Check that `admin.token` is nonempty. The `noclobber` option prevents the shell from overwriting an existing token. Start the server from the same directory so that its relative paths resolve correctly.
 
 ```sh
 persica serve --config issuer/persica.toml
 ```
 
-Leave the process running when you see `listening`. In a second terminal, enter `nix develop` from the repository root and check readiness.
+Leave the process running when you see `listening`. In a second terminal at the repository root, enter `nix develop`. Put the binary you built on the search path for later steps and check readiness.
 
 ```sh
+export PATH="$PWD/target/debug:$PATH"
 cd ~/persica-local
 cp issuer/tls/ca-cert.pem .
 curl -q --cacert ca-cert.pem https://localhost:8080/readyz
@@ -53,7 +55,7 @@ Persica renews the server certificate automatically. Give clients only `ca-cert.
 
 You can now [register a client](operate-admin-api-and-metrics.md) or test a credential change. To stop the server, press `Ctrl+C` in the first terminal. The in-memory registrations disappear. The files in `~/persica-local` remain until you remove them.
 
-## Provisioning Signing Keys and Secrets
+## Generate Signing Keys and Secrets
 
 The generated deployment already has the files it needs. Choose the command for the credential you want to add. Run it from the private working directory with [`persica` on your path](#build-the-local-binary). Use fresh filenames. The `keygen` command refuses to overwrite an existing key or verifier.
 
@@ -82,6 +84,7 @@ Run this command once with fresh paths. The file `web.token` contains the secret
 
 ```sh
 umask 077
+set -o noclobber
 persica keygen --kind token --out issuer/secrets/web.sha256 | jq -er .token > web.token
 ```
 
@@ -105,6 +108,7 @@ Plan how to update every caller, including reconciliation and monitoring. Review
 
    ```sh
    umask 077
+   set -o noclobber
    persica keygen --kind token --out issuer/secrets/next-admin.sha256 |
      jq -er .token > next-admin.token
    ```
