@@ -36,12 +36,12 @@ The caller signs a fresh proof with the same key, a new `jti`, the hash of the s
 
 For other refusals, use a `WWW-Authenticate: DPoP` challenge with the appropriate error.
 
-| Condition | Status | Error |
-| --- | --- | --- |
-| Malformed request | `400` | `invalid_request` |
-| Unacceptable token or audience | `401` | `invalid_token` |
-| Invalid or repeated proof | `401` | `invalid_dpop_proof` |
-| Required scope missing | `403` | `insufficient_scope` |
+| Condition | HTTP response |
+| --- | --- |
+| Malformed request | `400` `invalid_request` |
+| Unacceptable token or audience | `401` `invalid_token` |
+| Invalid or repeated proof | `401` `invalid_dpop_proof` |
+| Required scope missing | `403` `insufficient_scope` |
 
 ## Share Replay State Across Replicas
 

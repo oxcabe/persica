@@ -15,10 +15,11 @@ Choose two HTTPS routes that your application serves. This example uses the call
 On a fresh in-memory test server, run the following command from a private directory with the [`persica` binary](manage-keys-and-tls.md) available.
 
 ```sh
-persica keygen --kind token --out web-client.sha256
+persica keygen --kind token \
+  --out web-client.sha256
 ```
 
-Save the `token` value from the single JSON response in your application's secret store. Keep the verifier file on the Persica host. It must remain readable by the server with mode `0600`.
+Save the `token` value from the single JSON response in your application's secret store. Keep the verifier file on the Persica host. Keep it readable only by the server account. The command creates it with mode `0600`.
 
 Add the following entry to the server configuration before startup. Replace the verifier path with the absolute path to the file. Set `audience` to the identifier of your API. If you started from `config/example.toml`, replace its `sample-confidential` entry to avoid a duplicate ID.
 
@@ -40,14 +41,15 @@ Start the server. With an existing PostgreSQL database, use [reconciliation](../
 
 Set the issuer in your library to the exact `server.issuer` value. Require the `issuer` in [discovery](../reference/http-endpoints.md#discovery-metadata-endpoints) to match. Use the endpoints and `jwks_uri` from that document.
 
-| Application setting | Value for this client |
+Use the same redirect URI as the registration, `https://127.0.0.1:5174/callback` for this example. Set these values in the library.
+
+| Setting | Value for this client |
 | --- | --- |
 | Client ID | `sample-confidential` |
 | Client secret | The `token` value from `keygen` |
-| Authentication at the token endpoint | `client_secret_basic` |
+| Token endpoint authentication | `client_secret_basic` |
 | Response type and PKCE method | `code` and `S256` |
 | Scopes | `openid profile email` |
-| Redirect URI | `https://127.0.0.1:5174/callback` |
 | ID token signing algorithm | `ES256` for the local issuer |
 
 The ID token names the client as its audience. The access token names the API. Use the ID token to establish who signed in.
