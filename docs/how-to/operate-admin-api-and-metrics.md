@@ -1,138 +1,223 @@
 # Manage Registrations and Read Audit Events
 
-Use the administrative listener to change clients and principals, query the audit log, and collect metrics. It has a separate address from the public issuer. Keep it on loopback or a private management network.
+Register clients and principals on a running issuer, then [confirm the client registrations in the audit log](#query-the-security-audit-trail). To monitor an existing deployment, [check gRPC health](#check-grpc-health) or [collect metrics](#collect-prometheus-metrics).
 
-The commands below use a disposable in-memory server. On a server with PostgreSQL, changes to registrations persist across restarts. To manage several registrations from a file, use [declarative reconciliation](../reference/configuration.md#declarative-reconciliation).
+## Connect to the Administrative Listener
 
-## Start a Local Trial
+Find `admin.listen` in `persica.toml`. This listener has a separate address from the public issuer. Keep it on loopback or a private management network. The examples use `https://localhost:8443`. For a test issuer, [start Persica with a local certificate authority](manage-keys-and-tls.md#scaffolding-a-non-fixture-deployment).
 
-Open a [development shell](../../CONTRIBUTING.md#development-environment) at the repository root with ports `8080` and `8443` free. Use the same shell for this exercise. These commands create an owner-only directory and save the one-time token without displaying it.
+Use curl 8.3 or later with HTTP/2 and TLS 1.3 support. The [development shell](../../CONTRIBUTING.md#development-environment) includes curl, OpenSSL, `grpcurl`, and `promtool`. Prepare a private working directory outside the repository (mode `0700`).
 
-```sh
-cargo build --locked -p persica-server
-persica="$PWD/target/debug/persica"
-umask 077
-trial=$(mktemp -d)
-"$persica" init --dir "$trial" --issuer https://localhost:8080 --tls internal \
-  | jq -er .admin.token > "$trial/admin.token"
+- Save the raw administrative token from `persica init` or your secret manager as `admin.token` (mode `0600`). The server stores only a hash in the file specified by `admin.token_verifier`. You cannot authenticate with that hash.
+- Save the certificate authority (CA) certificate as `ca-cert.pem`. For internal TLS, copy only `tls/ca-cert.pem` from the deployment directory.
+- Save the following options as `admin.curl`. The [curl variable](https://curl.se/docs/manpage.html#--variable) reads the token from disk. **Use this file only with the trusted administrative address.** It sends the token with every request.
+
+```text
+silent
+show-error
+fail-with-body
+http2
+proto = "=https"
+noproxy = "*"
+cacert = "ca-cert.pem"
+variable = "token@admin.token"
+expand-header = "Authorization: Bearer {{token:trim}}"
 ```
 
-To [try gRPC](#check-grpc-health), set `grpc_enabled = true` in the generated `[admin]` table before starting the server. The examples below use HTTP and JSON unless you choose the gRPC check.
+Run the commands from that directory. The `-q` option skips your default curl configuration. Check your connection by listing clients.
 
 ```sh
-"$persica" serve --config "$trial/persica.toml" > "$trial/server.log" &
-server_pid=$!
+curl -q --config admin.curl https://localhost:8443/admin/v1/clients
 ```
 
-Wait for the `listening` entry in `"$trial/server.log"`. Define a function for this shell so that `curl` reads the token from the file and verifies the server certificate. The function uses [curl variables](https://curl.se/docs/manpage.html#--variable) from curl 8.3 or later.
-
-```sh
-admin=https://localhost:8443
-ca="$trial/tls/ca-cert.pem"
-token_file="$trial/admin.token"
-
-persica_admin() {
-  curl -fsS --http2 --cacert "$ca" \
-    --variable "token@$token_file" \
-    --expand-header 'Authorization: Bearer {{token:trim}}' "$@"
-}
-```
-
-For an existing deployment, substitute the administrative URL, CA file, and path to the raw token. The `admin.token_verifier` file on the server contains a hash. It cannot authenticate a request.
+A new issuer returns `{"clients":[]}`. If you receive HTTP `401`, check that `admin.token` contains the current raw token without a `Bearer` prefix.
 
 ## Register Clients and Principals
 
-On the disposable server, create two public web clients. This gives you two registrations to page through.
+Use the example registrations only on a test issuer. Changes take effect immediately and persist across restarts with PostgreSQL. To manage multiple registrations from a file, use [declarative reconciliation](../reference/configuration.md#declarative-reconciliation).
+
+### Add Two Web Clients
+
+Register the catalog application with its exact callback URL. Use `--json` to send a POST request and `--include` to see the HTTP status and headers.
 
 ```sh
-for id in catalog orders; do
-  jq -n --arg id "$id" '{
-    identifier: $id,
-    client_type: "web",
-    redirect_uris: ["https://" + $id + ".example.test/callback"],
-    scopes: ["openid", "profile"],
-    audience: ["https://api.example.test"]
-  }' | persica_admin --json @- "$admin/admin/v1/clients" | jq .identifier
-done
+curl -q --config admin.curl --include \
+  --json '{
+    "identifier": "catalog",
+    "client_type": "web",
+    "redirect_uris": ["https://catalog.example.test/callback"],
+    "scopes": ["openid", "profile"],
+    "audience": ["https://api.example.test"]
+  }' https://localhost:8443/admin/v1/clients
 ```
 
-Expect `catalog` and `orders`. A POST creates a new entry and returns HTTP `201`. A duplicate identifier returns `409`. Use `PUT /admin/v1/clients/{client_id}` to replace a registration. Send the full desired entry. Persica refreshes discovery when the supported scopes change.
+HTTP `201` confirms that Persica created the client. Check the callback URL and verify that the client is public and active, as in this response excerpt.
 
-To create a principal, send the verifier text in the JSON body. This differs from a TOML registration, which names a verifier file. For the trial, use a random password and discard it.
+```json
+{
+  "identifier": "catalog",
+  "redirect_uris": ["https://catalog.example.test/callback"],
+  "confidential": false,
+  "status": "active"
+}
+```
+
+Register the orders application under its own identifier and callback URL.
 
 ```sh
-openssl rand -base64 32 | "$persica" hash-password --out "$trial/user.phc"
-jq -n --rawfile hash "$trial/user.phc" '{
-  subject: "alice-sub",
-  name: "alice",
-  verifier: ($hash | rtrimstr("\n"))
-}' | persica_admin --json @- "$admin/admin/v1/principals" | jq .subject
+curl -q --config admin.curl --include \
+  --json '{
+    "identifier": "orders",
+    "client_type": "web",
+    "redirect_uris": ["https://orders.example.test/callback"],
+    "scopes": ["openid", "profile"],
+    "audience": ["https://api.example.test"]
+  }' https://localhost:8443/admin/v1/clients
 ```
 
-Expect `alice-sub`. To update the account, use `PUT /admin/v1/principals/alice-sub`. Omitting `verifier` on update preserves the existing password. Enrolled factors remain in place.
+Check for HTTP `201` and `"identifier":"orders"`. You can now [list the registrations](#page-through-clients) or [find both audit events](#query-the-security-audit-trail).
+
+If registration fails with HTTP `409` and `{"error":"already_exists"}`, inspect the existing client. For example, look up `catalog` by its identifier.
+
+```sh
+curl -q --config admin.curl https://localhost:8443/admin/v1/clients/catalog
+```
+
+To replace `catalog`, send the full registration to `PUT /admin/v1/clients/catalog`. Edit the original request body because the response includes read-only fields such as `confidential` and `auth_method`. Persica updates discovery when the supported scopes change.
+
+Before deleting a registration, review the [administrative endpoints](../reference/http-endpoints.md#isolated-administrative-and-metrics-listener). Deleting a client revokes its active grants.
+
+### Create a Principal
+
+Save the [Argon2id password verifier](manage-keys-and-tls.md#managing-principal-password-verifiers) in `alice.phc` (mode `0600`). If you only need to test registration, this command generates a random password and discards it.
+
+```sh
+openssl rand -base64 32 | persica hash-password --out alice.phc
+```
+
+Use `alice-sub` as the stable subject and `alice` as the sign-in name. The TOML configuration takes a file path. The API requires the verifier text, so use `--expand-json` to insert the contents of `alice.phc` without the trailing newline.
+
+```sh
+curl -q --config admin.curl --include \
+  --variable hash@alice.phc \
+  --expand-json '{
+    "subject": "alice-sub",
+    "name": "alice",
+    "verifier": "{{hash:trim}}"
+  }' https://localhost:8443/admin/v1/principals
+```
+
+The HTTP `201` response omits the verifier.
+
+```json
+{"subject":"alice-sub","name":"alice","email_verified":false}
+```
+
+To add a display name to this account, send the complete profile. Omit `verifier` to keep the current password. Persica preserves enrolled passkeys and time-based one-time passwords.
+
+```sh
+curl -q --config admin.curl --include --request PUT \
+  --json '{"name":"alice","display_name":"Alice Example"}' \
+  https://localhost:8443/admin/v1/principals/alice-sub
+```
+
+Check for HTTP `200` and `"display_name":"Alice Example"`.
 
 ## Page Through Clients
 
-Request one client at a time to see how pagination works. Client, principal, and trusted issuer lists accept `limit` from 1 through 200 and default to 50.
+To inspect one client at a time, request a page with `limit=1`. Client, principal, and trusted issuer lists accept limits from 1 to 200 and default to 50.
 
 ```sh
-clients="$admin/admin/v1/clients"
-first=$(persica_admin "$clients?limit=1")
-printf '%s\n' "$first" | jq '{ids: [.clients[].identifier], next_cursor}'
+curl -q --config admin.curl 'https://localhost:8443/admin/v1/clients?limit=1'
 ```
 
-The first page contains `catalog` and `"next_cursor":"catalog"`. Pass the cursor as `after`, URL-encoded.
+With only the two example clients, the first page contains `catalog`. This excerpt shows the client identifier and the cursor.
+
+```json
+{"clients":[{"identifier":"catalog"}],"next_cursor":"catalog"}
+```
+
+Pass the `next_cursor` value as `after`. Let curl encode the value.
 
 ```sh
-cursor=$(printf '%s\n' "$first" | jq -er .next_cursor)
-persica_admin --get --data-urlencode "after=$cursor" "$clients?limit=1" \
-  | jq '.clients[].identifier'
+curl -q --config admin.curl --get --data-urlencode 'after=catalog' \
+  'https://localhost:8443/admin/v1/clients?limit=1'
 ```
 
-The second page contains `orders`. Continue while the response contains `next_cursor`. A full page can lead to a final empty page.
+The second page contains `orders` and `"next_cursor":"orders"`. A full page can include a cursor even when the list has no more entries. Repeat the request with `after=orders` to get `{"clients":[]}`. Stop when the response omits `next_cursor`.
 
 ## Query the Security Audit Trail
 
-Use `after_seq` for audit records. Keep the same `event` and any `since_ms` and `until_ms` filters across pages. Sequence numbers can have gaps. Use the returned number unchanged.
+To confirm that Persica recorded both client registrations, filter by `admin_client_registered`. The filter excludes the principal account changes. Request one matching event at a time.
 
 ```sh
-events="$admin/admin/v1/audit?event=admin_client_registered&limit=1"
-first=$(persica_admin "$events")
-printf '%s\n' "$first" | jq .
+curl -q --config admin.curl \
+  'https://localhost:8443/admin/v1/audit?event=admin_client_registered&limit=1'
 ```
 
-Check that `records[0].fields.client` is `catalog`. If the response includes `next_cursor`, request the next page.
+On a fresh issuer, the first record identifies `catalog`. The registration of `orders` also matches, so the response includes `next_cursor`. Sequence numbers and timestamps can differ on your issuer.
+
+```json
+{
+  "records": [{
+    "seq": 1,
+    "recorded_at_ms": 1797805658845,
+    "event": "admin_client_registered",
+    "fields": {"client": "catalog"}
+  }],
+  "next_cursor": 1
+}
+```
+
+Pass the exact integer from `next_cursor` as `after_seq`. Sequence numbers can have gaps. Keep the same `event` filter and any `since_ms` and `until_ms` time bounds.
 
 ```sh
-cursor=$(printf '%s\n' "$first" | jq -er .next_cursor)
-persica_admin "$events&after_seq=$cursor" | jq .
+curl -q --config admin.curl \
+  'https://localhost:8443/admin/v1/audit?event=admin_client_registered&limit=1&after_seq=1'
 ```
 
-Expect an `admin_client_registered` event for `orders`. The principal registration falls outside this filter. Stop when no cursor remains. For missing events, check `persica_audit_sink_errors_total` and the [failure guide](../reference/failure-analysis.md).
+The second response confirms the registration of `orders`. It has no cursor because no other records match.
+
+```json
+{
+  "records": [{
+    "seq": 2,
+    "recorded_at_ms": 1797805666288,
+    "event": "admin_client_registered",
+    "fields": {"client": "orders"}
+  }]
+}
+```
+
+If an expected event is missing, check the filters and look for an increase in `persica_audit_sink_errors_total`. See the [failure guide](../reference/failure-analysis.md) for recovery steps.
 
 ## Check gRPC Health
 
-If you enabled gRPC, confirm that the startup log includes `"admin_grpc":true`. From the repository root, run the authenticated health check.
+Check the startup log for `"admin_grpc":true`. To enable gRPC, set `grpc_enabled = true` in the `[admin]` table and restart Persica. A restart clears in-memory registrations.
+
+Copy [health.proto](../../proto/grpc/health/v1/health.proto) to the working directory. With shell tracing off, run the authenticated check. The token is available to `grpcurl` through its environment for this command only.
 
 ```sh
-PERSICA_ADMIN_TOKEN=$(cat "$token_file") grpcurl -cacert "$ca" \
-  -proto proto/grpc/health/v1/health.proto \
-  -expand-headers -H 'authorization: Bearer ${PERSICA_ADMIN_TOKEN}' \
+PERSICA_ADMIN_TOKEN=$(cat admin.token) grpcurl -cacert ca-cert.pem \
+  -proto health.proto -expand-headers \
+  -H 'authorization: Bearer ${PERSICA_ADMIN_TOKEN}' \
   -d '{"service":"persica.admin.v1.AdminService"}' \
   localhost:8443 grpc.health.v1.Health/Check
 ```
 
-Expect `SERVING`. For administrative calls, use the [service definition](../../proto/persica/admin/v1/admin.proto) and [list of methods](../reference/http-endpoints.md#optional-administrative-grpc-surface). To disable gRPC, remove `grpc_enabled` from the configuration and restart the server.
+A ready service returns `{"status":"SERVING"}`. For other calls, see the [service definition](../../proto/persica/admin/v1/admin.proto) and [list of methods](../reference/http-endpoints.md#optional-administrative-grpc-surface). To disable gRPC, remove `grpc_enabled` and restart Persica.
 
 ## Collect Prometheus Metrics
 
-Readiness and request counters are available through the same administrative listener.
+Check readiness on the administrative listener.
 
 ```sh
-persica_admin "$admin/metrics" | grep '^persica_ready '
+curl -q --config admin.curl https://localhost:8443/metrics | grep '^persica_ready '
 ```
 
-Expect `persica_ready 1`. For Prometheus on the same host, adapt the following scrape job. Supply the CA and raw token as files that only the intended processes can read. The token grants administrative access. Protect the Prometheus host accordingly.
+Expect `persica_ready 1` when the issuer is ready. To run Prometheus on the same host, give its service account copies of `admin.token` and `ca-cert.pem` at the paths below. **The token also authorizes administrative changes.** Make the Prometheus account the owner of its copy of `admin.token` and set mode `0600`.
+
+Add the job to `scrape_configs` in `prometheus.yml`. If the file already has a `scrape_configs` list, append only the `persica` entry.
 
 ```yaml
 scrape_configs:
@@ -142,24 +227,16 @@ scrape_configs:
     enable_http2: true
     authorization:
       type: Bearer
-      credentials_file: /etc/prometheus/secrets/persica-admin-token
+      credentials_file: /etc/prometheus/secrets/admin.token
     tls_config:
       min_version: TLS13
-      ca_file: /etc/prometheus/certs/persica-ca.pem
+      ca_file: /etc/prometheus/certs/ca-cert.pem
     static_configs:
       - targets: ["localhost:8443"]
 ```
 
-Check the [metric families](../reference/http-endpoints.md#published-prometheus-metric-families) for sign-in lockouts, rate limits, audit sink failures, and gRPC errors.
+Run `promtool check config prometheus.yml`. If the check succeeds, reload Prometheus. After the first scrape, query `up{job="persica"}` and `persica_ready{job="persica"}`. A value of `1` for both confirms that Prometheus can collect metrics and Persica is ready.
 
-## End the Trial
+Use the [metric families](../reference/http-endpoints.md#published-prometheus-metric-families) to monitor sign-in lockouts, rate limits, audit write failures, and gRPC errors.
 
-Stop the background server. Remove only the temporary directory that you created at the start. Close the development shell to restore the previous file creation mask.
-
-```sh
-kill -TERM "$server_pid"
-wait "$server_pid"
-rm -r -- "${trial:?}"
-```
-
-On a persistent deployment, review [the administrative endpoints](../reference/http-endpoints.md#isolated-administrative-and-metrics-listener) before deleting a registration. A restart preserves stored changes. To rotate the administrative token, [replace the verifier](manage-keys-and-tls.md#provisioning-signing-keys-and-secrets) and update all consumers, including Prometheus. Removing the `[admin]` table and restarting disables HTTP administration, gRPC, and metrics.
+When you [rotate the administrative token](manage-keys-and-tls.md#provisioning-signing-keys-and-secrets), update Prometheus and every other caller. Removing the `[admin]` table and restarting Persica disables HTTP administration, gRPC, and metrics.
