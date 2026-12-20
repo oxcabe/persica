@@ -4,7 +4,7 @@ Persica 0.1.0 is for evaluation only. Start with the task you want to complete.
 
 ## Choose a Starting Point
 
-- **Evaluate Persica.** Check [client requirements and unsupported features](reference/conformance-profile.md) before you choose a library or register a client.
+- **Evaluate Persica.** Check [client requirements and unsupported features](reference/conformance-profile.md) before choosing a library.
 - **Try it locally.** [Sign in and verify an ID token](tutorials/first-sign-in.md) or [inspect the server from a terminal](tutorials/local-quickstart.md).
 - **Connect an application.** [Sign users into a web app](how-to/connect-a-web-app.md), [request a service token](how-to/configure-services-par-and-dpop.md), or [exchange a workload identity](how-to/federate-cloud-workloads.md).
 - **Rehearse operations.** [Set up PostgreSQL](how-to/deploy-with-postgresql.md), [rotate signing keys](how-to/rotate-signing-keys.md), or [restore a backup](how-to/backup-and-restore.md).

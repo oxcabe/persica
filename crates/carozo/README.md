@@ -21,4 +21,8 @@ The [sign-in example](https://github.com/oxcabe/persica/blob/main/crates/carozo/
 
 Inspect the value inside [`Outcome::Granted`](https://github.com/oxcabe/persica/blob/main/crates/carozo/src/outcome.rs). `SigninOutcome::Refused` calls for a generic refusal. Only `SigninOutcome::Consent` provides a session and a consent prompt. Handle [`Fault`](https://github.com/oxcabe/persica/blob/main/crates/carozo/src/fault.rs) as an internal failure.
 
+## Check an API Request
+
+The [resource server example](https://github.com/oxcabe/persica/blob/main/crates/persica-testkit/src/suites/services_dpop/resource.rs) checks an access token and a proof of possession. Follow the [verification guide](https://github.com/oxcabe/persica/blob/main/docs/how-to/verify-dpop-requests.md) to run it with a local service.
+
 Licensed under the [Apache License, Version 2.0](https://github.com/oxcabe/persica/blob/main/LICENSE).

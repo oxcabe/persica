@@ -22,4 +22,6 @@ To exercise sign-in, discovery, or token issuance, run the [protocol tests](../p
 cargo nextest run --locked -p persica-server --test e2e_protocols
 ```
 
+For a worked example, follow the [service token suite](src/suites/services_dpop.rs) into [the API proof check](src/suites/services_dpop/resource.rs). The example uses an issued access token to exercise the [DPoP verification steps](../../docs/how-to/verify-dpop-requests.md).
+
 Keep assertions that apply to multiple configurations in a shared suite. Put process setup and configuration choices in the calling test. See the [verification guide](../../docs/how-to/verify-and-rollback.md#selecting-the-checks-to-repeat) for other checks.

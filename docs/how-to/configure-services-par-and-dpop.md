@@ -57,26 +57,22 @@ cargo run -p persica-server --locked -- serve \
 
 Wait for `listening`. Configure the client library to trust `fixtures/tls/dev-certificate.pem` for this test issuer only. Check the [discovery document](../reference/http-endpoints.md#discovery-metadata-endpoints) and keep these three values distinct.
 
-| Field | Local value |
-| --- | --- |
-| Client assertion audience (`aud`) | `https://127.0.0.1:8080` |
-| Token request proof target (`htu`) | `https://127.0.0.1:8080/oauth2/token` |
-| Access token audience (`aud`) | `https://api.example.test` |
+- The client assertion names the issuer (`aud`) as `https://127.0.0.1:8080`.
+- The proof targets the token endpoint (`htu`) at `https://127.0.0.1:8080/oauth2/token`.
+- The access token names the API (`aud`) as `https://api.example.test`.
 
 1. Sign a client assertion with the registered key. Set `typ` to `client-authentication+jwt`, `alg` to `ES256`, and `kid` to `service-1` or `sample-service-es256-1` for the fixture. Use `sample-service` for both `iss` and `sub`. Set `aud` to the [issuer alone](https://www.rfc-editor.org/rfc/rfc10070.html#section-4). Use a fresh `jti`, the current time as `iat`, and an `exp` 120 seconds later.
 2. Sign a separate `dpop+jwt` proof with the DPoP key. Include its public `jwk`, the signing algorithm, `htm` set to `POST`, the token endpoint as `htu`, the current `iat`, and a fresh `jti`. Send it in the `DPoP` header.
-3. POST the following form fields to [the token endpoint](../reference/http-endpoints.md#token-exchange-workload-federation-and-refresh-endpoint) as `application/x-www-form-urlencoded`. Use your library to encode the values.
+3. POST the form to [the token endpoint](../reference/http-endpoints.md#token-exchange-workload-federation-and-refresh-endpoint) as `application/x-www-form-urlencoded`. Let your library encode these fields.
 
-   | Field | Value |
-   | --- | --- |
-   | `grant_type` | `client_credentials` |
-   | `scope` | `example:read` |
-   | `client_assertion_type` | `urn:ietf:params:oauth:client-assertion-type:jwt-bearer` |
-   | `client_assertion` | The signed client assertion |
+   - `grant_type` is `client_credentials`.
+   - `scope` is `example:read`.
+   - `client_assertion_type` is `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`.
+   - `client_assertion` is the compact signed JWT.
 
 ## Answer the Nonce Challenge
 
-Read both the status and the headers. For a first request without a nonce, the example server returns HTTP `400` with a `DPoP-Nonce` header and the following body.
+Read both the status and the headers. If you inspect a test request with `curl`, use `-sS -i` to keep both the headers and error body visible. For a first request without a nonce, the example server returns HTTP `400` with a `DPoP-Nonce` header and the following body.
 
 ```json
 {"error":"use_dpop_nonce"}
