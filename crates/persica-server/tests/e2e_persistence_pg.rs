@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "e2e_persistence_pg/replicas.rs"]
+mod replicas;
 mod support;
 
 use std::env;
