@@ -681,8 +681,8 @@ pub struct TelemetryHandle {
 }
 
 impl TelemetryHandle {
-    /// Signals graceful shutdown and flushes remaining queued spans within
-    /// [`SHUTDOWN_FLUSH_TIMEOUT`] (2 seconds).
+    /// Signals shutdown and waits up to 2 seconds for the worker to flush
+    /// queued spans. If the timeout expires, the method aborts the worker.
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let TelemetryHandle {

@@ -614,8 +614,8 @@ impl PrincipalDraft {
     /// # Security invariant
     ///
     /// Enforces [`PrincipalId`], [`PrincipalName`], [`CredentialVerifier`],
-    /// [`EmailClaim`], and [`PrincipalProfile`] invariants before any store
-    /// mutation runs.
+    /// [`carozo::EmailClaim`], and [`PrincipalProfile`] invariants before any
+    /// store mutation runs.
     ///
     /// # Error Conditions
     ///
@@ -682,7 +682,7 @@ impl PrincipalPutDraft {
     /// # Security invariant
     ///
     /// Enforces [`PrincipalId`], [`PrincipalName`], optional
-    /// [`CredentialVerifier`], [`EmailClaim`], and [`PrincipalProfile`]
+    /// [`CredentialVerifier`], [`carozo::EmailClaim`], and [`PrincipalProfile`]
     /// invariants before any store mutation runs.
     ///
     /// # Error Conditions

@@ -37,11 +37,13 @@
 //!    registered set as the documented default (RFC 6749 section 3.3 permits a
 //!    documented default, and the consent step shows the resulting set to the
 //!    person who grants it).
-//! 9. If the caller supplied a session digest, the session store touches it. A
-//!    live session parks the request once at [`ParkedStep::AwaitingConsent`],
-//!    emits [`AuditEvent::SessionResumed`], and returns
-//!    [`AuthorizeOutcome::Consent`]. Otherwise the store parks the request at
-//!    [`ParkedStep::AwaitingSignIn`] and returns [`AuthorizeOutcome::Form`].
+//! 9. If the request permits interaction and the session meets the sign-in
+//!    requirements, the core extends the session and parks the request at
+//!    [`crate::ParkedStep::AwaitingConsent`]. It records
+//!    [`AuditEvent::SessionResumed`] and returns [`AuthorizeOutcome::Consent`].
+//!    If the principal needs to sign in, the core parks the interactive request
+//!    at [`crate::ParkedStep::AwaitingSignIn`] and returns
+//!    [`AuthorizeOutcome::Form`].
 //!
 //! Every parameter that the checks do not name is ignored, and no ignored value
 //! reaches a decision or a record. A parameter that appears twice never reaches
@@ -58,9 +60,10 @@
 //!    leaves the parked request for the next submit.
 //! 3. The session store consumes the handle. A handle that names no live request
 //!    is `invalid_request`, and the trail records it.
-//! 4. The consumed request is at [`ParkedStep::AwaitingConsent`], which carries
-//!    the authenticated principal. A request at [`ParkedStep::AwaitingSignIn`]
-//!    is `invalid_request`, and the trail records that step.
+//! 4. The consumed request must be at [`crate::ParkedStep::AwaitingConsent`],
+//!    which carries the authenticated principal. The core rejects a request at
+//!    [`crate::ParkedStep::AwaitingSignIn`] with `invalid_request` and records
+//!    that step in the trail.
 //! 5. A denial returns [`ConsentOutcome::Denied`] carrying an
 //!    [`AuthorizationError`] with `access_denied` and creates no grant.
 //! 6. An approval resolves the registration for the audience, mints a code and a
@@ -353,8 +356,8 @@ impl ConsentPrompt {
     ///
     /// # Security invariant
     ///
-    /// The handle was minted by the entropy capability and stored in the
-    /// session store at [`ParkedStep::AwaitingConsent`].
+    /// The entropy capability mints the handle. The session store associates
+    /// it with the request at [`crate::ParkedStep::AwaitingConsent`].
     #[must_use]
     pub fn handle(&self) -> &ParkedHandle {
         &self.handle
@@ -596,11 +599,12 @@ impl AuthorizeForm {
 ///
 /// The function reads the query component of an authorization request, resolves
 /// the client, matches the redirect value, validates the state, the response
-/// type, the proof key, and the scope. When `session` names a live session in
-/// the session store, the function extends that session's expiry, parks the
-/// request once at [`ParkedStep::AwaitingConsent`], records
+/// type, the proof key, and the scope. When the function resumes a session,
+/// it extends the session expiry, parks the request once at
+/// [`crate::ParkedStep::AwaitingConsent`], records
 /// [`AuditEvent::SessionResumed`], and returns [`AuthorizeOutcome::Consent`].
-/// Otherwise the function parks the request at [`ParkedStep::AwaitingSignIn`]
+/// If the principal needs to sign in and the request permits interaction,
+/// the function parks the request at [`crate::ParkedStep::AwaitingSignIn`]
 /// and returns [`AuthorizeOutcome::Form`].
 ///
 /// The module documentation states the check order, the two refusal shapes, the

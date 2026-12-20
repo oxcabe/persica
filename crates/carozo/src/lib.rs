@@ -41,7 +41,7 @@
 //! | `caps` | `AdminAuditCaps`, `AdminClientStatusCaps`, `AdminClientsCaps`, `AdminLockoutCaps`, `AdminPrincipalsCaps`, `AdminTrustedIssuersCaps`, `AuthorizeCaps`, `ClientAuthCaps`, `ConsentCaps`, `CoreTokenCaps`, `FederationCaps`, `LogoutCaps`, `MetadataCaps`, `ParCaps`, `SigninCaps`, `TokenCaps`, `TokenValidationCaps`, `TotpEnrollCaps`, `UserinfoCaps`, `WebAuthnAuthCaps`, `WebAuthnEnrollCaps` |
 //! | `cbor` | `CborError`, `CborValue`, `MAX_CBOR_BYTES`, `MAX_CBOR_DEPTH`, `MAX_CBOR_ITEMS`, `decode_cbor_exact`, `decode_cbor_prefix`, `encode_cbor` |
 //! | `cimd` | `CimdPolicy`, `MAX_CIMD_DOCUMENT_BYTES`, `parse_metadata_document` |
-//! | `client` | `AllowedGrants`, `AllowedGrantsError`, `CLIENT_ID_MAX_LENGTH`, `Client`, `ClientAuth`, `ClientConfigError`, `ClientGrant`, `ClientId`, `ClientIdError`, `ClientIdentifier`, `ClientLifecycle`, `ClientMetadataUrl`, `ClientMetadataUrlError`, `ClientOrigin`, `ClientSecretError`, `ClientSecretHash`, `ClientSpec`, `ClientStatus`, `ClientType`, `DelegationPolicy`, `DelegationPolicyError`, `IdJagTarget`, `IdJagTargetError`, `MAX_CLIENT_AUTHZ_DETAILS_TYPES`, `MAX_CLIENT_METADATA_URL_BYTES`, `MAX_DELEGATION_ACTOR_DEPTH`, `MAX_DELEGATION_SUBJECT_ISSUERS`, `MAX_ID_JAG_LIFETIME_SECONDS`, `MAX_ID_JAG_TARGETS`, `MAX_OWNER_CONTACT_BYTES`, `MAX_WORKLOAD_TOKENS_PER_MINUTE`, `OwnerContact`, `TokenBindingPolicy`, `WorkloadGovernance` |
+//! | `client` | `AllowedGrants`, `AllowedGrantsError`, `CLIENT_ID_MAX_LENGTH`, `Client`, `ClientAuth`, `ClientConfigError`, `ClientGrant`, `ClientId`, `ClientIdError`, `ClientIdentifier`, `ClientLifecycle`, `ClientMetadataUrl`, `ClientMetadataUrlError`, `ClientOrigin`, `ClientSecretError`, `ClientSecretHash`, `ClientSpec`, `ClientStatus`, `ClientType`, `DelegationPolicy`, `DelegationPolicyError`, `IdJagTarget`, `IdJagTargetError`, `MAX_CLIENT_AUTHZ_DETAILS_TYPES`, `MAX_CLIENT_METADATA_URL_BYTES`, `MAX_DELEGATION_ACTOR_DEPTH`, `MAX_DELEGATION_SUBJECT_ISSUERS`, `MAX_ID_JAG_LIFETIME_SECONDS`, `MAX_ID_JAG_TARGETS`, `MAX_OWNER_CONTACT_BYTES`, `MAX_WORKLOAD_TOKENS_PER_MINUTE`, `OwnerContact`, `OwnerContactError`, `TokenBindingPolicy`, `WorkloadGovernance`, `WorkloadGovernanceError` |
 //! | `client_auth` | `CLIENT_ASSERTION_FIELD`, `CLIENT_ASSERTION_TYPE_FIELD`, `CLIENT_ASSERTION_TYPE_JWT_BEARER`, `ClientAuthOutcome`, `ClientAuthPolicy`, `authenticate_client` |
 //! | `client_credentials` | `GRANT_TYPE_CLIENT_CREDENTIALS`, `issue_client_credentials` |
 //! | `cose` | `COSE_ALG_EDDSA`, `COSE_ALG_ES256`, `CoseKeyError`, `PasskeyAlgorithm`, `PasskeyPublicKey`, `parse_cose_key`, `parse_cose_key_prefix` |
@@ -249,7 +249,7 @@ pub use client::{
     IdJagTargetError, MAX_CLIENT_AUTHZ_DETAILS_TYPES, MAX_CLIENT_METADATA_URL_BYTES,
     MAX_DELEGATION_ACTOR_DEPTH, MAX_DELEGATION_SUBJECT_ISSUERS, MAX_ID_JAG_LIFETIME_SECONDS,
     MAX_ID_JAG_TARGETS, MAX_OWNER_CONTACT_BYTES, MAX_WORKLOAD_TOKENS_PER_MINUTE, OwnerContact,
-    TokenBindingPolicy, WorkloadGovernance,
+    OwnerContactError, TokenBindingPolicy, WorkloadGovernance, WorkloadGovernanceError,
 };
 pub use client_auth::{
     CLIENT_ASSERTION_FIELD, CLIENT_ASSERTION_TYPE_FIELD, CLIENT_ASSERTION_TYPE_JWT_BEARER,
