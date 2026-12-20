@@ -76,7 +76,8 @@ const TAG_LENGTH: usize = 32;
 ///
 /// # Security invariant
 ///
-/// Every parameter lies strictly inside `[MEMORY_FLOOR_KIB..=MEMORY_CEILING_KIB]`,
+/// Every parameter lies within the inclusive bounds
+/// `[MEMORY_FLOOR_KIB..=MEMORY_CEILING_KIB]`,
 /// `[TIME_FLOOR..=TIME_CEILING]`, and `[PARALLELISM_FLOOR..=PARALLELISM_CEILING]`,
 /// so a caller cannot construct a weak verifier below the OWASP floor or an
 /// unbounded verifier above the process memory ceiling.
@@ -164,71 +165,56 @@ pub fn dummy_verifier_for(params: Argon2Params) -> String {
     )
 }
 
-/// The answer that [`verify_password`] returns.
+/// The result of checking a password with [`verify_password`].
 ///
 /// # Security Invariant
 ///
-/// This type names no key byte, no digest, and no fragment of the submitted
-/// password, and it carries no diagnostic detail. Callers must render
-/// [`PasswordVerdict::Rejected`] and [`PasswordVerdict::Unusable`] as one
-/// refusal, because a distinct answer reports that a stored verifier is
-/// misconfigured and separates an account with a broken record from an account
-/// with a wrong password.
+/// Accept only [`PasswordVerdict::Matched`]. Present the same refusal for
+/// [`PasswordVerdict::Rejected`] and [`PasswordVerdict::Unusable`] so the
+/// response does not reveal whether a stored verifier is usable. The verdict
+/// carries no password bytes, verifier, or diagnostic text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasswordVerdict {
-    /// The submitted password produced the tag that the verifier holds.
+    /// The submitted password produced the stored tag.
     Matched,
-    /// The submitted password produced another tag, so the password is wrong.
+    /// The password exceeds [`MAX_PASSWORD_BYTES`] or the tag does not match.
     Rejected,
-    /// The verifier is unusable, so this crate cannot decide the password.
-    ///
-    /// The stored value is not a well-formed PHC string, specifies a version
-    /// other than Argon2 version 19, carries parameters, a salt, or a tag
-    /// outside the accepted range, or fails inside the underlying verifier.
+    /// The verifier is malformed, uses unsupported parameters, or failed
+    /// verification for a reason other than a tag mismatch.
     Unusable,
 }
 
-/// Mints a PHC string that holds an Argon2id verifier for one password.
+/// Creates an Argon2id version 19 verifier with [`Argon2Params::floor`].
 ///
-/// The parameters are the OWASP password storage configuration and the floor of
-/// the range that [`verify_password`] accepts: a memory cost of
-/// [`MEMORY_FLOOR_KIB`] kibibytes, a time cost of [`TIME_FLOOR`] passes, a
-/// parallelism of [`PARALLELISM_FLOOR`] lane, and a tag of [`TAG_FLOOR`] bytes.
-/// The string uses the Argon2 version 19 format, so the `v` field is `19`.
+/// The returned PHC string encodes the parameters, salt, and tag. Use
+/// [`hash_password_with_params`] to set a different cost.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The salt arrives as a parameter, because this crate reaches no entropy
-/// source; the caller owns the salt and must draw a fresh one from a source of
-/// randomness for each credential. A salt shorter than [`SALT_FLOOR`] is
-/// refused, so a minted verifier always lies inside the range that
-/// [`verify_password`] accepts. The password is borrowed for the call and
-/// copied into no value that this function returns, and the returned string
-/// holds the salt and the tag but no plaintext. The parameters are fixed rather
-/// than configurable, so a caller cannot mint a verifier below the floor.
+/// Generate a fresh random salt for each credential. The crate has no entropy
+/// source. The function borrows the password and returns no plaintext.
 ///
-/// # Errors
+/// # Error Conditions
 ///
-/// Returns [`CryptoError::SaltTooShort`] when the salt is shorter than
-/// [`SALT_FLOOR`], and [`CryptoError::PasswordHash`] when the library refuses
-/// the salt length or cannot encode the verifier.
+/// Returns [`CryptoError::PasswordHash`] if the password exceeds
+/// [`MAX_PASSWORD_BYTES`] or the library cannot hash or encode the verifier.
+/// Returns [`CryptoError::SaltTooShort`] if the password fits and the salt is
+/// shorter than [`SALT_FLOOR`].
 pub fn hash_password(password: &[u8], salt: &[u8]) -> Result<String, CryptoError> {
     hash_password_with_params(password, salt, Argon2Params::floor())
 }
 
-/// Mints a PHC string that holds an Argon2id verifier at validated `params`.
+/// Creates an Argon2id verifier with the specified cost parameters.
 ///
 /// # Security invariant
 ///
-/// Enforces [`MAX_PASSWORD_BYTES`] and [`SALT_FLOOR`] and restricts cost
-/// parameters to [`Argon2Params`], ensuring every minted verifier lies inside
-/// the closed accepted range.
+/// Generate a fresh random salt for each credential. The function checks
+/// [`MAX_PASSWORD_BYTES`] and [`SALT_FLOOR`] before hashing. The
+/// [`Argon2Params`] type bounds the cost.
 ///
-/// # Errors
+/// # Error Conditions
 ///
-/// Returns [`CryptoError::SaltTooShort`] when `salt` is shorter than
-/// [`SALT_FLOOR`], and [`CryptoError::PasswordHash`] when `password` exceeds
-/// [`MAX_PASSWORD_BYTES`] or encoding fails.
+/// Returns the same errors as [`hash_password`].
 pub fn hash_password_with_params(
     password: &[u8],
     salt: &[u8],
@@ -271,25 +257,33 @@ pub fn is_usable_verifier(verifier: &str) -> bool {
     accepted_parameters(&stored).is_some()
 }
 
-/// Verifies a password against a stored Argon2id PHC string.
+/// Checks a password against a stored Argon2id verifier.
 ///
-/// The parameters inside the stored string govern the work, because a verifier
-/// minted at another cost must keep verifying after this crate changes its
-/// floor. The range check runs before the library allocates memory.
+/// A password longer than [`MAX_PASSWORD_BYTES`] returns
+/// [`PasswordVerdict::Rejected`] before the function reads the verifier.
+/// Otherwise, the function checks the PHC string and uses its stored cost.
 ///
 /// # Security Invariant
 ///
-/// This function parses the verifier and checks its algorithm, version, cost
-/// parameters, salt length, and tag length against the closed ranges in this
-/// module. It accepts only Argon2id version 19 (`v=19`) and rejects omitted or
-/// legacy versions as [`PasswordVerdict::Unusable`]. The library compares tags
-/// in constant time. Only a tag mismatch returns [`PasswordVerdict::Rejected`],
-/// and every structural or library failure returns
-/// [`PasswordVerdict::Unusable`]. Callers must render
-/// [`PasswordVerdict::Rejected`] and [`PasswordVerdict::Unusable`] as one
-/// refusal so that an external caller cannot distinguish a misconfigured record
-/// from a wrong password. This function reads no clock, reaches no entropy
-/// source, and performs no input or output.
+/// The function requires Argon2id version 19 and checks the cost parameters,
+/// salt length, and tag length before allocating the Argon2id working memory.
+/// The library compares tags in constant time. A mismatch returns
+/// [`PasswordVerdict::Rejected`]. A malformed or unsupported verifier or
+/// another library error returns [`PasswordVerdict::Unusable`]. Present the
+/// same refusal for both verdicts.
+///
+/// # Password Length Check
+///
+/// An oversized password takes precedence even when the verifier is unusable.
+///
+/// ```
+/// use carozo_crypto::{MAX_PASSWORD_BYTES, PasswordVerdict, verify_password};
+///
+/// let oversized = [b'x'; MAX_PASSWORD_BYTES + 1];
+/// let malformed = "invalid verifier";
+/// assert_eq!(verify_password(malformed, &oversized), PasswordVerdict::Rejected);
+/// assert_eq!(verify_password(malformed, b"example"), PasswordVerdict::Unusable);
+/// ```
 #[must_use]
 pub fn verify_password(verifier: &str, password: &[u8]) -> PasswordVerdict {
     if password.len() > MAX_PASSWORD_BYTES {

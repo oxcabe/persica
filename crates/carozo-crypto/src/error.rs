@@ -68,8 +68,8 @@ pub enum CryptoError {
     SaltTooShort,
     /// The password verifier cannot be produced.
     ///
-    /// The library refuses the salt length or cannot encode the parameters and
-    /// the tag into a PHC string.
+    /// The password exceeds [`crate::MAX_PASSWORD_BYTES`], or the library
+    /// cannot hash the password or encode the verifier.
     #[error("the password verifier cannot be produced")]
     PasswordHash,
 }

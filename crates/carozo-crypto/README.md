@@ -1,23 +1,38 @@
-# carozo-crypto Cryptographic Primitives
+# carozo-crypto
 
-`carozo-crypto` provides pure-Rust JOSE signing, Argon2id, and TOTP primitives with caller-supplied entropy. Use [`carozo`](https://github.com/oxcabe/persica/tree/main/crates/carozo) to embed the protocol state machines or deploy `persica` for browser and service sign-in.
+Use `carozo-crypto` to sign and verify messages or check passwords in Rust. Import the package as `carozo_crypto`. For OAuth and OpenID Connect decisions, use [carozo](https://github.com/oxcabe/persica/tree/main/crates/carozo).
 
-## Architecture Guarantees
+**Use version 0.1.0 for evaluation only.** This prerelease has no production approval or independent security audit.
 
-- The crate forbids `unsafe` code. Its default build uses Rust dependencies without C or assembly crates.
-- Zero ambient IO, clock, or OS entropy access: signing and hashing operations accept explicit keys, salts, and randomness from callers.
-- Automatic secret zeroization on drop (`zeroize`) and constant-time equality checks (`subtle`).
+## Sign and Verify a Message
 
-## Supported Algorithms
+The fixed private key is a test fixture. Never use it to sign application data.
 
-- **Signing and verification:** `ES256` (P-256), `ES384` (P-384), `Ed25519`, and post-quantum `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87` (RFC 9964).
-- **External verification only:** `RS256` and `PS256` (RSA-2048+ PKCS#1 v1.5 and PSS) for federated identity provider key sets.
-- **Credentials and one-time factors:** Argon2id password hashing and verification, HMAC-SHA1/SHA-256 TOTP (RFC 6238), and domain-separated SHA-256 digests.
+```rust
+use carozo_crypto::{CryptoError, Es256SigningKey};
 
-## Security Notice
+fn main() -> Result<(), CryptoError> {
+    let key = Es256SigningKey::from_scalar([1_u8; 32])?;
+    let signature = key.sign(b"example message");
+    let public = key.public_key();
 
-This crate is pre-1.0 software and has not undergone an independent third-party cryptographic or security audit.
+    assert!(public.verify(b"example message", &signature));
+    assert!(!public.verify(b"changed message", &signature));
+    Ok(())
+}
+```
 
-## Apache-2.0 License
+Your application supplies and protects the keys, generates fresh random salts for passwords, and supplies randomness for operations that require it. The crate performs no I/O. It supports RSA only to verify external `RS256` and `PS256` signatures.
+
+## Run the Example
+
+From the repository root in the [development shell](https://github.com/oxcabe/persica/blob/main/CONTRIBUTING.md), run the tests and open the local API reference.
+
+```sh
+cargo test --locked --doc -p carozo-crypto
+cargo doc --locked --no-deps -p carozo-crypto --open
+```
+
+The example checks that changing the message invalidates the signature. A key import failure returns a [typed error](https://github.com/oxcabe/persica/blob/main/crates/carozo-crypto/src/error.rs). For password checks, see [`PasswordVerdict`](https://github.com/oxcabe/persica/blob/main/crates/carozo-crypto/src/password.rs).
 
 Licensed under the [Apache License, Version 2.0](https://github.com/oxcabe/persica/blob/main/LICENSE).
