@@ -4,6 +4,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pers
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-20
+
 **Persica 0.1.0 is for evaluation only.** Review [client compatibility](docs/reference/conformance-profile.md) and the [security policy](SECURITY.md) before trying the server. Persica has no OpenID certification or independent audit. Some [load measurements](docs/reference/benchmarks.md) exceeded the latency targets.
 
 ### Added
@@ -23,4 +25,5 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pers
 - [Signing key rotation](docs/how-to/rotate-signing-keys.md) publishes a replacement before promotion and retains the previous public key for verification.
 - Single-use codes, rotating refresh tokens, sign-in limits, and bounded password checks protect interactive flows. The [threat model](docs/architecture/threat-model.md) explains the limits of these controls.
 
-[Unreleased]: https://github.com/oxcabe/persica
+[Unreleased]: https://github.com/oxcabe/persica/compare/v0.1.0...main
+[0.1.0]: https://github.com/oxcabe/persica/releases/tag/v0.1.0
