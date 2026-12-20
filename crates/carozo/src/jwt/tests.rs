@@ -309,6 +309,7 @@ fn id_token_requires_a_consistent_pair_when_authentication_claims_are_present() 
         r#","acr":"urn:carozo:acr:2","amr":["pop","user"]"#,
         r#","acr":"urn:carozo:acr:1","amr":["pop","user","mfa"]"#,
         r#","acr":"urn:carozo:acr:2","amr":["pop","mfa"]"#,
+        r#","acr":"urn:carozo:acr:1","amr":["pop","user","pop"]"#,
     ] {
         assert_eq!(
             verify(extra),

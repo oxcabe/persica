@@ -293,17 +293,22 @@ impl Amr {
         (bits != 0).then_some(Amr(bits))
     }
 
-    /// Parses a slice of string tokens into a canonical [`Amr`].
+    /// Parses one method set from a token or a stored authentication context.
+    /// Rejects empty, unknown, and repeated methods before matching the level.
     #[must_use]
     pub fn parse_slice(values: &[&str]) -> Option<Amr> {
-        if values.is_empty() || values.len() > 8 {
+        if values.is_empty() || values.len() > ALL_AUTH_METHODS.len() {
             return None;
         }
         let mut bits = 0_u8;
         for value in values {
-            bits |= AuthMethod::parse(value)?.bit();
+            let bit = AuthMethod::parse(value)?.bit();
+            if bits & bit != 0 {
+                return None;
+            }
+            bits |= bit;
         }
-        (bits != 0).then_some(Amr(bits))
+        Some(Amr(bits))
     }
 
     /// Returns the canonical method list.
@@ -1022,12 +1027,13 @@ mod tests {
     }
 
     #[test]
-    fn acr_and_amr_parse_and_deduplicate_canonically() {
+    fn acr_and_amr_require_known_distinct_methods() {
         assert_eq!(Acr::parse("urn:carozo:acr:1"), Some(Acr::Level1));
         assert_eq!(Acr::parse("urn:carozo:acr:2"), Some(Acr::Level2));
         assert_eq!(Acr::parse("urn:carozo:acr:3"), None);
 
-        let amr = Amr::parse_slice(&["mfa", "pwd", "otp", "pwd"]).expect("valid amr");
+        let amr = Amr::parse_slice(&["mfa", "pwd", "otp"]).expect("valid amr");
+        assert!(Amr::parse_slice(&["mfa", "pwd", "otp", "pwd"]).is_none());
         assert_eq!(amr.as_strs(), vec!["pwd", "otp", "mfa"]);
         assert!(Amr::parse_slice(&[]).is_none());
         assert!(Amr::parse_slice(&["unknown"]).is_none());
