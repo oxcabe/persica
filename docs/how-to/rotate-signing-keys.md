@@ -1,105 +1,108 @@
 # Rotate Signing Keys Across Replicas
 
-Use this procedure for a planned rotation on a single writable PostgreSQL primary. Publish a new public key, wait for consumers to learn it, then change which key signs new tokens. Keep the old public key available until its verification window closes.
+For a planned rotation, publish the replacement public key while the old key still signs tokens. Give applications time to fetch the new public key. After you switch signers, keep the old public key available for tokens that are still valid.
 
 For a suspected compromise, follow your incident response plan. Routine rotation deliberately preserves trust in the previous signer.
 
 ## Prepare the Replicas
 
-For a local rehearsal, continue in the shell from [Run Two Replicas With PostgreSQL](deploy-with-postgresql.md#verify-a-shared-registration). Keep both processes running. This example replaces one `ES256` key with another through the administrative API.
+Choose one operator to make changes. Check that the replicas share an issuer, policy, and writable PostgreSQL primary. Synchronize their clocks. You need direct access to every replica with the correct TLS name. A load balancer can return the same replica twice.
 
-In an existing deployment, assign one operator to publish changes. Synchronize clocks and confirm that all replicas use the same issuer, policy, and primary. Address each replica directly with the correct TLS name. One response from a load balancer cannot establish agreement.
-
-Generate the replacement **once**. Use a fresh ID that has never belonged to this issuer.
-
-```sh
-old=$(persica_admin 8443 keys | jq -er .active_kid)
-next=rotation-01
-"$persica" keygen --kind signing --alg es256 --kid "$next" \
-  --out "$lab/issuer/keys/$next.pem"
-```
-
-The two local processes share this file. For separate hosts, distribute the same private file to each `keys.directory` at mode `0600` before staging. For Kubernetes, [refresh the pod credentials](deploy-on-kubernetes.md#refresh-pod-credentials). Keep the original file available.
+The examples use the [two local replicas](deploy-with-postgresql.md#verify-a-shared-registration) and [administrative curl configuration](operate-admin-api-and-metrics.md#connect-to-the-administrative-listener). Run the commands in the administration terminal from `~/persica-lab`. Use your own trusted addresses and key directory for another deployment.
 
 ## Check Each Replica
 
-Define a check for both public listeners and both administrative listeners. The JSON Web Key Set (JWKS) shows which keys consumers can use. The administrative response also tells you which key signs new tokens.
+Before you begin and **after each change**, check readiness, public keys, and signing state. Stop if the replicas disagree.
 
-```sh
-persica_ring() {
-  for port in 8080 8081; do
-    persica_public "$port" readyz | jq .
-    persica_public "$port" oauth2/jwks | jq -S '.keys | sort_by(.kid)'
-  done
-  for port in 8443 8444; do
-    persica_admin "$port" keys | jq '{active_kid, keys}'
-  done
-}
-persica_ring
-```
+1. Check that each replica is ready. Both commands must exit successfully.
 
-Each replica must be ready. Compare the entire public keys, including their coordinates. Initially both `active_kid` fields must match `$old`.
+   ```sh
+   ./persica probe --url https://localhost:8080/readyz --ca-bundle ca-cert.pem
+   ./persica probe --url https://localhost:8081/readyz --ca-bundle ca-cert.pem
+   ```
+
+2. Compare the public keys that applications see in the JSON Web Key Set (JWKS). Compare the key material as well as each ID.
+
+   ```sh
+   curl -q --cacert ca-cert.pem https://localhost:8080/oauth2/jwks
+   curl -q --cacert ca-cert.pem https://localhost:8081/oauth2/jwks
+   ```
+
+3. Read the signing state on the two administrative listeners.
+
+   ```sh
+   curl -q --config admin.curl https://localhost:8443/admin/v1/keys
+   curl -q --config admin.curl https://localhost:8444/admin/v1/keys
+   ```
+
+Record the initial `active_kid`. You need that exact ID to retire the old key. This example starts with one signer and uses `rotation-01` for the replacement.
+
+| After this step | Original key | `rotation-01` |
+| --- | --- | --- |
+| Stage | Signs new tokens | Published for verification |
+| Promote | Verifies existing tokens | Signs new tokens |
+| Retire | Absent from the JWKS | Signs new tokens |
 
 ## Stage the Replacement
 
-Send one request to publish the replacement, then check every replica.
+Generate the new key **once**. Choose an ID that this issuer has never used.
 
 ```sh
-persica_admin 8443 keys/stage \
-  --json "$(jq -nc --arg kid "$next" '{kid:$kid}')" |
-  jq '.active_kid'
-persica_ring
+./persica keygen --kind signing --alg es256 --kid rotation-01 \
+  --out issuer/keys/rotation-01.pem
 ```
 
-Expect both public keys on both listeners, `$old` as `active`, and `rotation-01` as `staged`. If a replica cannot load matching private material for the new publication, it returns HTTP `503` for readiness and key-dependent requests. Restore the matching file and rerun `persica_ring`. The next request retries the publication.
+The local replicas share this file. On separate hosts, install the same private file in each `keys.directory` with mode `0600`. On Kubernetes, [refresh the pod credentials](deploy-on-kubernetes.md#refresh-pod-credentials). Keep the original file available.
 
-**Wait for consumers to refresh their JWKS caches before promotion.** Include clients and resource servers. If you also change algorithms, verify support for the new algorithm, key format, and ID token validation rules. Check discovery on both replicas. The isolated exercise has no external consumers.
+Send one request to publish the replacement.
+
+```sh
+curl -q --config admin.curl --json '{"kid":"rotation-01"}' \
+  https://localhost:8443/admin/v1/keys/stage
+```
+
+[Check each replica](#check-each-replica). Both keys must appear in both public responses. The replacement must be `staged` and `active_kid` must still name the original key.
+
+A replica missing the matching private file reports HTTP `503` for readiness and key-dependent requests. Restore the file on that host and repeat the checks. The next request retries the publication.
+
+**Wait for clients and resource servers to refresh their JWKS caches.** If the algorithm also changes, confirm support for the new algorithm, key format, and ID token validation rules. Check discovery on both replicas. The isolated local exercise has no external consumers.
 
 ## Promote the Staged Key
 
-Make the replacement the signer and inspect the old key's deadline.
+Switch the signer once.
 
 ```sh
-persica_admin 8443 keys/promote \
-  --json "$(jq -nc --arg kid "$next" '{kid:$kid}')" |
-  jq '.keys[] | select(.status == "verify_only")'
-persica_ring
+curl -q --config admin.curl --json '{"kid":"rotation-01"}' \
+  https://localhost:8443/admin/v1/keys/promote
 ```
 
-Both replicas must report `rotation-01` as `active_kid`. The old key now has status `verify_only` and a `retire_at_ms` deadline. Both public keys must still appear in the JWKS.
+[Check each replica](#check-each-replica). Both must report `rotation-01` as `active_kid`. The original key must now be `verify_only` with a `retire_at_ms` deadline. Both public keys must still appear in the JWKS.
 
-For a connected application, complete a new sign-in on each replica and validate the resulting ID tokens. Expect the new `kid` for exchanges started after promotion. An exchange already in progress can finish with the previous signer.
+For a connected application, complete a new sign-in on each replica and validate both ID tokens. Expect the new `kid` for exchanges started after promotion. An exchange already in progress can finish with the previous signer.
 
 ## Retire the Old Key
 
-Read the deadline for the old key, rounded up to the next whole second in UTC.
+Find the original key in the administrative response. Its `retire_at_ms` is a Unix timestamp in milliseconds. To see the earliest whole second in UTC, substitute the ID you recorded for `OLD_KEY_ID`.
 
 ```sh
-persica_admin 8443 keys | jq --arg kid "$old" \
-  '.keys[] | select(.kid == $kid) | .retire_at_ms / 1000 | ceil | todateiso8601'
+curl -q --config admin.curl https://localhost:8443/admin/v1/keys |
+  jq '.keys[] | select(.kid == "OLD_KEY_ID") | .retire_at_ms / 1000 | ceil | todateiso8601'
 ```
 
-Wait until that time. The exercise uses a new issuer with a 60-second policy. An established issuer can have a much longer [retention window](../reference/state-and-reloads.md#signing-keys). An early request returns HTTP `409` with `retention_not_elapsed`.
+Wait until that time. A new test issuer with the short policy takes about a minute. An established issuer can have a much longer [retention window](../reference/state-and-reloads.md#signing-keys). An early request returns HTTP `409` with `retention_not_elapsed`.
+
+Replace `OLD_KEY_ID` with the original ID again.
 
 ```sh
-persica_admin 8443 keys/retire \
-  --json "$(jq -nc --arg kid "$old" '{kid:$kid}')" |
-  jq '.active_kid'
-persica_ring
+curl -q --config admin.curl --json '{"kid":"OLD_KEY_ID"}' \
+  https://localhost:8443/admin/v1/keys/retire
 ```
 
-Expect only `rotation-01` in both public responses. PostgreSQL reserves the retired identifier. Keep the previous private material under separate access controls for any retained backup that needs it.
+[Check each replica](#check-each-replica). The original key must be absent from both public responses. PostgreSQL reserves its ID. Protect the old private material separately for retained backups that need it.
 
-Update the generated files so a later `SIGHUP` requests the published state. This command applies only to the exercise, which started with one key and no `verify_only` list.
+Update the desired `[keys]` state on every host before a later reload. For the local example, set `active = "rotation-01"` in both `issuer/persica.toml` and `issuer/second.toml`. Keep `directory` unchanged.
 
-```sh
-for file in "$config" "$second"; do
-  sed 's/^active = .*/active = "rotation-01"/' "$file" > "$file.new" &&
-    mv "$file.new" "$file"
-done
-```
-
-Now [rehearse a restore](backup-and-restore.md) or [stop the local deployment](deploy-with-postgresql.md#stop-the-local-deployment).
+You can now [rehearse a restore](backup-and-restore.md) or [stop the local deployment](deploy-with-postgresql.md#stop-the-local-deployment).
 
 ## Recover From a Failed Change
 

@@ -17,10 +17,11 @@ Persica can combine repeated rate-limit events for the same peer into one audit 
 
 ## Observe and Clear Active Lockouts
 
-Confirm the user's identity through your recovery process first. Use the sign-in name, which can differ from the principal subject. The following example uses `alice` from the [administrative exercise](operate-admin-api-and-metrics.md#register-clients-and-principals) and the `persica_admin` function defined there.
+Confirm the user's identity through your recovery process first. Use the sign-in name, which can differ from the principal subject. With your [administrative curl configuration](operate-admin-api-and-metrics.md#connect-to-the-administrative-listener), replace `alice` with the confirmed sign-in name.
 
 ```sh
-persica_admin -X DELETE --write-out '%{http_code}\n' "$admin/admin/v1/lockouts/alice"
+curl -q --config admin.curl --include --request DELETE \
+  https://localhost:8443/admin/v1/lockouts/alice
 ```
 
 Expect `204`, including when there was no active lockout. Check for `admin_lockout_cleared` and have the user sign in again. For a name that cannot appear in a raw REST path segment, use the `ClearLockout` method in the [administrative gRPC service](../../proto/persica/admin/v1/admin.proto).

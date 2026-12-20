@@ -1,192 +1,154 @@
 # Run Two Replicas With PostgreSQL
 
-Start two Persica processes for one issuer. Make a change through one process and read it through the other. You can keep both running to [rotate the signing key](rotate-signing-keys.md) or [rehearse a restore](backup-and-restore.md).
+Run two Persica processes for the same issuer. When you change a client through the first process, the second must see the change. Both replicas use one writable PostgreSQL primary.
 
-Use a dedicated terminal at the repository root. Run `nix develop`, wait for the prompt, and stay in the same shell. You need free loopback ports `8080`, `8081`, `8443`, and `8444`. Stop any previous tutorial first. Stop at the first unexpected result.
+## Before You Start
 
-## Create a Private Database
+For a local trial, [prepare a PostgreSQL 18 database](../tutorials/local-postgresql.md). Keep that terminal for administration. You will run each replica in its own terminal so you can see its logs and stop it with `Ctrl+C`. Stop any previous server on ports `8080`, `8081`, `8443`, or `8444`.
 
-Build the binary and start PostgreSQL 18 in a fresh directory. This exercise uses [local trust authentication](https://www.postgresql.org/docs/18/auth-trust.html). Anyone who can reach the socket can connect as any role. Keep the directory private and TCP disabled.
+If you have your own database, use a dedicated database and separate logins for migrations and application traffic. The examples use these names.
 
-```sh
-set -o pipefail
-cargo build --locked -p persica-server
-persica="$PWD/target/debug/persica"
-unset PGDATA PGSERVICE PGHOSTADDR PGHOST PGPORT PGUSER PGDATABASE PGOPTIONS
-umask 077
-lab=$(mktemp -d /tmp/persica.XXXXXXXX)
-socket="$lab/socket"
-mkdir -m 700 "$socket"
-initdb -D "$lab/pg" --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject
-pg_ctl -D "$lab/pg" -o "-k $socket -h ''" -l "$lab/pg.log" -w start
-```
+- `persica_migrator` owns the `persica` database.
+- `persica_app` serves requests and has no inherited privileges.
+- `~/persica-lab` is a private working directory containing the `persica` binary, [grant-runtime.sql](../../deploy/postgres/grant-runtime.sql), and the PostgreSQL socket. In these commands, `$PWD` points to that directory.
 
-Expect `server started`. Create a database owner for migrations and a separate login for serving requests.
-
-```sh
-psql -X -h "$socket" -v ON_ERROR_STOP=1 -d postgres \
-  -c 'CREATE ROLE persica_migrator LOGIN' \
-  -c 'CREATE ROLE persica_app LOGIN'
-createdb -h "$socket" -O persica_migrator persica
-```
-
-For a remote database, use a [local TLS proxy](deploy-on-kubernetes.md#configure-connections-and-trust). Persica's database driver has no TLS support. Setting `store.allow_insecure_tcp` disables a connection check and adds no encryption.
+Substitute your connection settings throughout. For a remote database, use a [local TLS proxy](deploy-on-kubernetes.md#configure-connections-and-trust). The database driver has no TLS support. Setting `store.allow_insecure_tcp` adds no encryption.
 
 ## Create the Issuer Once
 
-Generate fresh signing material, an administrative credential, and a configuration file. The command saves the one-time token in the private directory. Use it only with this deployment.
+In the administration terminal, initialize a new issuer. Keep the one-time token in a private file for the checks below. Use a fresh directory with no existing `admin.token`.
 
 ```sh
-issuer=https://localhost:8080
-config="$lab/issuer/persica.toml"
-ca="$lab/issuer/tls/ca-cert.pem"
-"$persica" init --dir "$lab/issuer" --listen 127.0.0.1:8080 \
-  --issuer "$issuer" --store postgres --tls internal |
-  jq -er '.admin.token | select(type == "string" and length > 0)' > "$lab/admin.token"
+cd ~/persica-lab
+umask 077
+./persica init --dir issuer --issuer https://localhost:8080 --store postgres |
+  jq -er .admin.token > admin.token
 ```
 
-Check that `test -s "$lab/admin.token"` succeeds. The server creates the certificate authority (CA) file on first startup.
+Check that `admin.token` is nonempty. Open `issuer/persica.toml`. Both replicas need the same issuer, policy, and key material. Running `init` again would generate different keys.
 
-For this **disposable issuer only**, set a 60-second lifetime for access, ID, and refresh tokens. This lets you observe signing key retirement in a minute. Shortening a policy later cannot reduce an existing retention window.
+### Prepare a Test Client
 
-```sh
-sed -E 's/^(access|id|refresh)_token_lifetime_seconds = .*/\1_token_lifetime_seconds = 60/' \
-  "$config" > "$lab/short.toml" &&
-  mv "$lab/short.toml" "$config"
-```
+For the local trial, add this registration at the end of `issuer/persica.toml`. You will add a second scope through the administrative API later.
 
-Add one initial client to the generated file so you can test which registration survives a restart. The callback address is an example. This exercise sends no requests to it.
-
-```sh
-cat >> "$config" <<'TOML'
-
+```toml
 [[clients]]
 identifier = "catalog"
 client_type = "web"
 redirect_uris = ["https://catalog.example.test/callback"]
 scopes = ["openid"]
 audience = ["https://api.example.test"]
-TOML
+```
+
+If you plan to [practice key rotation](rotate-signing-keys.md), change these three values in the existing `[policy]` table **before the first startup of this test issuer**. You can then observe retirement after a minute. Shortening lifetimes later cannot shorten an existing retention window.
+
+```toml
+access_token_lifetime_seconds = 60
+id_token_lifetime_seconds = 60
+refresh_token_lifetime_seconds = 60
 ```
 
 ## Migrate the Empty Database
 
-Use the owner login just for this command. `persica serve` requires an existing schema.
+Run the migration as the database owner. The server requires an existing schema.
 
 ```sh
-PERSICA_DATABASE_URL="postgres:///persica?host=$socket&user=persica_migrator" \
-  "$persica" migrate --config "$config"
+PERSICA_DATABASE_URL="postgres:///persica?host=$PWD&user=persica_migrator" \
+  ./persica migrate --config issuer/persica.toml
 ```
 
-Check the `migrated` record for `https://localhost:8080` and `schema_version` `13`. Repeating the command for this issuer reports `"newly_applied":0`. If the issuer or migration history differs, stop and check the database and configuration. Leave the migration records intact.
+Look for `migrated`, issuer `https://localhost:8080`, and `schema_version` `13`. Repeating the migration reports `"newly_applied":0`. If the issuer or migration history differs, stop and check the database and configuration. Leave the migration records intact.
 
 ## Grant Runtime Access
 
-Run [grant-runtime.sql](../../deploy/postgres/grant-runtime.sql) as the migration owner after migration and after restoring a dump without privileges. The script assumes that Persica owns the entire `public` schema in a dedicated database and that the runtime login has no inherited privileges. It grants access to tables and sequences, then limits writes to the issuer, migration, signing, and audit records in the same transaction.
+Run [grant-runtime.sql](../../deploy/postgres/grant-runtime.sql) as the owner after migration and after restoring a dump without privileges. The script grants access across the entire `public` schema. Use it only in a dedicated database. It limits writes to the issuer, migration, signing, and audit records in the same transaction.
 
 ```sh
-psql -h "$socket" -U persica_migrator -X -v ON_ERROR_STOP=1 \
-  -v runtime_role=persica_app -d persica -f deploy/postgres/grant-runtime.sql
+psql -X -h "$PWD" -U persica_migrator -d persica \
+  -v ON_ERROR_STOP=1 -v runtime_role=persica_app -f grant-runtime.sql
 ```
 
-Expect `COMMIT`. For a managed database, use the owner's connection settings in place of `-h "$socket"` and substitute your database and runtime role. Keep `ON_ERROR_STOP=1`. Run the server as the runtime login.
+Expect `COMMIT`. Use the application login for both replicas from now on.
 
 ## Start the First Replica
 
-Use the same writable primary for both processes.
+In a second terminal, start the first process and leave it running.
 
 ```sh
-export PERSICA_DATABASE_URL="postgres:///persica?host=$socket&user=persica_app"
-"$persica" serve --config "$config" > "$lab/first.log" 2>&1 &
-first_pid=$!
+cd ~/persica-lab
+PERSICA_DATABASE_URL="postgres:///persica?host=$PWD&user=persica_app" \
+  ./persica serve --config issuer/persica.toml
 ```
 
-Wait for the `listening` entry in `"$lab/first.log"`. Check that the store is `postgres`. If the process exits, [diagnose the startup error](../reference/failure-analysis.md) before continuing.
+Wait for the `listening` log entry. Check that the store is `postgres`. If startup fails, [diagnose the failure](../reference/failure-analysis.md) before continuing.
 
-Define two functions for this shell. The public check connects to a specific port while keeping the issuer hostname for TLS. The administrative check reads the token from disk with [curl 8.3 or later](https://curl.se/docs/manpage.html#--variable).
+In the administration terminal, copy the public CA certificate that Persica created on startup. Check readiness.
 
 ```sh
-persica_public() {
-  curl -fsS --noproxy '*' --http2 --cacert "$ca" \
-    --connect-to "localhost:8080:127.0.0.1:$1" "$issuer/$2"
-}
-
-persica_admin() {
-  local url="https://localhost:$1/admin/v1/$2"
-  shift 2
-  curl -fsS --noproxy '*' --http2 --cacert "$ca" \
-    --variable "token@$lab/admin.token" \
-    --expand-header 'Authorization: Bearer {{token:trim}}' "$url" "$@"
-}
+cp issuer/tls/ca-cert.pem .
+./persica probe --url https://localhost:8080/readyz --ca-bundle ca-cert.pem
 ```
 
-Check readiness and read the initial registration.
-
-```sh
-persica_public 8080 readyz | jq .
-persica_admin 8443 clients/catalog | jq '{identifier, scopes}'
-```
-
-Expect `"status":"ready"` with `signing` and `store` both `ok`. The client `catalog` has only `openid` in its scopes.
+The probe must exit successfully. Use `admin.token` and `ca-cert.pem` to [set up curl for the administrative listener](operate-admin-api-and-metrics.md#connect-to-the-administrative-listener). Save `admin.curl` in `~/persica-lab`.
 
 ## Add a Second Replica
 
-Change only the listener ports. Both processes on this host share the same private directory. On separate hosts, provision the [required files](../reference/state-and-reloads.md) on every replica.
+In the administration terminal, copy the configuration.
 
 ```sh
-second="$lab/issuer/second.toml"
-sed -e 's/^listen = "127.0.0.1:8080"/listen = "127.0.0.1:8081"/' \
-    -e 's/^listen = "127.0.0.1:8443"/listen = "127.0.0.1:8444"/' \
-  "$config" > "$second"
-"$persica" serve --config "$second" > "$lab/second.log" 2>&1 &
-second_pid=$!
+cp issuer/persica.toml issuer/second.toml
 ```
 
-Wait for `listening` in `"$lab/second.log"`. Check both replicas directly.
+In `issuer/second.toml`, change only the two `listen` values.
+
+| Table | First replica | Second replica |
+| --- | --- | --- |
+| `[server]` | `127.0.0.1:8080` | `127.0.0.1:8081` |
+| `[admin]` | `127.0.0.1:8443` | `127.0.0.1:8444` |
+
+Keep `server.issuer` at `https://localhost:8080` in both files. The two processes on this host share the same private files. On separate hosts, provision the [required files](../reference/state-and-reloads.md#files-to-preserve) on every replica.
+
+In a third terminal, start the second process.
 
 ```sh
-for port in 8080 8081; do
-  persica_public "$port" readyz | jq .
-  persica_public "$port" .well-known/openid-configuration | jq .issuer
-  persica_public "$port" oauth2/jwks | jq '[.keys[].kid]'
-done
+cd ~/persica-lab
+PERSICA_DATABASE_URL="postgres:///persica?host=$PWD&user=persica_app" \
+  ./persica serve --config issuer/second.toml
 ```
 
-Both must be ready and agree on `https://localhost:8080` and the signing key ID. If either fails, check [readiness](../reference/failure-analysis.md) before routing requests.
+Wait for `listening`. In the administration terminal, check the new process directly.
+
+```sh
+./persica probe --url https://localhost:8081/readyz --ca-bundle ca-cert.pem
+curl -q --cacert ca-cert.pem https://localhost:8081/.well-known/openid-configuration
+```
+
+The second replica must be ready and advertise the original issuer, `https://localhost:8080`. [Check both public key sets](rotate-signing-keys.md#check-each-replica) before routing traffic.
 
 ## Verify a Shared Registration
 
-Add `profile` through the first administrative listener. Read the updated client from the second. A `PUT` replaces the client, so send all the fields you intend to keep.
+On the test issuer, read the initial registration through the second replica.
 
 ```sh
-persica_admin 8443 clients/catalog -X PUT --json '{
-  "client_type": "web",
-  "redirect_uris": ["https://catalog.example.test/callback"],
-  "scopes": ["openid", "profile"],
-  "audience": ["https://api.example.test"]
-}' | jq .scopes
-persica_admin 8444 clients/catalog | jq .scopes
+curl -q --config admin.curl https://localhost:8444/admin/v1/clients/catalog
 ```
 
-Both responses must include `openid` and `profile`. The original TOML still lists only `openid`. PostgreSQL keeps the updated registration when either process restarts.
+Expect only `openid` in `scopes`. Add `profile` through the first replica. A `PUT` replaces the registration, so include all the fields you want to keep.
 
-Continue in this shell to [rotate signing keys](rotate-signing-keys.md) or [back up and restore this database](backup-and-restore.md). Otherwise, stop here.
+```sh
+curl -q --config admin.curl --request PUT \
+  --json '{
+    "client_type": "web",
+    "redirect_uris": ["https://catalog.example.test/callback"],
+    "scopes": ["openid", "profile"],
+    "audience": ["https://api.example.test"]
+  }' https://localhost:8443/admin/v1/clients/catalog
+```
+
+Repeat the read on port `8444`. Both responses must now include `openid` and `profile`. The files still list only `openid`. PostgreSQL keeps the updated registration when either process restarts.
+
+You can now [rotate the signing key](rotate-signing-keys.md) or [restore a backup](backup-and-restore.md).
 
 ## Stop the Local Deployment
 
-If both original processes are still running, stop them before stopping the database.
-
-```sh
-kill -TERM "$first_pid" "$second_pid"
-wait "$first_pid"
-wait "$second_pid"
-```
-
-After both have exited, stop the private cluster and print its directory.
-
-```sh
-pg_ctl -D "$lab/pg" -m fast -w stop
-printf '%s\n' "$lab"
-```
-
-Check that the path identifies this exercise. Delete that directory when you no longer need its test data, keys, or backups. Exit the shell to discard the environment settings.
+Press `Ctrl+C` in each server terminal. Wait for both processes to exit before you [stop the local database](../tutorials/local-postgresql.md#stop-the-database).

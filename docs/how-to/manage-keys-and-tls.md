@@ -1,10 +1,12 @@
 # Generate Credentials and Configure HTTPS
 
-Use a fresh issuer for local evaluation. The steps below create its signing key, administrative token, and private certificate authority (CA). For a replicated deployment, start with [PostgreSQL](deploy-with-postgresql.md). For containers, follow the [Compose guide](../../deploy/compose/README.md) or [Kubernetes guide](deploy-on-kubernetes.md).
+For a private test issuer, let Persica create a signing key, an administrative credential, and a local certificate authority (CA). For a public hostname, you can [supply a certificate](#use-a-certificate-from-files) or [request one automatically](#use-automatic-certificate-management).
+
+For multiple replicas, [initialize one issuer with PostgreSQL](deploy-with-postgresql.md). See the [Compose](../../deploy/compose/README.md) and [Kubernetes](deploy-on-kubernetes.md) guides for container deployments.
 
 ## Build the Local Binary
 
-In a dedicated terminal at the repository root, run `nix develop`. Wait for the prompt, then put the local build on this shell's search path.
+Run `nix develop` from the repository root. At the new prompt, build the binary and put it on the search path for this shell.
 
 ```sh
 cargo build --locked -p persica-server
@@ -12,94 +14,118 @@ export PATH="$PWD/target/debug:$PATH"
 persica --version
 ```
 
-Expect `persica 0.1.0`. Stay in this shell. If another guide sent you here for the binary, return to that guide now.
+Expect `persica 0.1.0`. If another guide sent you here for the binary, return to that guide.
 
 ## Start With a Local CA
 
-Leave `8080` and `8443` free. Create a private directory and capture the one-time token.
+Leave ports `8080` and `8443` free. Create a private directory outside the checkout. Choose another name if this one already exists.
 
 ```sh
+mkdir -m 700 ~/persica-local
+cd ~/persica-local
 umask 077
-trial=$(mktemp -d)
-persica init --dir "$trial" --issuer https://localhost:8080 --tls internal |
-  jq -er .admin.token > "$trial/admin.token"
 ```
 
-Check that `test -s "$trial/admin.token"` succeeds. The server stores only a verifier. Running `init --if-missing` again with an existing configuration cannot recover the token.
+Initialize the issuer. Save the raw token in `admin.token`. The server stores only a verifier and cannot recover the token later.
 
 ```sh
-persica serve --config "$trial/persica.toml" > "$trial/server.log" 2>&1 &
-server_pid=$!
+persica init --dir issuer --issuer https://localhost:8080 --tls internal |
+  jq -er .admin.token > admin.token
 ```
 
-Wait for `listening` in `"$trial/server.log"`. The entry names the public CA certificate. Verify readiness and liveness.
+Check that `admin.token` is nonempty. Start the server from the same directory so that its relative paths resolve correctly.
 
 ```sh
-ca="$trial/tls/ca-cert.pem"
-persica probe --url https://localhost:8080/readyz --ca-bundle "$ca"
-curl -fsS --noproxy '*' --http2 --cacert "$ca" https://localhost:8080/healthz
+persica serve --config issuer/persica.toml
 ```
 
-Expect `probe` to exit successfully and `curl` to return `{"status":"ok"}`. The probe connects to `127.0.0.1` and verifies the certificate against the URL host. For a proxy, require HTTP/2 over TLS 1.3 and verify the upstream certificate. Use `/readyz` before routing traffic.
+Leave the process running when you see `listening`. In a second terminal, enter `nix develop` from the repository root and check readiness.
 
-In `internal` mode, Persica keeps the CA and its private key in `tls.storage_dir`. It renews the server certificate automatically. Give clients only `ca-cert.pem` and protect `ca-key.pem`. Persica leaves system and browser trust stores unchanged.
+```sh
+cd ~/persica-local
+cp issuer/tls/ca-cert.pem .
+curl -q --cacert ca-cert.pem https://localhost:8080/readyz
+```
+
+Look for `"status":"ready"`. If the check fails, [diagnose the replica](../reference/failure-analysis.md). For a proxy, require HTTP/2 over TLS 1.3 and verify the upstream certificate.
+
+Persica renews the server certificate automatically. Give clients only `ca-cert.pem`. Keep `issuer/tls/ca-key.pem` private. The server leaves system and browser trust stores unchanged.
+
+You can now [register a client](operate-admin-api-and-metrics.md) or test a credential change. To stop the server, press `Ctrl+C` in the first terminal. The in-memory registrations disappear. The files in `~/persica-local` remain until you remove them.
 
 ## Provisioning Signing Keys and Secrets
 
-The generated deployment already has the files it needs. To prepare additional credentials, use fresh paths. `keygen` writes owner-only files and refuses to replace an existing file.
+The generated deployment already has the files it needs. Choose the command for the credential you want to add. Run it from the private working directory with [`persica` on your path](#build-the-local-binary). Use fresh filenames. The `keygen` command refuses to overwrite an existing key or verifier.
+
+### Add a Signing Key
+
+Use the key ID as the filename stem in `keys.directory`.
 
 ```sh
 persica keygen --kind signing --alg es256 --kid replacement \
-  --out "$trial/keys/replacement.pem"
-persica keygen --kind dpop --out "$trial/secrets/next-nonce.key"
-persica keygen --kind token --out "$trial/secrets/web.sha256" |
-  jq -er .token > "$trial/web.token"
+  --out issuer/keys/replacement.pem
 ```
 
-- **Signing key.** Keep `replacement.pem` in `keys.directory`. Creating it leaves the active signer unchanged. Follow [key rotation](rotate-signing-keys.md) to publish it. The filename stem must match the key ID.
-- **DPoP nonce secret.** Provision the same secret on each replica of the issuer. Changing the secret can invalidate outstanding nonces. Coordinate the change and [handle a fresh challenge](configure-services-par-and-dpop.md#answer-the-nonce-challenge).
-- **Client secret.** Give the raw `web.token` to the confidential client through its secret store. Use only `web.sha256` as the verifier on the Persica host. See [Connect a Server-Side Web Application](connect-a-web-app.md#register-the-client).
+Creating the file leaves the active signer unchanged. Follow [key rotation](rotate-signing-keys.md) to publish it.
 
-For a principal, pipe the password to `hash-password` on standard input. This exercise discards the random password. Use the Argon2id verifier only to inspect the file format.
+### Generate a DPoP Nonce Secret
 
 ```sh
-openssl rand -base64 32 | persica hash-password --out "$trial/secrets/alice.phc"
+persica keygen --kind dpop --out issuer/secrets/next-nonce.key
 ```
 
-For a usable account, supply the chosen password through your secret manager. Keep the verifier path in startup or reconciliation input. Use the [administrative listener](operate-admin-api-and-metrics.md#register-clients-and-principals) to update an existing database entry.
+Provision the same secret on each replica of the issuer. Changing the secret can invalidate outstanding nonces. Coordinate the change and [handle a fresh challenge](configure-services-par-and-dpop.md#answer-the-nonce-challenge).
+
+### Create a Client Secret
+
+Run this command once with fresh paths. The file `web.token` contains the secret that the application needs.
+
+```sh
+umask 077
+persica keygen --kind token --out issuer/secrets/web.sha256 | jq -er .token > web.token
+```
+
+Transfer `web.token` to the client through its secret store. Keep only the verifier, `web.sha256`, on the Persica host. See [Connect a Server-Side Web Application](connect-a-web-app.md#register-the-client).
+
+### Create a Password Verifier
+
+Pipe the password from your secret manager to `persica hash-password --out alice.phc`. To inspect the format without creating a usable account, generate a random password and discard it.
+
+```sh
+openssl rand -base64 32 | persica hash-password --out alice.phc
+```
+
+Keep the verifier private. Startup and reconciliation take its file path. The [administrative listener](operate-admin-api-and-metrics.md#register-clients-and-principals) takes the verifier text.
 
 ## Replace the Administrative Token
 
-On the disposable server, prepare a replacement verifier and send `SIGHUP`. Check the [other effects of this signal](../reference/state-and-reloads.md#what-sighup-changes) first. In particular, it can also change the signing state and renew the internal TLS certificate.
+Plan how to update every caller, including reconciliation and monitoring. Review [what SIGHUP changes](../reference/state-and-reloads.md#what-sighup-changes) first. A reload can also change the signing state and renew the internal TLS certificate.
 
-```sh
-persica keygen --kind token --out "$trial/secrets/next-admin.sha256" |
-  jq -er .token > "$trial/next-admin.token"
-test -s "$trial/next-admin.token" &&
-  mv "$trial/secrets/next-admin.sha256" "$trial/secrets/admin-token.sha256" &&
-  kill -HUP "$server_pid"
-```
+1. In the private working directory, generate a new verifier alongside the current one. Use fresh filenames.
 
-Wait for `reloaded administrative token verifier` in the log. Read the live TLS certificate fingerprint with the new token.
+   ```sh
+   umask 077
+   persica keygen --kind token --out issuer/secrets/next-admin.sha256 |
+     jq -er .token > next-admin.token
+   ```
 
-```sh
-curl -fsS --noproxy '*' --http2 --cacert "$ca" \
-  --variable "token@$trial/next-admin.token" \
-  --expand-header 'Authorization: Bearer {{token:trim}}' \
-  https://localhost:8443/admin/v1/tls | jq .fingerprint_sha256
-```
+2. Check that `next-admin.token` is nonempty. Store it securely before replacing the verifier. On the local issuer, `admin.token_verifier` points to `issuer/secrets/admin-token.sha256`.
 
-Expect a hexadecimal fingerprint. A refused verifier reload leaves the previous token active. Correct the file and retry. In a deployment, update every caller, including reconciliation and monitoring. Check each replica independently.
+   ```sh
+   mv issuer/secrets/next-admin.sha256 issuer/secrets/admin-token.sha256
+   ```
 
-## Stop the Local Trial
+3. Send `SIGHUP` to the intended Persica process through your service manager. For a local process, use `kill -HUP PID` with its process ID. Look for `reloaded administrative token verifier` in the log. A refused reload leaves the previous token active. Correct the file and retry.
 
-Stop the process and check the printed path before deleting the private directory. Exit this shell when finished.
+4. In a copy of [`admin.curl`](operate-admin-api-and-metrics.md#connect-to-the-administrative-listener) named `next-admin.curl`, change `token@admin.token` to `token@next-admin.token`. Read the current certificate fingerprint with the new token.
 
-```sh
-kill -TERM "$server_pid"
-wait "$server_pid"
-printf '%s\n' "$trial"
-```
+   ```sh
+   curl -q --config next-admin.curl https://localhost:8443/admin/v1/tls
+   ```
+
+   Expect HTTP `200` and a hexadecimal `fingerprint_sha256`. The old token must now return HTTP `401`.
+
+Install the same verifier on every replica and reload and check each process independently. Update callers to use the new token. For the local example, replace `admin.token` with `next-admin.token` so that `admin.curl` uses the new value.
 
 ## Use a Certificate From Files
 
