@@ -1,453 +1,595 @@
 # Server Configuration and Startup Reference
 
-This reference specifies the command-line interface, structured JSON startup logs, TOML configuration schema, entropy source controls, and startup refusal tables for `persica`. Operators and integrators use this document to look up exact option syntax, field constraints, default values, and startup failure diagnostics. For complete working examples, see [config/example.toml](../../config/example.toml) for in-memory development, [config/passkey.example.toml](../../config/passkey.example.toml) for WebAuthn passkeys and TOTP on `https://localhost:8080`, [config/services-dpop.example.toml](../../config/services-dpop.example.toml) for `private_key_jwt`, `client_credentials`, PAR, and DPoP, and [config/postgres.example.toml](../../config/postgres.example.toml) for PostgreSQL persistence.
-
-## Command-Line Interface Invocations
-
-The `persica` binary accepts a closed set of subcommands and options. Any unrecognized argument, missing configuration path, duplicate `--config` option, or duplicate command verb writes one message to standard error and exits with status `1`.
-
-| Invocation | Behavior | Exit status |
-| --- | --- | --- |
-| `persica serve --config <path>` | Loads configuration, keys, TLS configuration (`persica-tls`), and adapters, binds `server.listen`, and serves HTTPS traffic until signaled. | `0` on clean shutdown, `1` on startup failure |
-| `persica --config <path>` | Shorthand equivalent of `serve --config <path>` (`serve` is the default subcommand when omitted). Also accepts `--config=<path>`. | `0` on clean shutdown, `1` on startup failure |
-| `persica migrate --config <path>` | Requires a `[store]` table, applies embedded PostgreSQL migrations idempotently, binds `instance.issuer`, logs `"migrated"`, and exits. | `0` on success, `1` on failure |
-| `persica init --dir <path> --issuer <url> [--listen <addr>] [--store memory\|postgres] [--tls internal\|acme\|files] [--key-alg es256\|es384\|ed25519\|mldsa44\|mldsa65\|mldsa87] [--if-missing]` | Offline, database-free scaffold that creates mode-`0700` subdirectories, mode-`0600` non-fixture signing key, admin token verifier, DPoP nonce key, optional ACME storage key, and `persica.toml` (configuring `url_env = "PERSICA_DATABASE_URL"` when `--store postgres` is set). Prints a JSON summary (never echoing plaintext secrets unless a generated admin token is printed once at creation). Pass `--if-missing` to exit `0` without overwriting when `<dir>/persica.toml` already exists. | `0` on success, `1` on failure |
-| `persica keygen --kind signing\|dpop\|token [--alg <alg>] [--kid <id>] --out <path>` | Offline generator that writes one mode-`0600` (`O_CREAT \| O_EXCL`) signing key (plus public JWKS summary), 32-byte base64url DPoP nonce key, or SHA-256 token verifier. Refuses overwriting existing files. | `0` on success, `1` on failure |
-| `persica hash-password [--memory-kib <19456..65536>] [--time-cost <2..16>] [--parallelism <1..8>] [--out <path>]` | Offline Argon2id hasher that reads a password from standard input into a zeroizing buffer (never a command-line option) and emits a core-validated PHC verifier to standard output or a mode-`0600` `--out` file. | `0` on success, `1` on failure |
-| `persica reconcile --file <path> --admin-url <https://...> --admin-token-file <path> [--ca-bundle <path>] [--prune]` | [Reconcile desired registrations](#declarative-reconciliation) over the administrative API and print JSON counts of created, updated, and deleted entries. | `0` on success, `1` on failure |
-| `persica probe --url https://<name>:<port>/readyz --ca-bundle <path>` | Checks `/readyz` or `/healthz` on `127.0.0.1` using TLS 1.3 and HTTP/2. The URL host supplies the certificate identity and HTTP authority. The port is required. The exchange has a 2-second timeout and a 4096-byte response limit. | `0` for HTTP `200`, `1` on failure |
-| `persica --help` | Prints usage text, subcommands, and options to standard output and exits without reading configuration. | `0` |
-| `persica --version` | Prints `persica <version>` to standard output and exits without reading configuration. | `0` |
-
-## Declarative Reconciliation
-
-`persica reconcile` validates the TOML file and its private verifier files before writing. It sends authenticated requests over TLS 1.3 and HTTP/2 to the administrative API. It requires no database credentials.
-
-Without `--prune`, the reconciler creates or updates the listed entries and leaves all others unchanged. With `--prune`, each top-level collection controls its own deletion scope.
-
-| State file entry | Effect with `--prune` |
-| --- | --- |
-| Omitted collection | Preserve every entry of this kind. |
-| One or more `[[clients]]`, `[[principals]]`, or `[[trusted_issuers]]` tables | Keep the listed identifiers and delete unlisted entries of that kind. |
-| Explicit empty list, such as `clients = []` at the top level | Request deletion of every entry of that kind. |
-
-The reconciler inventories the managed collections before pruning. Each new principal needs a verifier file. Updating the same subject without a verifier preserves its password and enrolled factors. The reconciler applies trusted issuers, clients, and principals before it deletes stale clients, trusted issuers, and principals. A failed write prevents pruning.
-
-Each request commits independently. If a later request fails, earlier changes persist. Run one reconciler at a time and pause other administrative writes during pruning. Resolve name or issuer URL conflicts explicitly before changing an identifier. Deleting a principal removes its credentials and factors.
-
-## Startup and Migration Log Records
-
-The binary emits structured JSON diagnostic records to standard output. Every security decision in `carozo` returns an `AuditTrail` value that request handlers emit through this structured JSON subscriber.
-
-When `persica serve` finishes startup and binds its socket, it writes one `"listening"` JSON record containing the following fields:
-
-| Field | Example value | Meaning |
-| --- | --- | --- |
-| `address` | `"127.0.0.1:8080"` | Actual bound public local socket address (resolves port `0` when configured). |
-| `admin_address` | `"127.0.0.1:8443"` | Actual bound administrative local socket address (present only when `[admin]` is configured). |
-| `admin_grpc` | `false` or `true` | Reports whether opt-in unary administrative gRPC is enabled on the `[admin]` listener (present only when `[admin]` is configured). |
-| `mtls_address` | `"127.0.0.1:8444"` or `""` | Actual bound dedicated mutual TLS local socket address when `[mtls]` is configured; empty string when omitted. |
-| `issuer` | `"https://127.0.0.1:8080"` | Configured deployment issuer identifier. |
-| `key` | `"es256-fixture"` | Active signing key identifier after joining the current publication. |
-| `clients` | `2` | Number of registered clients at startup. |
-| `accounts` | `1` | Count of registered principals loaded from `[[principals.accounts]]`. |
-| `store` | `"memory"` or `"postgres"` | Active persistence backend for runtime state, entities, and audit records. |
-| `alpn` | `"h2"` | Application protocol negotiated by the TLS listeners. |
-| `tls` | `"TLS1.3"` | Transport security protocol version enforced by the listeners. |
-| `tls_mode` | `"files"`, `"internal"`, or `"acme"` | Active `[tls]` provisioning mode. |
-| `ca_certificate` | `"/var/lib/persica/tls/ca-cert.pem"` or `""` | Path to the exported local Root CA certificate when `tls.mode = "internal"`; empty string in other modes. |
-
-When `persica migrate` completes, it writes one `"migrated"` JSON record containing the following fields:
-
-| Field | Example value | Meaning |
-| --- | --- | --- |
-| `issuer` | `"https://127.0.0.1:8080"` | Deployment issuer bound in the single-row `instance` table. |
-| `schema_version` | `13` | Highest applied embedded schema version recorded in `instance`. |
-| `newly_applied` | `13`, `1`, or `0` | Count of embedded migrations applied during this run (`0` when already up to date). |
-| `total_migrations` | `13` | Total embedded migrations compiled into this binary. |
-
-When `persica serve` finishes graceful shutdown after `SIGINT` or `SIGTERM`, it writes one `"stopped"` JSON record carrying `address`. When a Unix `SIGHUP` reloads `[keys]`, `[tls]`, `[admin]`, and `[mtls]` successfully, the process writes `"reloaded signing keys"` (`kid` and `alg`), `"reloaded transport certificate"` (`fingerprint` and `not_after_ms`), `"reloaded administrative token verifier"` (persisting `admin_token_verifier_reloaded`), and `"reloaded mutual TLS trust bundles"` (persisting `mtls_trust_bundles_reloaded`). Any refused reload preserves the previous valid signing key ring, transport certificate, administrative token verifier, or mutual TLS trust bundles and logs a warning.
+[`persica serve --config`](cli.md#start-the-server) reads one TOML file at startup. To replace a registration in a running server, use [declarative reconciliation](#declarative-reconciliation) or the [administrative JSON API](admin-api.md). See [state and reloads](state-and-reloads.md) for what persists across restarts.
 
 ## Configuration File Schema
 
-Configuration lives in one TOML document read once at startup. Every table rejects unknown fields so that a mistyped key causes a startup refusal instead of silently applying a default. The deployment serves a root `https` issuer only: `server.issuer` must use the `https` scheme and carry either an empty path or `/`.
+Every configuration needs four tables. Set the [server address](#server-settings), [token policy](#token-and-session-policy), [signing keys](#signing-keys), and [TLS identity](#transport-security). Choose optional sections by task.
 
-A minimal server configuration requires only four TOML tables to boot:
+- **Register applications and people** with [clients](#client-registrations), [principal accounts](#principal-accounts), and [password verification](#password-verification).
+- **Manage browser requests and sign-in** with [CORS](#browser-origins), [lockout](#sign-in-lockout), [rate limits](#request-rate-limits), [branding](#sign-in-branding), and [WebAuthn](#webauthn-passkeys).
+- **Operate the service** with [PostgreSQL](#postgresql-storage), the [administrative listener](#administrative-listener), and [telemetry](#trace-export).
+- **Set proof and trust policies** for [DPoP](#dpop-nonces), [mutual TLS](#mutual-tls-listener), [federation](#federation-settings), [trusted issuers](#trusted-issuers), and [client metadata documents](#client-metadata-documents).
 
-- **`[server]`:** Sets the public listener socket (`server.listen`) and root `https` issuer (`server.issuer`).
-- **`[policy]`:** Sets core lifetimes for access tokens, refresh tokens, authorization codes, and ID tokens.
-- **`[keys]`:** Sets the signing key directory (`keys.directory`) and active signing key identifier (`keys.active`).
-- **`[tls]`:** Selects the TLS 1.3 provisioning mode (`files`, `internal`, or `acme`) and provides mode-specific certificate or storage paths.
-- **Optional sections:** Every other section (`[[clients]]`, `[principals]`, `[passwords]`, `[cors]`, `[lockout]`, `[rate_limit]`, `[store]`, `[admin]`, `[branding]`, `[telemetry]`, `[webauthn]`, `[dpop]`, `[mtls]`, `[federation]`, `[[trusted_issuers]]`, and `[cimd]`) is optional and uses safe defaults or remains disabled until configured.
+This minimal in-memory example assumes you [created a signing key](cli.md#generate-keys-and-verifiers) named `next.pem`. It has no client, principal, or administrative listener. For a server with sample registrations, see the [local configuration](../../config/example.toml). Use the public fixtures only for isolated tests.
 
-Review [config/example.toml](../../config/example.toml), [config/passkey.example.toml](../../config/passkey.example.toml), [config/services-dpop.example.toml](../../config/services-dpop.example.toml), [config/postgres.example.toml](../../config/postgres.example.toml), and [examples/mcp-agent-client/resource-as.example.toml](../../examples/mcp-agent-client/resource-as.example.toml) for complete example layouts.
+```toml
+[server]
+listen = "127.0.0.1:8080"
+issuer = "https://localhost:8080"
 
-### Core Server, Policy, Signing Keys, and TLS
+[policy]
+access_token_lifetime_seconds = 300
+refresh_token_lifetime_seconds = 86400
+authorization_code_lifetime_seconds = 60
+id_token_lifetime_seconds = 300
 
-Configure these four required tables in every deployment to bind the HTTPS listener, define token lifetimes, load signing keys, and provision TLS 1.3 certificates.
+[keys]
+directory = "./persica-data/keys"
+active = "next"
 
-| Field | Type | Default value | Permitted values and meaning |
-| --- | --- | --- | --- |
-| `server.listen` | String | Required | Socket address (`IP:port`) bound by the public listener. Port `0` lets the operating system assign an ephemeral port. |
-| `server.max_connections` | Integer | `1024` | Optional maximum concurrent TLS connections admitted by the public listener (`1` to `16384`). Excess connections close before the handshake. |
-| `server.issuer` | String | Required | Absolute `https` URL with empty path or `/`, and without userinfo, query, or fragment. Stored byte for byte. |
-| `server.entropy` | String | `"system"` | `"system"` (operating system `getrandom`) or `"counter"` (predictable test counter). Source for minted session identifiers, parked handles, authorization codes, and grant identifiers. |
-| `server.accept_counter_entropy` | Boolean | `false` | Acknowledges that `server.entropy = "counter"` produces predictable tokens. Startup refuses `"counter"` when this field is `false`. |
-| `policy.access_token_lifetime_seconds` | Integer | Required | Positive integer count of seconds for access token lifetime. |
-| `policy.refresh_token_lifetime_seconds` | Integer | Required | Positive integer count of seconds for refresh token lifetime. |
-| `policy.authorization_code_lifetime_seconds` | Integer | Required | Positive integer count of seconds for authorization code lifetime. |
-| `policy.id_token_lifetime_seconds` | Integer | Required | Positive integer count of seconds for identifier token lifetime. |
-| `policy.parked_request_lifetime_seconds` | Integer | `300` | Optional positive count of seconds that a parked authorization request remains valid between start and consent completion. |
-| `policy.session_lifetime_seconds` | Integer | `policy.refresh_token_lifetime_seconds` | Optional positive count of seconds for an authenticated interactive session lifetime. |
-| `policy.par_request_lifetime_seconds` | Integer | `60` | Optional lifetime in seconds for pushed authorization request (`request_uri`) handles (`5` to `600`). |
-| `policy.require_pushed_authorization_requests` | Boolean | `false` | When `true`, requires a pushed `request_uri` for every client on both authorization request methods and advertises `true` in discovery metadata. |
-| `keys.directory` | String | Required | Non-empty path to the directory holding one PEM key file per key identifier. |
-| `keys.active` | String | Required | Key identifier (`1` to `64` characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`). Selects the initial signer for an empty store and proposes the signer on `SIGHUP`. The file `<directory>/<active>.pem` contains unencrypted PKCS#8 P-256, Ed25519, P-384, or RFC 9881 `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`. |
-| `keys.verify_only` | Array of strings | Empty array | Up to 16 distinct secondary keys for bootstrap and `SIGHUP`. Omit `keys.active` from the array. PostgreSQL treats the initial secondary keys as staged. |
-| `keys.accept_fixture_key` | Boolean | `false` | Accepts the committed signing fixture thumbprint and waives the file-mode rule for that fixture key alone. |
-| `tls.mode` | String | `"files"` | Closed TLS provisioning mode over `persica-tls`: `"files"` (operator-managed PEM files), `"internal"` (embedded local Root CA and auto-renewing leaves), or `"acme"` (RFC 8555 ACME with `TLS-ALPN-01` and RFC 9773 ARI). Each mode accepts only its own fields. |
-| `tls.certificate` | String | Required in `"files"` | Non-empty path to a PEM certificate chain, ordered leaf certificate first (`mode = "files"` only). |
-| `tls.key` | String | Required in `"files"` | Non-empty path to the unencrypted PKCS#8 `P-256`, `P-384`, or `Ed25519` private key matching the leaf certificate (`mode = "files"` only). |
-| `tls.accept_fixture_key` | Boolean | `false` | Accepts the committed transport fixture thumbprint and waives the file-mode rule for that fixture key alone (`mode = "files"` only). |
-| `tls.reload_interval_seconds` | Integer | Absent (disabled) | Optional polling interval in seconds (`1` to `86400`) for automatic file-mtime TLS reloads without `SIGHUP` (`mode = "files"` only). |
-| `tls.storage_dir` | String | Required in `"internal"` and single-node `"acme"` | Non-empty path to a mode-`0700` directory holding local PKI (`ca-cert.pem`, `ca-key.pem`, `leaf-cert.pem`, `leaf-key.pem`) or single-node ACME state (`[store]` absent). Refused when `mode = "acme"` is combined with `[store]`. |
-| `tls.leaf_lifetime_seconds` | Integer | `604800` (7 days) | Validity duration in seconds (`60` to `7776000`) for embedded internal PKI leaf certificates (`mode = "internal"` only). Renews automatically after two thirds of leaf lifetime. |
-| `tls.key_type` | String | `"p256"` | Asymmetric leaf key algorithm for `"internal"` and `"acme"` modes: `"p256"` or `"p384"`. |
-| `tls.directory_url` | String | Required in `"acme"` | Validated `https://` ACME directory URL (no userinfo, query, or fragment; up to 2,048 bytes). Pins all directory endpoints and `Location` headers to this exact origin and refuses HTTP `3xx` redirects. |
-| `tls.contact_email` | String | Absent | Optional contact email registered on the ACME account as `mailto:<email>` (`mode = "acme"` only). |
-| `tls.ca_bundle` | String | Built-in `webpki-roots` | Optional path to a PEM CA bundle overriding built-in Mozilla WebPKI roots for outbound ACME HTTPS verification (`mode = "acme"` only). |
-| `tls.storage_key_file` | String | Required in `"acme"` with `[store]` | Path to a mode-`0600` 43-character canonical base64url 32-byte master key encrypting PostgreSQL ACME private keys (`AES-256-GCM` + `HKDF-SHA256`). Required when `mode = "acme"` and `[store]` are both set; refused when `[store]` is absent. |
-| `tls.accept_terms_of_service` | Boolean | Required (`true`) in `"acme"` | Explicit acknowledgement of the ACME server terms of service. Startup refuses `mode = "acme"` unless this field is `true`. |
-| `tls.poll_interval_seconds` | Integer | `300` | Polling interval in seconds (`1` to `86400`) for ACME renewal checks and PostgreSQL HA follower certificate synchronization (`mode = "acme"` only). |
+[tls]
+mode = "internal"
+storage_dir = "./persica-data/tls"
+```
 
-### Clients, Principals, Passwords, and Traffic Guards
+Relative paths start at the process working directory, including paths in files that you pass to `--config` and `--file`. Use nonempty strings for paths and integers for time limits and counts. All ranges include both endpoints.
 
-Configure these optional tables to register static OAuth clients and principal accounts, tune Argon2id parity costs, allow browser CORS origins, and guard sign-in and request rates.
+On a startup failure, `persica` writes a diagnostic to standard error and exits with status `1`. Check the named field for an unknown key, wrong TOML type, missing value, or value outside the permitted range.
 
-| Field | Type | Default value | Permitted values and meaning |
-| --- | --- | --- | --- |
-| `clients` | Array of tables | Empty array | Zero or more registered OAuth clients. Duplicate client identifiers refuse startup. |
-| `clients.identifier` | String | Required in entry | 1 to 64 characters from the RFC 3986 section 2.3 unreserved set. |
-| `clients.client_type` | String | Required in entry | `"native"` or `"web"`. A `"web"` client cannot register a cleartext `http` redirect URI. |
-| `clients.redirect_uris` | Array of strings | Required if `authorization_code` enabled | 1 to 16 absolute URIs without fragment or userinfo (optional when `grant_types` omits `authorization_code`). Matches byte for byte, ignoring only the port on loopback redirects for `"native"` clients. |
-| `clients.post_logout_redirect_uris` | Array of strings | Absent | Optional list of 1 to 16 registered post-logout redirect URIs permitted at `/oauth2/session/end` under the same client-type rules as `redirect_uris`. |
-| `clients.scopes` | Array of strings | Required in entry | One or more case-sensitive scope tokens. These tokens form the default set when the client omits both `scope` and `authorization_details`. |
-| `clients.audience` | Array of strings | Required in entry | One or more absolute URIs carried in the `aud` claim of issued access tokens. |
-| `clients.grant_types` | Array of strings | `["authorization_code", "refresh_token"]` | Optional non-empty list of permitted grant types from `"authorization_code"`, `"refresh_token"`, `"client_credentials"`, `"urn:ietf:params:oauth:grant-type:token-exchange"`, and `"urn:ietf:params:oauth:grant-type:jwt-bearer"`. |
-| `clients.access_token_lifetime_seconds` | Integer | Deployment policy | Optional positive count of seconds overriding `policy.access_token_lifetime_seconds` for this client alone. |
-| `clients.secret_verifier` | String | Absent | Optional path to a mode-`0600` file holding one canonical `sha256$<43-char base64url>` client secret verifier for HTTP Basic authentication. Mutually exclusive with every other client authentication method. |
-| `clients.jwks_file` | String | Absent | Optional path to a public JWKS file (`<= 49,152` bytes, 1 to 8 `ES256`, `Ed25519`, `ES384`, or RFC 9964 `ML-DSA` `AKP` keys with unique `kid`, optional integer `nbf < exp`, zero private members) for `private_key_jwt`. Mutually exclusive with every other client authentication method. |
-| `clients.accept_fixture_secret` | Boolean | `false` | Accepts the committed confidential client fixture verifier (`fixtures/credentials/sample-confidential.sha256`) and waives the mode rule for that exact fixture alone. Requires `clients.secret_verifier`. |
-| `clients.issue_refresh_tokens` | Boolean | `true` | Controls whether authorization-code exchanges issue rotating refresh tokens for this client. |
-| `clients.introspect_audiences` | Array of strings | Absent (own `client_id` only) | Optional non-empty list of absolute audience URIs that this confidential client (`secret_verifier`, `jwks_file`, `tls_client_auth`, or `self_signed_tls_client_auth`) is authorized to introspect at `/oauth2/introspect`. |
-| `clients.require_pushed_authorization_requests` | Boolean | `false` | When `true`, requires this client to submit authorization requests through `POST /oauth2/par`. |
-| `clients.dpop_bound_access_tokens` | Boolean | `false` | When `true`, requires a valid `DPoP` proof header at `/oauth2/token` and binds issued access tokens via `cnf.jkt`. Mutually exclusive with `clients.tls_client_certificate_bound_access_tokens`. |
-| `clients.tls_client_certificate_bound_access_tokens` | Boolean | `false` | When `true`, requires a verified client certificate on `[mtls]` and binds issued access tokens via RFC 8705 `cnf.x5t#S256`. Mutually exclusive with `clients.dpop_bound_access_tokens`. |
-| `clients.tls_client_auth_subject_dn` | String | Absent | Optional RFC 4514 certificate subject DN (`1` to `512` bytes) enabling RFC 8705 section 2.1 `tls_client_auth`. At most one `tls_client_auth_*` field can appear, mutually exclusive with all other client authentication methods. |
-| `clients.tls_client_auth_san_dns` | String | Absent | Optional DNS Subject Alternative Name (`1` to `512` bytes) for `tls_client_auth`. |
-| `clients.tls_client_auth_san_uri` | String | Absent | Optional URI Subject Alternative Name (including `spiffe://<trust-domain>/<path>` URIs up to `2,048` bytes) for `tls_client_auth`. |
-| `clients.tls_client_auth_san_ip` | String | Absent | Optional IPv4 or IPv6 address Subject Alternative Name for `tls_client_auth`. |
-| `clients.tls_client_auth_san_email` | String | Absent | Optional email Subject Alternative Name (`1` to `512` bytes) for `tls_client_auth`. |
-| `clients.mtls_cert_thumbprints` | Array of strings | Absent | Optional list of `1` to `8` canonical 43-character unpadded base64url SHA-256 leaf DER thumbprints (`x5t#S256`) enabling RFC 8705 section 2.2 `self_signed_tls_client_auth`. |
-| `clients.federated_issuer_id` | String | Absent | Optional registered `TrustedIssuerId` binding a secretless `federated_jwt` workload client. Requires `clients.federated_subject_match`; supports only `jwt-bearer` and `token-exchange` grants. |
-| `clients.federated_subject_match` | Table | Absent | Optional `{ kind = "exact" \| "prefix" \| "any", value = "..." }` rule paired with `clients.federated_issuer_id`. `value` (`1` to `256` visible ASCII bytes) is required for `"exact"` and `"prefix"`, and forbidden for `"any"`. |
-| `clients.status` | String | `"active"` | Operational client lifecycle status: `"active"` or `"suspended"`. Suspended clients fail closed on every protocol endpoint. |
-| `clients.expires_at_ms` | Integer | Absent | Optional positive Unix epoch millisecond instant after which (`now >= expires_at_ms`) the ephemeral client fails closed and emits `client_expired_rejected`. |
-| `clients.owner_contact` | String | Absent | Optional operational owner contact string (`1` to `128` printable ASCII bytes). |
-| `clients.max_token_lifetime_seconds` | Integer | Absent | Optional hard ceiling in seconds bounding access token lifetimes issued to this client. |
-| `clients.tokens_per_minute` | Integer | Absent | Optional post-authentication per-replica token quota (`1` to `60000` per 60-second window) enforced via process-local `MemoryQuotaLimiter`. Supported only for authenticated clients (confidential or `federated_jwt`); rejected for public clients. |
-| `clients.authorization_details_types` | Array of strings | Empty array | Optional list of up to `32` unique RFC 9396 `authorization_details` `type` identifiers (`1` to `128` visible ASCII bytes each). Requests naming any unlisted type fail closed with `invalid_authorization_details`. |
-| `clients.delegation_policy` | Table | Required if `token-exchange` enabled | RFC 8693 delegation-only policy with `allow_local_subject_tokens` (default `false`), `allowed_subject_issuers` (up to `16` `TrustedIssuerId` values), `max_actor_depth` (`1` to `4`, default `1`), optional `max_token_lifetime_seconds`, optional `allowed_target_audiences` (subset of `clients.audience`), and optional `id_jag_targets` (up to `16` entries). |
-| `clients.delegation_policy.id_jag_targets` | Array of tables | Empty array | Target Resource Authorization Server policies for Leg 1 ID-JAG issuance (`requested_token_type = "urn:ietf:params:oauth:token-type:id-jag"`). Each entry requires `target_issuer` (`https://` `ExternalIssuerUrl`), `allowed_resources` (`Audience` URIs), and `allowed_scopes`, plus optional `target_client_id` (`ClientId` or `ClientMetadataUrl`) and `max_lifetime_seconds` (`1` to `300`, default `300`). |
-| `principals.accept_fixture_credential` | Boolean | `false` | Accepts the committed fixture verifier (`fixtures/credentials/demo.phc`) and waives the mode rule for that exact fixture verifier alone. Non-fixture verifiers at mode `0600` load even when `false`. |
-| `principals.accounts` | Array of tables | Empty array | Zero or more principals permitted to sign in. Duplicate subjects or duplicate names refuse startup. |
-| `principals.accounts.subject` | String | Required in entry | 1 to 64 characters from the unreserved set. Carried as the token `sub` claim. |
-| `principals.accounts.name` | String | Required in entry | 1 to 64 printable ASCII characters from `!` to `~`. Compared byte for byte at sign-in. |
-| `principals.accounts.verifier` | String | Required in entry | Non-empty path to a file holding one Argon2id PHC verifier string. Must use mode `0600` unless it is the exact committed fixture verifier with `principals.accept_fixture_credential = true`. |
-| `principals.accounts.display_name` | String | Absent | Optional OpenID Connect `name` claim (`1` to `128` characters, no control bytes) returned by `/oauth2/userinfo` for `profile` scope. |
-| `principals.accounts.email` | String | Absent | Optional OpenID Connect `email` claim (`1` to `254` visible ASCII characters containing one `@`) returned by `/oauth2/userinfo` for `email` scope. |
-| `principals.accounts.email_verified` | Boolean | Absent | Optional OpenID Connect `email_verified` boolean claim returned alongside `email` for `email` scope. |
-| `passwords` | Table | Optional floor defaults | Optional Argon2id cost parity table matching unknown-account dummy verification to real verifier parameters. |
-| `passwords.argon2_memory_kib` | Integer | `19456` | Argon2id memory cost in kibibytes (`19456` to `65536`) applied to unknown-account dummy verifications. |
-| `passwords.argon2_time_cost` | Integer | `2` | Argon2id pass count (`2` to `16`) applied to unknown-account dummy verifications. |
-| `passwords.argon2_parallelism` | Integer | `1` | Argon2id lane count (`1` to `8`) applied to unknown-account dummy verifications. |
-| `cors` | Table | Absent (no origins) | Optional CORS allowlist governing cross-origin reads on the token, revocation, UserInfo, discovery, and key set routes. |
-| `cors.origins` | Array of strings | Required in table | One or more exact browser origins (`http://` or `https://`, host, optional port; no path, query, fragment, or userinfo). Stored canonically; duplicates refuse startup. |
-| `lockout` | Table | Optional defaults | Optional sign-in attempt lockout policy applied across memory and PostgreSQL stores. |
-| `lockout.max_attempts` | Integer | `5` | Failed sign-in attempts within `window_seconds` before locking out the submitted name (`1` to `1000`). |
-| `lockout.window_seconds` | Integer | `60` | Fixed attempt counting window in seconds (`1` to `86400`). |
-| `lockout.lockout_seconds` | Integer | `300` | Cooldown duration in seconds after reaching `max_attempts` (`1` to `86400`). |
-| `rate_limit` | Table | Optional defaults | Optional bounded per-peer-IP HTTP request rate limiting keyed strictly by socket `IpAddr`. |
-| `rate_limit.public_requests_per_minute` | Integer | `600` | Maximum non-cached requests per minute per peer IP on the public listener (`1` to `100000`). |
-| `rate_limit.admin_requests_per_minute` | Integer | `120` | Maximum requests per minute per peer IP on the `[admin]` listener (`1` to `100000`). |
+### Private Files and Fixture Exceptions
 
-### Durable Storage, Administration, Branding, and Observability
+Use owner-only permissions for private keys, credentials, and verifiers. The private file loader checks the open file for regular-file status, a 64 KiB size limit, UTF-8 text, and mode bits. A group or other permission bit causes a refusal that reports the octal mode. Use `chmod 600` or `chmod 400` for a read-only secret. Missing and unreadable files produce separate path diagnostics.
 
-Configure these optional tables to enable PostgreSQL persistence, isolate the administrative REST, gRPC, and Prometheus surface, customize end-user HTML styling, or export OpenTelemetry traces.
+On a platform that cannot check modes, the loader refuses private files. A fixture option can waive the mode check only for its matching public test material. All such options default to `false`. The loader compares key thumbprints or trimmed verifier and nonce text. It never grants the exception to a different file just because the name matches.
 
-| Field | Type | Default value | Permitted values and meaning |
-| --- | --- | --- | --- |
-| `store` | Table | Absent (in-memory) | Optional PostgreSQL persistence configuration. Inline connection strings in TOML are refused. |
-| `store.url_file` | String | Optional (exclusive) | Path to a mode-`0600` (or `0400`) file containing the PostgreSQL connection URI. Mutually exclusive with `store.url_env`; no mode waiver exists. |
-| `store.url_env` | String | Optional (exclusive) | ASCII environment variable name (up to 128 bytes, for example `PERSICA_DATABASE_URL`) holding the PostgreSQL connection URI. Mutually exclusive with `store.url_file`. |
-| `store.max_connections` | Integer | `16` | Maximum PostgreSQL pool connections (`1` to `256`). |
-| `store.acquire_timeout_seconds` | Integer | `5` | Maximum seconds to wait for a pooled connection (`1` to `300`). |
-| `store.idle_timeout_seconds` | Integer | `300` | Seconds before an idle pooled connection closes (`1` to `86400`). |
-| `store.statement_timeout_seconds` | Integer | `5` | Per-connection PostgreSQL `statement_timeout` limit in seconds (`1` to `300`). |
-| `store.allow_insecure_tcp` | Boolean | `false` | Explicitly permits non-loopback cleartext TCP PostgreSQL connection URIs (for example, inside an encrypted service mesh). Unix domain sockets and loopback hosts (`127.0.0.0/8`, `::1`, `localhost`) are always permitted. |
-| `admin` | Table | Absent (disabled) | Optional isolated TLS 1.3 and HTTP/2 listener serving `/admin/v1/*`, `/metrics`, and optional unary gRPC. |
-| `admin.listen` | String | Required in table | Socket address (`IP:port`) bound by the administrative listener. Must differ from `server.listen` when both use non-zero ports. |
-| `admin.token_verifier` | String | Required in table | Path to a mode-`0600` file holding one canonical `sha256$<43-char base64url>` administrative bearer token verifier. |
-| `admin.accept_fixture_token` | Boolean | `false` | Accepts the committed development admin token fixture (`fixtures/credentials/admin-token.sha256`) and waives the file-mode rule for that exact fixture alone. |
-| `admin.grpc_enabled` | Boolean | `false` | Enables opt-in unary gRPC (`persica.admin.v1.AdminService` and `grpc.health.v1.Health/Check`) multiplexed on `admin.listen`. Keeps gRPC disabled until explicitly set to `true`. |
-| `branding` | Table | Optional defaults | Optional interactive HTML page title and static CSS override configuration. |
-| `branding.title` | String | Absent | Optional `1` to `128` bytes of printable UTF-8 without ASCII control characters. Rendered HTML-escaped in page `<title>` elements. |
-| `branding.override_css` | String | Absent | Optional path to a regular UTF-8 CSS file (`<= 32,768` bytes) served at `GET /assets/override.css` after `/assets/persica.css` to override light and dark `--p-*` tokens without `!important`. Refuses control bytes (other than tab, newline, and carriage return), backslash (`\`) escapes, and case-insensitive `@import`, `url(`, `image-set(`, `expression(`, and `</style`. |
-| `telemetry` | Table | Absent (disabled) | Optional zero-dependency bounded OpenTelemetry OTLP trace exporter (`grpc` or `http`). |
-| `telemetry.otlp_endpoint` | String | Required in table | Validated `https://` or `http://` OTLP collector URL (up to `2,048` bytes; no userinfo, whitespace, control bytes, query, or fragment). Non-loopback `http://` hosts are refused unless `allow_insecure_http = true`. |
-| `telemetry.protocol` | String | `"grpc"` | OTLP wire transport over HTTP/2: `"grpc"` (`POST /opentelemetry.proto.collector.trace.v1.TraceService/Export`) or `"http"` (`POST /v1/traces` with `application/x-protobuf`). |
-| `telemetry.service_name` | String | `"persica"` | OpenTelemetry `service.name` resource attribute (`1` to `128` bytes of printable UTF-8 without ASCII control characters). |
-| `telemetry.ca_bundle` | String | Built-in `webpki-roots` | Optional PEM CA certificate bundle path overriding Mozilla WebPKI roots when verifying `https://` OTLP collectors. |
-| `telemetry.authorization_header_file` | String | Absent | Optional path to a mode-`0600` or mode-`0400` file holding the outbound `Authorization` header value, zeroized on drop and never logged. |
-| `telemetry.export_interval_seconds` | Integer | `5` | Bounded batch flush interval in seconds (`1` to `60`). |
-| `telemetry.max_queue_size` | Integer | `2048` | Bounded in-memory span channel capacity (`64` to `8192`). Excess spans drop non-blockingly and increment `persica_telemetry_dropped_spans_total`. |
-| `telemetry.allow_insecure_http` | Boolean | `false` | Explicitly permits non-loopback cleartext `http://` OTLP endpoints when `true`. Loopback `http://` endpoints remain permitted by default. |
+### Command-Line Interface Invocations
 
-### MFA, Proof-of-Possession, Workloads, and MCP
+The [command-line reference](cli.md) covers the binary path, options, examples, and exit status. Use [`persica init`](cli.md#initialize-a-deployment) to create a configuration with new keys.
 
-Configure these optional tables to enable WebAuthn passkeys, tune DPoP nonce rotation, expose a dedicated mutual TLS listener, federate external identity providers, or resolve dynamic Client ID Metadata Documents.
+### Startup and Migration Log Records
 
-| Field | Type | Default value | Permitted values and meaning |
-| --- | --- | --- | --- |
-| `webauthn` | Table | Absent (disabled) | Optional WebAuthn Relying Party policy enabling `/oauth2/webauthn/*` resident passkey routes and `GET /assets/webauthn.js` (`404` when absent). See [config/passkey.example.toml](../../config/passkey.example.toml). |
-| `webauthn.rp_id` | String | Required in table | Lowercase DNS domain name (`1` to `253` bytes, labels `1` to `63` bytes) or `localhost`. Rejects bare IPv4 and IPv6 literals, ports, paths, uppercase letters, and whitespace. |
-| `webauthn.rp_name` | String | Required in table | Non-empty printable UTF-8 Relying Party display name of at most 128 bytes containing no control characters. |
-| `webauthn.allowed_origins` | Array of strings | Required in table | 1 to 16 unique exact lowercase `https://` origins (no path, query, fragment, trailing slash, or bare IP literal) whose host equals `webauthn.rp_id` or a subdomain of `webauthn.rp_id`. |
-| `dpop` | Table | Optional defaults | Optional RFC 9449 DPoP nonce rotation and secret configuration. |
-| `dpop.require_nonce` | Boolean | `true` | Requires a fresh surface-matched `DPoP-Nonce` whenever a DPoP proof is presented or required; Bearer-only flows remain unaffected. |
-| `dpop.nonce_lifetime_seconds` | Integer | `120` | Validity window in seconds for stateless HMAC-SHA256 `DPoP-Nonce` tokens (`20` to `3600`; bucket width is half this value). |
-| `dpop.nonce_secret` | String | Ephemeral OS entropy | Optional path to a mode-`0600` file holding a 43-character canonical base64url 32-byte HMAC key shared across stateless PostgreSQL replicas. |
-| `dpop.accept_fixture_nonce_secret` | Boolean | `false` | Accepts the committed development fixture (`fixtures/credentials/dpop-nonce.key`) and waives mode `0600` for that exact fixture alone. Requires `dpop.nonce_secret`. |
-| `mtls` | Table | Absent (disabled) | Optional dedicated RFC 8705 mutual TLS 1.3 and HTTP/2 listener (`MtlsServer`). Keeps `[server].listen` free of client-certificate handshake prompts. |
-| `mtls.listen` | String | Required in table | Socket address (`IP:port`) bound by the mutual TLS listener. Must differ from `server.listen` and `admin.listen`. |
-| `mtls.public_url` | String | Required in table | Root `https://` base URL (empty path or `/`, no userinfo, query, or fragment) advertised via `mtls_endpoint_aliases`. |
-| `mtls.max_connections` | Integer | `server.max_connections` | Optional maximum concurrent TLS connections admitted on `mtls.listen` (`1` to `16384`). |
-| `mtls.client_ca_certs` | Array of strings | Empty array | Optional PEM CA bundle paths trusted for PKI `tls_client_auth` chains. |
-| `mtls.spiffe_trust_bundles` | Table | Empty table | Optional map of lowercase SPIFFE trust domain (`1` to `255` bytes from `[a-z0-9._-]`) to PEM CA bundle path enforcing strict per-domain X.509-SVID verification. |
-| `mtls.allow_self_signed` | Boolean | `false` | Enables RFC 8705 section 2.2 `self_signed_tls_client_auth` leaf verification on `mtls.listen` while enforcing TLS 1.3 `CertificateVerify`, leaf size, non-CA, validity window, and EKU checks. |
-| `mtls.reload_interval_seconds` | Integer | Absent (disabled) | Optional polling interval (`1` to `86400` seconds) for automatic file-fingerprint mutual TLS trust-bundle reloads across every `tls.mode`. Trust bundles also reload live on `SIGHUP` (re-reading CA paths, SPIFFE trust domains, and `allow_self_signed`) and via `POST /admin/v1/tls/reload` or gRPC `ReloadTlsCertificate`. |
-| `federation` | Table | Optional defaults | Optional outbound external JWKS client and cache settings (`CachedExternalKeyDirectory` over `outbound_http`). |
-| `federation.jwks_ca_bundle` | String | Built-in `webpki-roots` | Optional PEM CA bundle path trusted in addition to built-in Mozilla WebPKI roots for outbound external JWKS HTTPS fetches. |
-| `federation.allow_private_jwks_for_tests` | Boolean | `false` | Test-only opt-in permitting non-global IP destinations on outbound JWKS fetches. Must remain `false` in production so SSRF guards block loopback, RFC 1918, cloud metadata, and private IPv6 ranges. |
-| `federation.jwks_refresh_cooldown_seconds` | Integer | `30` | Minimum per-issuer cooldown in seconds (`1` to `3600`) between unknown-`kid` forced JWKS refreshes. |
-| `federation.allow_http1_fallback` | Boolean | `false` | Permits single-use hardened HTTP/1.1 fallback over TLS 1.3 when an external JWKS host negotiates `http/1.1` or omits ALPN. Keeps `h2` preferred and preserves all SSRF, redirect-refusal, and body-cap checks. |
-| `trusted_issuers` | Array of tables | Empty array | Zero or more external federated OIDC identity provider policies. Duplicate `id` or `issuer_url` values refuse startup. |
-| `trusted_issuers.id` | String | Required in entry | Unique policy identifier (`1` to `64` unreserved RFC 3986 ASCII bytes). |
-| `trusted_issuers.issuer_url` | String | Required in entry | Exact external `https://` `iss` URL (up to `512` bytes, no userinfo, query, or fragment) verified byte for byte against incoming assertions. |
-| `trusted_issuers.jwks_uri` | String | Exclusive key source | Remote `https://` JWKS endpoint URL (up to `512` bytes, no userinfo or fragment) fetched through SSRF-pinned `outbound_http`. Specify exactly one of `jwks_uri`, `static_jwks`, or `static_jwks_file`. |
-| `trusted_issuers.static_jwks` | String | Exclusive key source | Inline public RFC 7517 JWK Set JSON string (`<= 65,536` bytes, `1` to `32` signing keys, up to `64` raw entries) pinned without network fetches. |
-| `trusted_issuers.static_jwks_file` | String | Exclusive key source | Filesystem path to a static public RFC 7517 JWK Set JSON file loaded at startup without network fetches. |
-| `trusted_issuers.allowed_algorithms` | Array of strings | Required in entry | Non-empty list of up to `8` verify-only asymmetric algorithms: `"ES256"`, `"ES384"`, `"Ed25519"`, `"EdDSA"`, `"RS256"`, `"PS256"`, `"ML-DSA-44"`, `"ML-DSA-65"`, or `"ML-DSA-87"`. |
-| `trusted_issuers.accepted_audiences` | Array of strings | Empty array | Optional list of up to `16` additional accepted `aud` strings (`1` to `256` visible ASCII bytes each) alongside `server.issuer` (ignored for ID-JAG assertions, which always require sole `aud == server.issuer`). |
-| `trusted_issuers.allowed_grants` | Array of strings | Required in entry | Non-empty list from `"urn:ietf:params:oauth:grant-type:token-exchange"` (`"token_exchange"`), `"urn:ietf:params:oauth:grant-type:jwt-bearer"` (`"jwt_bearer"`), and `"urn:ietf:params:oauth:token-type:id-jag"` (`"id_jag"`). |
-| `trusted_issuers.allowed_scopes` | Array of strings | Required in entry | Non-empty list of valid scope tokens bounding tokens exchanged from this issuer. |
-| `trusted_issuers.subject_rules` | Array of tables | Required in entry | `1` to `32` linear `{ kind = "exact" \| "prefix" \| "any", value = "..." }` rules matching external `sub` claims. |
-| `trusted_issuers.replay_policy` | String | `"enforce_if_jti_present"` | Replay protection mode: `"enforce_if_jti_present"`, `"require_unique_jti"`, or `"single_use_token_digest"`. |
-| `trusted_issuers.max_token_age_seconds` | Integer | `3600` | Maximum accepted assertion lifetime (`exp - iat`) in seconds (`1` to `86400`). |
-| `trusted_issuers.enabled` | Boolean | `true` | Controls whether assertions from this trusted issuer are accepted. |
-| `cimd` | Table | Disabled (`enabled = false`) | Optional Client ID Metadata Document (CIMD) resolution and policy ceilings (`HttpClientMetadataResolver` over `outbound_http`). When absent or `enabled = false`, URL-formatted `client_id` values fail closed with zero network IO. |
-| `cimd.enabled` | Boolean | `false` | Enables dynamic resolution of HTTPS `ClientMetadataUrl` identifiers and advertises `client_id_metadata_document_supported: true` in discovery metadata. |
-| `cimd.mode` | String | `"allowlist"` | Host trust mode enforced before opening sockets: `"allowlist"` (only `cimd.allowed_hosts`) or `"public"` (any globally routable host not in `cimd.denied_hosts`). |
-| `cimd.allowed_hosts` | Array of strings | Empty array | Case-normalized DNS hostnames or IP literals (no scheme, port, or path) permitted when `cimd.mode = "allowlist"`. Required non-empty when enabled in `"allowlist"` mode; refused in `"public"` mode. |
-| `cimd.denied_hosts` | Array of strings | Empty array | Case-normalized DNS hostnames or IP literals unconditionally rejected before any fetch in both `"allowlist"` and `"public"` modes. |
-| `cimd.allowed_audiences` | Array of strings | Required when `enabled = true` | Non-empty list of absolute resource URIs assigned as the audience ceiling for every dynamic CIMD client. |
-| `cimd.allowed_scopes` | Array of strings | Required when `enabled = true` | Non-empty list of valid scope tokens bounding every dynamic CIMD client. |
-| `cimd.authorization_details_types` | Array of strings | Empty array | Optional list of up to `32` unique RFC 9396 `authorization_details` `type` identifiers granted to dynamic CIMD clients and merged into discovery `authorization_details_types_supported`. |
-| `cimd.require_par` | Boolean | `false` | Requires dynamic CIMD clients to submit authorization requests through `POST /oauth2/par`. |
-| `cimd.dpop_bound_access_tokens` | Boolean | `false` | Requires DPoP proofs and binds access tokens via `cnf.jkt` for dynamic CIMD clients. |
-| `cimd.allow_public` | Boolean | `true` | Permits dynamic CIMD clients with `token_endpoint_auth_method` omitted or `"none"`. At least one of `allow_public` or `allow_private_key_jwt` must be `true` when `cimd.enabled = true`. |
-| `cimd.allow_private_key_jwt` | Boolean | `true` | Permits dynamic CIMD clients with `token_endpoint_auth_method = "private_key_jwt"` and bounded inline public `jwks` (`1` to `8` keys; remote `jwks_uri` is rejected). |
-| `cimd.max_token_lifetime_seconds` | Integer | Absent | Optional positive access-token lifetime ceiling in seconds applied to dynamic CIMD clients. |
-| `cimd.ca_bundle` | String | Built-in `webpki-roots` | Optional PEM CA bundle path trusted in addition to built-in Mozilla WebPKI roots for outbound CIMD HTTPS fetches. |
-| `cimd.allow_loopback_for_tests` | Boolean | `false` | Test-only opt-in permitting non-global IP destinations on outbound CIMD fetches. Must remain `false` in production so SSRF guards block loopback, RFC 1918, cloud metadata, and private IPv6 ranges. |
-| `cimd.allow_http1_fallback` | Boolean | `false` | Permits single-use hardened HTTP/1.1 fallback over TLS 1.3 when a CIMD host negotiates `http/1.1` or omits ALPN. Keeps `h2` preferred and preserves all SSRF, redirect-refusal, and body-cap checks. |
+See [startup and migration logs](observability.md#startup-and-migration-log-records) for the fields in `listening` and `migrated` records.
 
-## Minted Byte Entropy Sources
+## Core Server, Policy, Signing Keys, and TLS
 
-The server mints unpredictable byte values through `Entropy`. Core OAuth flows mint session identifiers, parked handles, authorization codes, grant identifiers, per-token `jti` identifiers, 256-bit rotating refresh tokens, and 256-bit PAR `request_uri` handles. Multi-factor ceremonies also mint ceremony challenge identifiers, TOTP shared secrets, single-use recovery codes, and 256-bit WebAuthn challenges.
+The public address clients use can differ from the socket where the process listens. Keep the public issuer stable when changing the listener or database.
 
-- **`system` (default):** Draws random bytes from the operating system entropy source via `getrandom`. Every network-reachable deployment must use `system`.
-- **`counter`:** Produces deterministic counting bytes for automated tests and isolated local development. An observer can predict the next session identifier and authorization code. Startup refuses `server.entropy = "counter"` unless `server.accept_counter_entropy = true` is also set, and the refusal names both fields.
+### Server Settings
 
-## Signing Key Startup Refusals
+In `[server]`, set both `listen` and `issuer`.
 
-In memory mode, the loader reads `keys.active` and every entry in `keys.verify_only`. With PostgreSQL, the configuration seeds an empty signing ring. Subsequent startups load the active and staged keys from the committed publication, even if the configuration names an older signer. Verification-only keys use public material from PostgreSQL.
+- `listen` takes an IP address and port, such as `"127.0.0.1:8080"`. Port `0` requests an available port. Check the bound address in the `listening` record.
+- `issuer` is the public HTTPS address that identifies this deployment. Supply an absolute URL with an empty path or `/` and no user information, query, or fragment. Persica preserves every byte. Adding a trailing slash changes the issuer.
+- `max_connections` defaults to `1024` and accepts 1 to 16384 simultaneous public TLS connections. Excess connections close before the handshake.
 
-The loader reads `<keys.directory>/<kid>.pem` for each required private key. It parses each file as an unencrypted PKCS#8 ECDSA P-256 (`ES256`), `Ed25519`, ECDSA P-384 (`ES384`), or RFC 9881 `ML-DSA` (`ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`, accepting both `seed` and OpenSSL `both` encodings) PEM document. It then checks the open handle file mode and compares the key thumbprint against the committed signing fixture (`4jDhvRcwTVeYWd5Pjua_aIgr9yjSalPtQejD_11TkQM`). Parsing runs before the mode check because the mode waiver applies exclusively to that parsed fixture thumbprint.
+#### Minted Byte Entropy Sources
 
-Signing key startup failures write a diagnostic to standard error and exit with status `1`.
+`entropy` defaults to `"system"`. The operating system supplies random bytes through `getrandom`. Use this mode for every network deployment. The source supplies session and grant IDs, parked handles, authorization codes, token IDs, MFA challenge IDs, TOTP secrets, and recovery codes. Rotating refresh tokens, pushed request handles, and WebAuthn challenges each use 256 bits.
 
-| Refusal condition | Reported startup message |
+`"counter"` generates predictable bytes for isolated tests. It requires `accept_counter_entropy = true` (default `false`). A refusal names both fields. Anyone who can predict the counter can predict values such as authorization codes.
+
+### Token and Session Policy
+
+`[policy]` requires four positive lifetimes in seconds. The [minimal example](#configuration-file-schema) supplies all four.
+
+- `access_token_lifetime_seconds` sets the access token lifetime.
+- `refresh_token_lifetime_seconds` sets the refresh token lifetime.
+- `authorization_code_lifetime_seconds` limits the time to exchange a code.
+- `id_token_lifetime_seconds` sets the OpenID Connect ID token lifetime.
+
+All lifetimes must be positive and fit in an unsigned 64-bit count of milliseconds. These settings are optional.
+
+- `parked_request_lifetime_seconds` defaults to `300` and covers an authorization request awaiting sign-in or consent.
+- `session_lifetime_seconds` defaults to `refresh_token_lifetime_seconds`.
+- `par_request_lifetime_seconds` defaults to `60` and accepts 5 to 600. It controls the lifetime of a pushed authorization request (PAR) handle.
+- `require_pushed_authorization_requests` defaults to `false`. Set it to `true` to require a pushed `request_uri` for every client on both authorization request methods and advertise that policy in discovery.
+
+### Signing Keys
+
+In `[keys]`, set `directory` to the key directory and `active` to a signing key ID. IDs contain 1 to 64 ASCII letters, digits, periods, underscores, or hyphens. The private key path is `<directory>/<kid>.pem`.
+
+`verify_only` defaults to `[]`. Supply up to 16 distinct secondary IDs. The list must exclude `active`. With in-memory storage, startup loads the private files for all these IDs. With PostgreSQL, the settings seed an empty publication and the secondary keys start as staged.
+
+Once PostgreSQL has a publication, startup follows its active and staged IDs. Those IDs still need local private files. Retiring keys use public material in the database. On `SIGHUP`, the configured IDs propose a new publication. See [signing key rotation](../how-to/rotate-signing-keys.md).
+
+#### Signing Key Startup Refusals
+
+Use unencrypted PKCS#8 PEM for P-256 (ES256), Ed25519, P-384 (ES384), or ML-DSA-44, ML-DSA-65, or ML-DSA-87. ML-DSA accepts the RFC 9881 `seed` and `both` encodings. An expanded key alone fails validation.
+
+- A malformed document or unsupported algorithm names the file. The loader parses the key before applying the [private file check](#private-files-and-fixture-exceptions).
+- A private key that differs from the publication for its ID causes a refusal. Restore the matching key or use a fresh ID for new material.
+- `accept_fixture_key = true` permits only the signing fixture with thumbprint `4jDhvRcwTVeYWd5Pjua_aIgr9yjSalPtQejD_11TkQM`. The refusal identifies the thumbprint and option.
+
+### Transport Security
+
+`[tls]` configures the TLS 1.3 identity. Choose one `mode`. The parser rejects fields from another mode. Omitting `mode` selects `"files"`. The `init` command writes `mode = "internal"` unless you choose another mode.
+
+#### Operator-Managed Certificate Files
+
+In `"files"` mode, both paths are required.
+
+```toml
+[tls]
+certificate = "/etc/persica/tls/cert.pem"
+key = "/etc/persica/tls/key.pem"
+reload_interval_seconds = 60
+```
+
+`certificate` names a PEM chain with the leaf first. `key` names the matching unencrypted PKCS#8 PEM private key for P-256, P-384, or Ed25519. Optional `reload_interval_seconds` enables polling for changes in file modification times every 1 to 86400 seconds. The default disables polling.
+
+#### Internal Certificate Authority
+
+In `"internal"` mode, `storage_dir` is required. This private directory (mode `0700`) holds `ca-cert.pem`, `ca-key.pem`, `leaf-cert.pem`, and `leaf-key.pem`. Clients trust the exported `ca-cert.pem`.
+
+`leaf_lifetime_seconds` defaults to `604800` (7 days) and accepts 60 to 7776000. The server renews the leaf after two thirds of its lifetime. `key_type` selects `"p256"` (default) or `"p384"`.
+
+#### Automatic Certificate Management
+
+In `"acme"` mode, the server uses TLS-ALPN-01 validation and ACME renewal information. [Configure ACME](../how-to/manage-keys-and-tls.md) before serving.
+
+- `directory_url` is required. Supply an HTTPS URL up to 2048 bytes without user information, query, or fragment. ACME endpoints and `Location` headers must stay on the directory origin. The client refuses redirects.
+- `accept_terms_of_service` must be `true`. Review the CA terms first.
+- Without `[store]`, set `storage_dir` to a private directory (mode `0700`) and omit `storage_key_file`.
+- With `[store]`, set `storage_key_file` and omit `storage_dir`. The private file holds 32 bytes encoded as 43 canonical unpadded base64url characters. It protects the private ACME keys in PostgreSQL with HKDF-SHA256 and AES-256-GCM. Keep the same file across replicas and restores.
+- Optional `contact_email` takes a bare address of 3 to 254 visible ASCII bytes with a single `@`, a nonempty local part, and a dot in the domain. Persica adds `mailto:` when registering it.
+- Optional `ca_bundle` replaces the built-in WebPKI roots with the named PEM bundle for outbound ACME requests.
+- `key_type` selects `"p256"` (default) or `"p384"`. `poll_interval_seconds` defaults to `300` and accepts 1 to 86400 for renewal checks and replica synchronization.
+
+#### Transport Key Startup Refusals
+
+For file-based TLS, check whether the message names the certificate or key path. An empty chain, undecodable certificate, malformed key, unsupported algorithm, or mismatch between the key and leaf prevents startup. A validity error reports `not_before_ms` before the validity interval or `not_after_ms` at or after expiry.
+
+The transport fixture requires `accept_fixture_key = true` under `[tls]`. Its thumbprint is `FAYBEv_u0khnYEC7FJscaWsiUqEnLevzStDkk4EDCIg`. This option is specific to `"files"` mode. For the other modes, check the key type, private storage, and ACME storage selection before changing permissions.
+
+## Clients, Principals, Passwords, and Traffic Guards
+
+Startup registrations are optional. In memory, a restart rebuilds the configured entries. PostgreSQL inserts missing clients, principals, and trusted issuers. It preserves conflicting rows, including their credentials. To change an existing row, apply the [desired registration](#declarative-reconciliation) or use the [administrative API](admin-api.md). Check a fresh request that depends on the change.
+
+### Client Registrations
+
+Add one `[[clients]]` table per client. This native application accepts a loopback callback on a port that the application selects.
+
+```toml
+[[clients]]
+identifier = "local-app"
+client_type = "native"
+redirect_uris = ["http://127.0.0.1/cb"]
+scopes = ["openid"]
+audience = ["https://api.example.test"]
+```
+
+The following four fields are required for every client. The default grants also require `redirect_uris`.
+
+- `identifier` is unique. Use 1 to 64 ASCII letters, digits, or characters from `-._~`. The same alphabet and length apply to principal subjects and trusted issuer IDs.
+- `client_type` accepts `"native"` or `"web"`.
+- `scopes` lists 1 to 32 case-sensitive tokens of 1 to 128 visible ASCII bytes each. Exclude double quotes and backslashes. These are the default scopes when the request omits both `scope` and `authorization_details`.
+- `audience` lists 1 to 8 absolute resource URIs with a host, up to 512 bytes each. Omit user information and fragments. The normalized values determine the access token `aud` claim.
+
+The client collection can contain up to 12800 registrations and 1024 distinct discovery scopes.
+
+#### Redirect and Logout Addresses
+
+`redirect_uris` is required for `authorization_code` and optional otherwise. `post_logout_redirect_uris` is optional and applies to `/oauth2/session/end`. Each list must contain 1 to 16 distinct absolute URIs of at most 1024 bytes each. Omit user information and fragments. Persica rejects `localhost` as a redirect host.
+
+For a web application, register an HTTPS callback such as `https://app.example.test/cb`. Native clients can also use HTTP on `127.0.0.1` or `[::1]`. Only those HTTP loopback redirects can vary by port. All other bytes, including the path and query, must match.
+
+#### Grants and Request Requirements
+
+`grant_types` defaults to `["authorization_code", "refresh_token"]`. List each grant once. The result must permit at least one grant.
+
+- `authorization_code` enables an interactive exchange.
+- `refresh_token` enables rotating refresh tokens. If present, `issue_refresh_tokens` adds this grant when `true` or removes it when `false`. Omitting the flag keeps the grant list unchanged.
+- `client_credentials` requires confidential authentication.
+- `urn:ietf:params:oauth:grant-type:token-exchange` requires a confidential or federated client and a [delegation policy](#delegation-policy).
+- `urn:ietf:params:oauth:grant-type:jwt-bearer` requires a confidential or federated client.
+
+`require_pushed_authorization_requests` defaults to `false`. Enable it to require `POST /oauth2/par` for this client. A client cannot relax the [server policy](#token-and-session-policy).
+
+`authorization_details_types` defaults to `[]`. Allow up to 32 distinct RFC 9396 type names of 1 to 128 visible ASCII bytes each. Requests with an unlisted type fail with `invalid_authorization_details`.
+
+#### Client Authentication
+
+Omit the authentication settings for a public client. Choose **one** method for an authenticated client.
+
+- **HTTP Basic** uses `secret_verifier`, a path to a private file containing `sha256$` followed by 43 canonical unpadded base64url characters. See [token generation](cli.md#generate-keys-and-verifiers).
+- **Private key JWT** (`private_key_jwt`) uses `jwks_file`, a path to a public JWK Set up to 49152 bytes. Supply 1 to 8 keys with distinct `kid` values and no private members. Use ES256, Ed25519, or ES384 keys, or `AKP` keys for ML-DSA-44, ML-DSA-65, or ML-DSA-87. Optional integer validity bounds must satisfy `nbf < exp` when both are present.
+- **Certificate authentication** uses one [certificate identity or thumbprint list](#client-certificate-identities).
+- **Federated JWT** requires both `federated_issuer_id` and `federated_subject_match`. Name a [trusted issuer](#trusted-issuers) and supply one [subject rule](#subject-match-rules). Only the JWT bearer and token exchange grants are available with this method.
+
+Only confidential clients can introspect tokens. By default, they can inspect their own tokens. Set `introspect_audiences` to a nonempty list of [audience URIs](#client-registrations) to include tokens with at least one matching audience. Public and federated JWT clients cannot set it.
+
+#### Client Secret Verifier Startup Refusals
+
+A malformed digest or [private file error](#private-files-and-fixture-exceptions) names the path without disclosing the verifier. `accept_fixture_secret = true` requires `secret_verifier` in the same client and applies only to the [sample verifier](../../fixtures/credentials/sample-confidential.sha256).
+
+#### Client Certificate Identities
+
+For `tls_client_auth` on the [mutual TLS listener](#mutual-tls-listener), set one identity field. Text values are 1 to 512 bytes. Use printable ASCII for the distinguished name and visible ASCII without spaces for subject alternative names.
+
+- `tls_client_auth_subject_dn` matches the RFC 4514 distinguished name.
+- `tls_client_auth_san_dns` matches a DNS name.
+- `tls_client_auth_san_uri` matches a URI, including a [SPIFFE ID](../how-to/integrate-spire.md).
+- `tls_client_auth_san_ip` takes an IPv4 or IPv6 address.
+- `tls_client_auth_san_email` takes a single address with one `@` between nonempty parts.
+
+For `self_signed_tls_client_auth`, use `mtls_cert_thumbprints` alone. List 1 to 8 distinct SHA-256 thumbprints of DER leaf certificates, each encoded as 43 canonical unpadded base64url characters.
+
+#### Token Binding and Lifetime
+
+- `dpop_bound_access_tokens` defaults to `false`. Enabling it requires a [DPoP proof](#dpop-nonces) at the token endpoint and binds the token through `cnf.jkt`.
+- `tls_client_certificate_bound_access_tokens` defaults to `false`. Enabling it requires a verified client certificate and binds the token through `cnf.x5t#S256`. The two binding options are mutually exclusive.
+- `access_token_lifetime_seconds` overrides the [deployment lifetime](#token-and-session-policy) for this client.
+- `max_token_lifetime_seconds` caps the client's access token lifetime. Both lifetime settings take positive seconds and have no client-specific default.
+
+#### Lifecycle and Quotas
+
+`status` defaults to `"active"`. A `"suspended"` client cannot use the protocol endpoints. The remaining fields are optional.
+
+- `expires_at_ms` sets a positive Unix timestamp in milliseconds. At or after that time, the server refuses the client and records `client_expired_rejected`.
+- `owner_contact` takes 1 to 128 printable ASCII bytes.
+- `tokens_per_minute` limits an authenticated client to 1 to 60000 issuances per 60-second window on each replica. PostgreSQL does not combine these counters. Public clients cannot set this quota.
+
+#### Delegation Policy
+
+Token exchange requires `[clients.delegation_policy]`. The exchanged token preserves the subject and records the actor. Enable at least one source of subject tokens.
+
+- `allow_local_subject_tokens` defaults to `false`.
+- `allowed_subject_issuers` defaults to `[]`. List up to 16 distinct trusted issuer IDs.
+- `max_actor_depth` defaults to `1` and accepts 1 to 4.
+- Optional `max_token_lifetime_seconds` caps the exchanged token lifetime in positive seconds.
+- Optional `allowed_target_audiences` restricts targets to a nonempty subset of the client's `audience`.
+
+Use `[[clients.delegation_policy.id_jag_targets]]` for each target resource authorization server. The default list is empty. Add at most 16 targets for requests with `requested_token_type = "urn:ietf:params:oauth:token-type:id-jag"`.
+
+Each target requires `target_issuer` (an external HTTPS issuer URL), `allowed_resources` (audience URIs), and `allowed_scopes` (a nonempty scope list). Optional `target_client_id` takes a registered client ID or a client metadata URL. `max_lifetime_seconds` defaults to `300` and accepts 1 to 300. See the [MCP configuration example](../../examples/mcp-agent-client/resource-as.example.toml).
+
+### Principal Accounts
+
+Add one `[[principals.accounts]]` table per sign-in account. This example uses a [password verifier](cli.md#hash-a-password) that you supply.
+
+```toml
+[[principals.accounts]]
+subject = "person-42"
+name = "river"
+verifier = "./persica-data/secrets/river.phc"
+```
+
+- `subject` is required and unique. Use the [identifier rules](#client-registrations). Tokens carry it as `sub`.
+- `name` is required and unique. Sign-in compares 1 to 64 visible ASCII bytes (`!` through `~`) exactly.
+- `verifier` is required. Supply a path to a private file containing one Argon2id PHC string of up to 512 bytes.
+- Optional `display_name` supplies the `name` claim at `/oauth2/userinfo` for the `profile` scope. Use 1 to 128 UTF-8 bytes without ASCII control characters.
+- Optional `email` supplies the corresponding claim for the `email` scope. Use up to 254 visible ASCII bytes with a single `@` between nonempty parts.
+- `email_verified` defaults to `false`. Setting it to `true` requires `email`.
+
+#### Principal Verifier Startup Refusals
+
+Duplicate subjects or names in the file identify the offending field. Invalid PHC syntax, an unsupported cost, or a [private file error](#private-files-and-fixture-exceptions) identifies the path. Set `accept_fixture_credential` under `[principals]` only for the public [demo credential](../../fixtures/credentials/demo.phc).
+
+### Password Verification
+
+`[passwords]` sets the cost of dummy Argon2id checks for unknown accounts. Match these values to the real verifiers. Changing the settings leaves existing hashes intact.
+
+| Field | Default | Range |
+| --- | --- | --- |
+| `argon2_memory_kib` | `19456` | 19456 to 65536 KiB |
+| `argon2_time_cost` | `2` | 2 to 16 passes |
+| `argon2_parallelism` | `1` | 1 to 8 lanes |
+
+### Browser Origins
+
+Without `[cors]`, Persica permits no cross-origin reads. The table requires `origins`, a nonempty list of HTTP or HTTPS origins up to 256 bytes each. Supply only the scheme, host, and optional port. Omit user information, path, trailing slash, query, and fragment. Duplicate canonical origins cause startup to fail.
+
+```toml
+[cors]
+origins = ["https://app.example.test"]
+```
+
+The policy covers discovery, the key set, and the token, revocation, and UserInfo endpoints. It does not enable cross-origin reads of the authorization page.
+
+### Sign-in Lockout
+
+`[lockout]` counts failed sign-in attempts for a submitted name in a fixed window. Reaching `max_attempts` within `window_seconds` blocks sign-in for `lockout_seconds`. The settings apply to both storage modes.
+
+| Field | Default | Range |
+| --- | --- | --- |
+| `max_attempts` | `5` | 1 to 1000 |
+| `window_seconds` | `60` | 1 to 86400 |
+| `lockout_seconds` | `300` | 1 to 86400 |
+
+### Request Rate Limits
+
+`[rate_limit]` groups requests by the socket peer's IPv4 address or IPv6 `/64` prefix. Both settings accept 1 to 100000 requests per minute.
+
+- `public_requests_per_minute` defaults to `600`. The public limit excludes `/healthz`, `/readyz`, discovery, the key set, and static assets.
+- `admin_requests_per_minute` defaults to `120` for the administrative listener.
+
+See [lockout and rate limits](../how-to/configure-lockout-and-rate-limits.md) for the effect of replicas and proxies.
+
+## Durable Storage, Administration, Branding, and Observability
+
+These optional settings control the database connection, private listener, sign-in appearance, and outbound traces. The embedded defaults leave PostgreSQL, the administrative listener, and trace export disabled.
+
+### PostgreSQL Storage
+
+Add `[store]` to use PostgreSQL 18. Set exactly one connection source. Persica refuses inline connection strings. Without this table, the server uses memory.
+
+```toml
+[store]
+url_env = "PERSICA_DATABASE_URL"
+```
+
+- `url_env` names the variable containing the PostgreSQL URI. Use 1 to 128 ASCII letters, digits, or underscores. Start with a letter or underscore.
+- `url_file` names a [private file](#private-files-and-fixture-exceptions) containing the URI. No fixture exception applies.
+
+Each process maintains its own connection pool.
+
+- `max_connections` limits the size of the pool. It defaults to `16` and accepts 1 to 256.
+- `acquire_timeout_seconds` limits the wait for a connection. It defaults to `5` and accepts 1 to 300.
+- `idle_timeout_seconds` closes unused connections. It defaults to `300` and accepts 1 to 86400.
+- `statement_timeout_seconds` limits each PostgreSQL statement. It defaults to `5` and accepts 1 to 300.
+
+The driver connects without TLS. By default, `allow_insecure_tcp = false` limits connections to Unix sockets or loopback (`127.0.0.0/8`, `::1`, or `localhost`). Setting it to `true` permits remote cleartext TCP. For a remote database, use an encrypted transport as described in [PostgreSQL deployment](../how-to/deploy-with-postgresql.md). The [PostgreSQL fixture](../../config/postgres.example.toml) uses public development material.
+
+#### PostgreSQL Store Startup Refusals
+
+Both `serve` and `migrate` reject invalid connection sources, out-of-range pool settings, and disallowed hosts. The diagnostic identifies an unset environment variable, a private file error, an empty or malformed URI, or a connection failure without printing database credentials.
+
+- **Pending migrations** prevent `serve` from starting. Check the reported count and run [`persica migrate`](cli.md#migrate-a-database) as the migration owner. The command requires `[store]`.
+- **Invalid history or binding** stops both commands. Check migration checksums, the schema version, and the issuer binding against the binary and [backup](../how-to/backup-and-restore.md).
+- **Issuer mismatch** reports the stored and configured issuers. Confirm the database destination and exact `server.issuer` before restarting.
+
+### Administrative Listener
+
+Add `[admin]` for [administrative requests](admin-api.md) under `/admin/v1/` and [metrics](observability.md) at `/metrics` on a separate TLS 1.3 and HTTP/2 socket. Both fields in the example are required.
+
+```toml
+[admin]
+listen = "127.0.0.1:8443"
+token_verifier = "./persica-data/secrets/admin-token.sha256"
+```
+
+- `listen` takes an IP address and port. Use a distinct socket from the public and mutual TLS listeners. Each listener uses its own connection limit. The administrative limit equals `server.max_connections`.
+- `token_verifier` names a private file containing `sha256$` followed by 43 canonical unpadded base64url characters. Supply the raw token when making requests.
+- `grpc_enabled` defaults to `false`. Set it to `true` for unary `persica.admin.v1.AdminService` and `grpc.health.v1.Health/Check` on the same socket.
+
+#### Administrative Token Startup Refusals
+
+Startup rejects an invalid verifier or [private file](#private-files-and-fixture-exceptions) before opening the listeners. `accept_fixture_token = true` applies only to the [development admin verifier](../../fixtures/credentials/admin-token.sha256). If startup reports an address already in use, check all configured listener addresses and other running processes.
+
+### Sign-in Branding
+
+`[branding]` has two optional fields. Omit both for the built-in appearance.
+
+- `title` supplies 1 to 128 UTF-8 bytes without ASCII control characters. The renderer escapes the text in the HTML `<title>`.
+- `override_css` names a regular UTF-8 stylesheet of at most 32768 bytes. The browser loads `/assets/override.css` after `/assets/persica.css`. Override the `--p-*` custom properties for light and dark themes.
+
+#### Branding Startup Refusals
+
+Startup checks the title and reads the stylesheet once. CSS diagnostics identify the path and reason. Check for invalid UTF-8, a backslash, or ASCII control bytes other than tab, LF, and CR. The loader also rejects `@import`, `url(`, `image-set(`, `expression(`, and `</style` in any ASCII letter case.
+
+### Trace Export
+
+Add `[telemetry]` to export OpenTelemetry traces over HTTP/2. For example, a local OTLP collector can accept gRPC on port 4317.
+
+```toml
+[telemetry]
+otlp_endpoint = "http://127.0.0.1:4317"
+```
+
+- `otlp_endpoint` is required. Supply an HTTPS or HTTP URL up to 2048 bytes. Omit user information, whitespace, control bytes, query, and fragment.
+- `allow_insecure_http` defaults to `false`. Only loopback addresses and `localhost` accept HTTP unless you explicitly permit cleartext connections to other hosts.
+- `protocol` defaults to `"grpc"`. It posts to `/opentelemetry.proto.collector.trace.v1.TraceService/Export`. With `"http"`, the exporter posts `application/x-protobuf` to the configured path or `/v1/traces` for an empty path or `/`.
+- `service_name` sets `service.name`. The default is `"persica"`. Use 1 to 128 UTF-8 bytes without ASCII controls.
+- Optional `ca_bundle` replaces the built-in WebPKI roots with the named PEM bundle for HTTPS.
+- Optional `authorization_header_file` names a private file containing the complete outbound `Authorization` header value.
+- `export_interval_seconds` defaults to `5` and accepts 1 to 60.
+- `max_queue_size` defaults to `2048` spans and accepts 64 to 8192. When full, the queue drops spans and increments `persica_telemetry_dropped_spans_total`.
+
+#### Telemetry Startup Refusals
+
+A URL, protocol, name, or bounds error identifies the field. For HTTPS, check that the configured CA bundle contains valid PEM certificates. A [private file error](#private-files-and-fixture-exceptions), an empty value, or invalid HTTP header characters prevent startup. The diagnostic omits the header contents.
+
+## MFA, Proof-of-Possession, Workloads, and MCP
+
+Enable only the mechanisms your clients use. Each section below describes a separate TOML table.
+
+### WebAuthn Passkeys
+
+Add `[webauthn]` for resident passkeys. The `/oauth2/webauthn/*` routes and `/assets/webauthn.js` return HTTP `404` without it. See the [passkey example](../../config/passkey.example.toml).
+
+```toml
+[webauthn]
+rp_id = "localhost"
+rp_name = "Local sign-in"
+allowed_origins = [
+  "https://localhost:8080",
+]
+```
+
+All three fields are required.
+
+- `rp_id` is a lowercase DNS domain or `localhost`. Use 1 to 253 bytes with labels of 1 to 63 bytes. Each label starts and ends with a letter or digit and can include hyphens.
+- `rp_name` is the relying party display name. Use 1 to 128 UTF-8 bytes without control characters.
+- `allowed_origins` lists 1 to 16 distinct HTTPS origins. Each host must match `rp_id` or a subdomain of it. Include a nondefault port when the browser origin has one.
+
+#### WebAuthn Policy Startup Refusals
+
+The field diagnostic distinguishes an invalid relying party ID, invalid name, empty or oversized list, duplicate origin, malformed origin, or host mismatch. Remove IP literals, uppercase host letters, and all-numeric final labels. An origin cannot contain a path, trailing slash, user information, query, or fragment.
+
+### DPoP Nonces
+
+`[dpop]` controls proof nonces independently of bearer-only requests. See the [service and DPoP example](../../config/services-dpop.example.toml).
+
+- `require_nonce` defaults to `true`. When a client submits a proof or the server requires one, the client needs a fresh nonce for that endpoint.
+- `nonce_lifetime_seconds` defaults to `120` and accepts 20 to 3600. The nonce time bucket spans half the configured lifetime.
+- `nonce_secret` names a private file containing the HMAC-SHA256 key. Use 32 bytes encoded as 43 canonical unpadded base64url characters. If omitted, each process generates an ephemeral key from operating system randomness. Share one persistent file across replicas.
+
+#### DPoP Nonce Secret Startup Refusals
+
+`accept_fixture_nonce_secret = true` requires `nonce_secret` and permits only the [development nonce key](../../fixtures/credentials/dpop-nonce.key). Check the [file mode](#private-files-and-fixture-exceptions) and encoding if the loader refuses the key. Without a file, failure to obtain randomness prevents startup.
+
+### Mutual TLS Listener
+
+Add `[mtls]` for client certificates on a separate TLS 1.3 and HTTP/2 socket. The public listener continues to accept connections without requesting a client certificate.
+
+- `listen` is required. Choose an IP address and port distinct from the public and administrative sockets.
+- `public_url` is required. Use a root HTTPS URL under the [issuer syntax rules](#server-settings). Discovery advertises it through `mtls_endpoint_aliases`.
+- `max_connections` defaults to `server.max_connections` and accepts 1 to 16384.
+- `reload_interval_seconds` optionally enables polling for trust bundle changes every 1 to 86400 seconds in all TLS modes. The default disables polling.
+
+Configure at least one source of client trust.
+
+- `client_ca_certs` defaults to `[]`. List paths to PEM CA bundles for certificate chains.
+- `spiffe_trust_bundles` defaults to an empty table. Map each SPIFFE trust domain to its own PEM CA bundle path. Use 1 to 255 lowercase ASCII letters, digits, or characters from `._-`. Quote domain keys containing periods. See [SPIRE integration](../how-to/integrate-spire.md).
+- `allow_self_signed` defaults to `false`. Enabling it permits [registered self-signed certificates](#client-certificate-identities). The listener still checks the TLS signature, leaf size, validity, non-CA status, and extended key usage.
+
+Use `SIGHUP` to reread the three trust settings. To reload the current bundle files, use `POST /admin/v1/tls/reload` or gRPC `ReloadTlsCertificate`. See [state and reloads](state-and-reloads.md) for the effect on each TLS mode.
+
+### Federation Settings
+
+`[federation]` controls remote JWK Set fetches for external issuers.
+
+- `jwks_ca_bundle` adds a PEM CA bundle to the built-in WebPKI roots.
+- `jwks_refresh_cooldown_seconds` defaults to `30` and accepts 1 to 3600. It limits forced refreshes for an unknown `kid` per issuer.
+- `allow_private_jwks_for_tests` defaults to `false`. Enabling it permits nonpublic IP destinations. Reserve it for isolated tests.
+- `allow_http1_fallback` defaults to `false`. See [outbound fetches](#outbound-fetches) for the effect on protocol negotiation.
+
+### Trusted Issuers
+
+Add one `[[trusted_issuers]]` table per external identity provider. The default list is empty. The example allows one subject to use the JWT bearer grant.
+
+```toml
+[[trusted_issuers]]
+id = "build"
+issuer_url = "https://id.example.test"
+jwks_uri = "https://id.example.test/keys"
+allowed_algorithms = ["ES256"]
+allowed_grants = ["jwt_bearer"]
+allowed_scopes = ["build:read"]
+
+[[trusted_issuers.subject_rules]]
+kind = "exact"
+value = "build-worker"
+```
+
+Both `id` and `issuer_url` must be unique. Use the [identifier rules](#client-registrations) for `id`. The HTTPS issuer URL can include a path and must match `iss` byte for byte. Omit user information, query, and fragment. The maximum length is 512 bytes.
+
+#### Issuer Verification Keys
+
+Choose exactly one key source.
+
+- `jwks_uri` takes an HTTPS URL up to 512 bytes without user information or fragment. A query is allowed.
+- `static_jwks` takes a TOML string containing public JWK Set JSON.
+- `static_jwks_file` names a public JWK Set JSON file to read at startup.
+
+The set can contain up to 65536 bytes and 64 raw entries, with 1 to 32 signing keys. `allowed_algorithms` must list 1 to 8 distinct verification algorithms. Accepted names are `ES256`, `ES384`, `Ed25519` (also `EdDSA`), `RS256`, `PS256`, `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87`.
+
+#### Subject Match Rules
+
+`subject_rules` requires 1 to 32 tables. The same rule syntax applies to `clients.federated_subject_match`.
+
+- `kind = "exact"` matches the entire external subject.
+- `kind = "prefix"` matches the start of the external subject.
+- `kind = "any"` accepts any subject and forbids `value`.
+
+For `"exact"` and `"prefix"`, supply a `value` of 1 to 256 visible ASCII bytes.
+
+#### Assertion and Replay Policy
+
+- `allowed_grants` requires one or more of `"token_exchange"`, `"jwt_bearer"`, and `"id_jag"`. The corresponding [grant URNs](#grants-and-request-requirements) and `urn:ietf:params:oauth:token-type:id-jag` are also valid here.
+- `allowed_scopes` requires a nonempty [scope list](#client-registrations) that caps what the issuer can grant.
+- `accepted_audiences` defaults to `[]`. List up to 16 additional `aud` values of 1 to 256 visible ASCII bytes each. ID-JAG assertions always require `server.issuer` as the sole audience.
+- `max_token_age_seconds` limits `exp - iat`. It defaults to `3600` and accepts 1 to 86400.
+- `enabled` defaults to `true`. Set it to `false` to reject assertions from this issuer.
+
+`replay_policy` defaults to `"enforce_if_jti_present"`, which checks reuse when the assertion includes `jti`. Choose `"require_unique_jti"` to require that claim or `"single_use_token_digest"` to record a digest of each assertion until expiry.
+
+### Client Metadata Documents
+
+`[cimd]` controls Client ID Metadata Document (CIMD) resolution. By default, `enabled = false` and URL client IDs fail without a network request. Enabling resolution advertises `client_id_metadata_document_supported` in discovery.
+
+```toml
+[cimd]
+enabled = true
+allowed_hosts = ["app.example.test"]
+allowed_audiences = [
+  "https://api.example.test",
+]
+allowed_scopes = ["example:read"]
+```
+
+#### Host Selection
+
+`mode` defaults to `"allowlist"`. In this mode, supply a nonempty `allowed_hosts` list when enabled. Mode `"public"` permits globally routable hosts and rejects a nonempty `allowed_hosts` list. `denied_hosts` takes precedence in both modes. Both lists default to `[]`.
+
+Use DNS names or IP literals of at most 255 bytes. Omit scheme, port, and path. The parser normalizes case and IP addresses. A client metadata URL must use HTTPS and include a nonroot path. The maximum length is 512 bytes.
+
+#### Dynamic Client Policy
+
+- `allowed_audiences` and `allowed_scopes` are required when enabled. Use nonempty lists under the [client audience and scope limits](#client-registrations).
+- `authorization_details_types` defaults to `[]`. Use up to 32 distinct [authorization detail types](#grants-and-request-requirements). Discovery includes them in `authorization_details_types_supported`.
+- `require_par` and `dpop_bound_access_tokens` each default to `false`. Enable them to require PAR or DPoP.
+- `allow_public` defaults to `true` and permits an omitted `token_endpoint_auth_method` or `"none"`.
+- `allow_private_key_jwt` defaults to `true` and permits `"private_key_jwt"` with 1 to 8 inline public keys in `jwks`. A remote `jwks_uri` fails validation. Enable at least one authentication method when using CIMD.
+- Optional `max_token_lifetime_seconds` caps access token lifetimes in positive seconds.
+- Optional `ca_bundle` adds a PEM CA bundle to the built-in WebPKI roots. `allow_loopback_for_tests` permits nonpublic destinations for isolated tests. It and `allow_http1_fallback` default to `false`.
+
+#### Outbound Fetches
+
+Federation and CIMD each have their own `allow_http1_fallback` flag. Both require TLS 1.3 and prefer HTTP/2. Enabling the flag permits a single-use HTTP/1.1 connection if the peer negotiates `http/1.1` or omits ALPN.
+
+Both clients refuse redirects and enforce a 5-second deadline. Public IP checks exclude loopback, private, and metadata addresses by default. The body limit is 64 KiB for external JWK Sets and 32 KiB for client metadata.
+
+### Mutual TLS and Federation Startup Refusals
+
+- An empty trust configuration, unreadable bundle, empty bundle, or bundle over 1 MiB prevents mutual TLS startup. Check the named path and SPIFFE domain.
+- For outbound requests, check the configured CA file if the error reports a bundle load or parsing failure.
+- For an issuer error, check the key source, URL, algorithm names, subject rules, and replay policy. Static JWK Sets reject private key material, symmetric algorithms, and `none`. RSA verification keys require a 2048 to 4096 bit modulus and an odd exponent of at least 65537.
+- For a client error, check for conflicting authentication methods, incompatible token bindings, missing delegation policy or subject source, and invalid ID-JAG targets. For CIMD, check the host mode and required limits and enable at least one authentication method.
+
+## Declarative Reconciliation
+
+Use a separate TOML file for [`persica reconcile --file`](cli.md#reconcile-registrations). The only top-level collections are `clients`, `principals`, and `trusted_issuers`. Omit server settings and fixture exceptions. This `state.toml` registers a client and the person who signs in.
+
+```toml
+[[clients]]
+identifier = "local-app"
+client_type = "native"
+redirect_uris = ["http://127.0.0.1/cb"]
+scopes = ["openid"]
+audience = ["https://api.example.test"]
+
+[[principals]]
+subject = "person-42"
+name = "river"
+verifier_file = "./persica-data/secrets/river.phc"
+```
+
+### Replacement and Credentials
+
+Each listed entry replaces a registration by identifier. Include all the settings you want to keep. Optional fields generally revert to their defaults when omitted.
+
+- **Clients** use `[[clients]]` and the [client registration fields](#client-registrations). For HTTP Basic, supply one private file path in `secret_verifier_file` or `secret_verifier`. Omitting all authentication fields requests a public client. Grants that require authentication will then fail validation.
+- **Principals** use `[[principals]]`. The startup file uses `[[principals.accounts]]`. Supply [account fields](#principal-accounts) and a private path in either `verifier_file` or `verifier` for a new subject. On an existing subject, omitting both paths preserves the password and enrolled factors.
+- **Trusted issuers** use `[[trusted_issuers]]` with the [issuer fields](#trusted-issuers) and exactly one verification key source.
+
+The reconciler reads the files locally. The [administrative JSON API](admin-api.md) receives verifier strings in `secret_verifier` and `verifier`, and JWK Set objects in `jwks` and `static_jwks`. File paths stay on the machine running the command.
+
+### Deletion Scope and Order
+
+Without `--prune`, every unlisted entry survives. With `--prune`, each collection controls its own deletion scope. Place empty lists at the top of the file, before any table heading.
+
+| Collection | With `--prune` |
 | --- | --- |
-| The file is absent | Names the file and states that it does not exist. |
-| The file cannot be read | Names the file and reports the operating system read error. |
-| The mode grants a group or world bit | Names the file, reports the observed octal mode, and gives the `chmod 600` correction. |
-| The platform cannot check the mode | States that the mode cannot be checked, that only the committed fixture key is accepted there, and that `keys.accept_fixture_key` accepts that key. |
-| A local key differs from the committed publication | Names the identifier and requires a fresh identifier for different key material. |
-| The document is malformed | Names the file and states that it is not a valid PKCS#8 PEM document. |
-| The key algorithm is unsupported | Names the file and states that the file holds an unsupported key instead of `P-256`, `Ed25519`, `P-384`, or `ML-DSA`. |
-| The key is the committed fixture with the opt-in unset | Names the file, prints the fixture thumbprint, and names `keys.accept_fixture_key`. |
+| Omitted | Keep all entries. |
+| One or more tables | Delete unlisted entries. |
+| Empty, such as `clients = []` | Delete all entries of this kind. |
 
-## Transport Key Startup Refusals
+Deleting a principal removes its credentials and factors. Remove obsolete startup entries too. PostgreSQL startup can insert a missing registration again.
 
-In `tls.mode = "files"`, the transport loader opens `tls.key` once, parses the PKCS#8 `P-256`, `P-384`, or `Ed25519` key, and checks the open handle mode. It then compares the thumbprint against the committed transport fixture (`FAYBEv_u0khnYEC7FJscaWsiUqEnLevzStDkk4EDCIg`) and verifies that the private key matches the leaf certificate in `tls.certificate`. In `tls.mode = "internal"` and `tls.mode = "acme"`, startup enforces mode-specific field sets, storage mode isolation, and owner-only permissions on generated keys or `tls.storage_key_file`.
+1. The reconciler validates the TOML and local files. With `--prune`, it inventories every declared collection, up to 1000 pages each, and checks for missing verifiers on new subjects. If both clients and issuers appear, each referenced issuer must appear in the desired list.
+2. It creates or replaces trusted issuers, then clients, then principals. A failed write stops the run before pruning.
+3. With `--prune`, it deletes stale clients, then trusted issuers, then principals.
 
-| Refusal condition | Reported startup message |
-| --- | --- |
-| The `[tls]` table or a required field is absent | Names the required field that is missing. |
-| A path field is empty | Names the field and states that the value must not be empty. |
-| A certificate or key file cannot be read | Names the path and states whether the file is absent or unreadable. |
-| The key mode grants a group or world bit | Names the path, reports the mode, and gives the `chmod 600` correction. |
-| Type mismatch on `[tls]`, path, or opt-in | Names the field and states the required TOML type. |
-| The certificate file holds no certificate | Names the path and states that it holds no certificate. |
-| The certificate file cannot be decoded | Names the path and states that the file holds a certificate that cannot be decoded. |
-| The leaf certificate is not valid yet | Names the path and reports `not_before_ms` when the current instant precedes `notBefore`. |
-| The leaf certificate has expired | Names the path and reports `not_after_ms` when the current instant is at or after `notAfter`. |
-| The key document is malformed | Names the path and states that the file is not a valid PKCS#8 PEM document. |
-| The key is not a supported TLS leaf key | Names the path and states that the file holds a key that is not a PKCS#8 `P-256`, `P-384`, or `Ed25519` private key. |
-| The platform cannot check the mode | States that the mode cannot be checked, that only the committed fixture key is accepted there, and that `tls.accept_fixture_key` accepts that key. |
-| The key is the committed transport fixture with the opt-in unset | Prints the fixture thumbprint and names `tls.accept_fixture_key`. |
-| The key does not match the leaf certificate | Names the key path and states that its public key differs from the public key of the leaf certificate. |
-| Unknown `tls.mode` or cross-mode field mismatch | Names `tls.mode` or the disallowed field and rejects mixing fields across `files`, `internal`, and `acme` modes. |
-| `tls.reload_interval_seconds`, `tls.leaf_lifetime_seconds`, or `tls.poll_interval_seconds` outside bounds | Names the field and prints its inclusive minimum and maximum values. |
-| `tls.key_type` is not `"p256"` or `"p384"` | Names `tls.key_type` and refuses unsupported values such as `"ed25519"` or `"rsa"`. |
-| `tls.directory_url` is not a valid `https://` URL or `tls.accept_terms_of_service` is not `true` | Names the offending ACME field and refuses startup. |
-| `tls.mode = "acme"` storage mismatch with `[store]` | Requires `tls.storage_key_file` (mode `0600` 32-byte base64url key) and refuses `tls.storage_dir` when `[store]` is present; requires `tls.storage_dir` and refuses `tls.storage_key_file` when `[store]` is absent. |
-
-## Principal Verifier Startup Refusals
-
-The account loader opens each `principals.accounts[].verifier` file once, checks whether the trimmed content equals the exact committed development fixture verifier, checks the open handle file mode, and parses the Argon2id PHC string through `carozo`. Error messages never print any byte of the verifier string or submitted principal name.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| The verifier file does not exist | Names the path and states that the verifier file does not exist. |
-| The verifier file cannot be opened or read as UTF-8 text | Names the path and reports the operating system read error. |
-| The verifier file holds the committed fixture with `principals.accept_fixture_credential = false` | Names the path, identifies the committed development fixture credential, and instructs setting `principals.accept_fixture_credential = true` for development or replacing the file. |
-| The mode grants a group or world bit | Names the path, reports the octal mode, and instructs running `chmod 600` on the file. |
-| The platform cannot report the file mode | Names the path and states that the platform cannot report the mode. |
-| The verifier string is malformed or outside Argon2id parameter bounds | Names the path and reports the core verifier validation reason. |
-| Duplicate principal subject or duplicate principal name | Names the offending field and states that the subject or name is registered twice. |
-
-## Client Secret Verifier Startup Refusals
-
-When a `[[clients]]` entry specifies `secret_verifier`, the client loader opens the file once, compares its trimmed text against the committed development fixture verifier, checks the open handle mode, and parses the `sha256$<base64url>` digest through `carozo`. Error messages never print any byte of the verifier text.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| `accept_fixture_secret = true` without `secret_verifier` | Names the client field and states that `secret_verifier` is required on the same client entry. |
-| `introspect_audiences` without confidential authentication (`secret_verifier`, `jwks_file`, `tls_client_auth`, or `self_signed_tls_client_auth`) | Names `introspect_audiences` and states that confidential client authentication is required on the same client entry. |
-| The verifier file does not exist or cannot be read | Names the path and reports the missing or operating system read error. |
-| The verifier file holds the committed fixture with `accept_fixture_secret = false` | Names the path, identifies the committed development fixture secret, and instructs setting `accept_fixture_secret = true` or replacing the file. |
-| The mode grants a group or world bit | Names the path, reports the octal mode, and instructs running `chmod 600` on the file. |
-| The verifier string does not match `sha256$<43-char base64url>` | Names the path and reports the core `ClientSecretError` reason. |
-
-## PostgreSQL Store Startup Refusals
-
-When `[store]` is present in configuration, both `persica serve` and `persica migrate` enforce strict secret-delivery, pool-bound, schema-version, and issuer-isolation checks. No error message ever echoes the database connection URI or password.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| Inline URL or unknown key inside `[store]` | Names the unknown field and lists the accepted `[store]` fields. |
-| Neither `store.url_file` nor `store.url_env` is set | Names `store` and instructs specifying either `store.url_file` or `store.url_env`. |
-| Both `store.url_file` and `store.url_env` are set | Names `store` and states that the two fields are mutually exclusive. |
-| Invalid `store.url_env` variable name | Names `store.url_env` and states the required ASCII identifier rules. |
-| Pool size or timeout outside inclusive bounds | Names the field and prints its inclusive minimum and maximum values. |
-| `store.url_file` is missing, unreadable, shared mode, or unchecked | Names the file path and reports the missing, unreadable, octal mode (`chmod 600`), or unchecked-platform refusal. No waiver applies. |
-| `store.url_env` environment variable is unset | Names `store.url_env` and the missing environment variable name. |
-| Loaded connection URL is empty or invalid PostgreSQL URI | Names the source (when empty) or states that the store connection URL is not a valid PostgreSQL connection URI. |
-| Connection URL targets a non-loopback TCP host while `store.allow_insecure_tcp = false` | Refuses cleartext remote TCP before opening a socket, recommends a Unix domain socket, loopback mTLS sidecar, or encrypted mesh, and names `store.allow_insecure_tcp = true` without echoing URL, hostname, or credentials. |
-| Connection to PostgreSQL fails | Reports a sanitized `sqlx` connection failure without credentials. |
-| Empty database or valid older schema on `serve` | Reports the pending migration count and directs the operator to run `persica migrate --config <path>`. |
-| Missing issuer binding, inconsistent schema version, or invalid migration history | Both `serve` and `migrate` refuse the database. Verify the backup and binary version. |
-| `instance.issuer` differs from `server.issuer` | Prints both the stored issuer and configured `server.issuer`, enforcing one store per trust domain. |
-| `persica migrate` invoked without a `[store]` table | States that `migrate` requires a `[store]` table in the configuration file. |
-
-## Administrative Token Startup Refusals
-
-When `[admin]` is present in configuration, the admin token loader opens `admin.token_verifier` once before binding any socket. It compares the trimmed text against the committed development fixture verifier, checks the open handle mode, and parses `AdminTokenHash` through `carozo`. Error messages never print any byte of the verifier text.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| `admin.listen` matches `server.listen` on a non-zero port | States that `admin.listen` must differ from `server.listen` to keep surfaces isolated. |
-| The verifier file does not exist or cannot be read | Names the path and reports the missing or operating system read error. |
-| The verifier file holds the committed fixture with `admin.accept_fixture_token = false` | Names the path, identifies the committed development fixture admin token, and instructs setting `admin.accept_fixture_token = true` or replacing the file. |
-| The mode grants a group or world bit | Names the path, reports the octal mode, and instructs running `chmod 600` on the file. |
-| The verifier string does not match `sha256$<43-char base64url>` | Names the path and reports the core `AdminTokenError` reason. |
-
-## WebAuthn Policy Startup Refusals
-
-When `[webauthn]` is present in configuration, startup validates every field through `carozo::WebAuthnPolicy::new` before binding any socket. Refusals name the offending field without echoing raw input strings.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| Unknown key or missing required field inside `[webauthn]` | Names the unknown or missing field (`rp_id`, `rp_name`, or `allowed_origins`). |
-| `webauthn.rp_id` is a bare IPv4 or IPv6 literal, uppercase, empty, over 253 bytes, or malformed | Names `webauthn.rp_id` and states that it must be a lowercase domain name or `localhost` without IP literals. |
-| `webauthn.rp_name` is empty, exceeds 128 bytes, or carries a control character | Names `webauthn.rp_name` and states that it must be a non-empty printable string of at most 128 bytes. |
-| `webauthn.allowed_origins` is empty or exceeds 16 entries | Names `webauthn.allowed_origins` and states that the list must hold between 1 and 16 HTTPS origins. |
-| Any entry in `webauthn.allowed_origins` is not an exact lowercase `https://` domain origin or carries a bare IP literal, path, query, fragment, or trailing slash | Names `webauthn.allowed_origins` and states that each origin must be an exact `https://` domain origin. |
-| `webauthn.allowed_origins` contains a duplicate origin | Names `webauthn.allowed_origins` and states that the list contains a duplicate origin. |
-| Any origin host does not equal `webauthn.rp_id` or a subdomain of `webauthn.rp_id` | Names `webauthn.allowed_origins` and states that each origin host must match `rp_id` or a subdomain of `rp_id`. |
-
-## DPoP Nonce Secret Startup Refusals
-
-When `[dpop].nonce_secret` is configured, startup opens the file once and compares its trimmed content against the committed fixture (`fixtures/credentials/dpop-nonce.key`). It then checks mode `0600` on the open handle and parses the 43-character canonical base64url 32-byte key through `carozo::DpopNonceKey::parse_base64url`.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| `dpop.accept_fixture_nonce_secret = true` without `dpop.nonce_secret` | States that `dpop.nonce_secret` is required when accepting the fixture key. |
-| `dpop.nonce_lifetime_seconds` outside `20` to `3600` | Reports the inclusive bounds for `dpop.nonce_lifetime_seconds`. |
-| The nonce secret file is missing, unreadable, shared mode, or unchecked | Names the file path and reports the missing, unreadable, octal mode (`chmod 600`), or unchecked-platform refusal. |
-| The file holds the committed fixture with `dpop.accept_fixture_nonce_secret = false` | Identifies the committed development fixture key and names `dpop.accept_fixture_nonce_secret`. |
-| The file is not a canonical 43-character base64url 32-byte key | Reports the `DpopNonceKeyError::Malformed` reason without echoing any key byte. |
-
-## Branding Startup Refusals
-
-When `[branding]` is present in configuration, startup validates `branding.title` during TOML parsing and loads `branding.override_css` once from disk before binding sockets. No refusal ever echoes raw CSS bytes.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| Unknown key inside `[branding]` | Names the unknown field and lists `title` and `override_css`. |
-| `branding.title` is empty, exceeds 128 bytes, or carries an ASCII control character | Names `branding.title` and states the 1-to-128-byte printable UTF-8 rule. |
-| `branding.override_css` does not exist, is unreadable, or is not a regular file | Names the configured path and states that the file is missing, unreadable, or not a regular file. |
-| `branding.override_css` exceeds 32,768 bytes | Names the configured path and reports the 32,768-byte limit. |
-| `branding.override_css` is not valid UTF-8 or contains a forbidden ASCII control byte | Names the configured path and reports the UTF-8 or control-byte refusal. |
-| `branding.override_css` contains a backslash (`\`) or `@import`, `url(`, `image-set(`, `expression(`, or `</style` (ASCII case-insensitive) | Names the configured path and reports the backslash-escape refusal or static disallowed construct. |
-
-## Telemetry Startup Refusals
-
-When `[telemetry]` is present in configuration, startup validates every field, parses `telemetry.otlp_endpoint` under the loopback cleartext guard, loads any optional `telemetry.ca_bundle`, and checks owner-only permissions on `telemetry.authorization_header_file` before binding sockets. No refusal ever echoes URL bytes, header values, or certificate contents.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| Unknown key or missing `telemetry.otlp_endpoint` inside `[telemetry]` | Names the unknown or missing field and lists accepted `[telemetry]` fields. |
-| `telemetry.otlp_endpoint` is malformed, exceeds 2,048 bytes, or carries userinfo, query, or fragment | Names `telemetry.otlp_endpoint` and states the static URL validation diagnostic. |
-| `telemetry.otlp_endpoint` uses `http://` for a non-loopback host while `telemetry.allow_insecure_http = false` | Names `telemetry.otlp_endpoint` and states that cleartext `http://` endpoints are permitted only for loopback hosts unless `telemetry.allow_insecure_http = true`. |
-| `telemetry.protocol` is neither `"grpc"` nor `"http"` | Names `telemetry.protocol` and states that the value must be `grpc` or `http`. |
-| `telemetry.service_name` is empty, exceeds 128 bytes, or carries a control character | Names `telemetry.service_name` and states the 1-to-128-byte printable UTF-8 rule. |
-| `telemetry.export_interval_seconds` or `telemetry.max_queue_size` is outside bounds | Names the field and prints its inclusive bounds (`1` to `60` or `64` to `8192`). |
-| `telemetry.ca_bundle` is unreadable or holds no valid PEM certificates | Reports the CA bundle load or PEM parsing failure. |
-| `telemetry.authorization_header_file` is missing, unreadable, shared mode, unchecked, empty, or contains illegal HTTP header bytes | Names the configured path and reports the missing, unreadable, octal mode (`chmod 600` or `chmod 400`), unchecked-platform, or invalid-header refusal without echoing secret bytes. |
-
-## Mutual TLS and Federation Startup Refusals
-
-When `[mtls]`, `[federation]`, `[[trusted_issuers]]`, or workload fields inside `[[clients]]` are present, startup validates every cross-field constraint and loads CA bundles and static JWKS files before binding any socket.
-
-| Refusal condition | Reported startup message |
-| --- | --- |
-| Unknown key or invalid `mtls.listen`, `mtls.public_url`, `mtls.reload_interval_seconds` (outside `1` to `86400`), or `mtls.spiffe_trust_bundles` domain key | Names the offending `[mtls]` field and reports the allowed fields, root `https://` rule, inclusive bounds, or `[a-z0-9._-]` trust-domain rule. |
-| `[mtls]` configures zero `client_ca_certs`, zero `spiffe_trust_bundles`, and `allow_self_signed = false`, or any CA bundle PEM file is unreadable, empty, or exceeds 1 MiB | Reports the `MtlsConfigError` diagnostic naming the bundle path or missing trust source. |
-| `[federation].jwks_refresh_cooldown_seconds` outside `1` to `3600`, or `federation.jwks_ca_bundle` unreadable or empty | Reports the inclusive bounds or outbound CA bundle load error. |
-| `[[trusted_issuers]]` specifies zero or more than one of `jwks_uri`, `static_jwks`, and `static_jwks_file`, or duplicates `id` or `issuer_url` | Names the offending `trusted_issuers` entry and states the exclusive key-source or uniqueness rule. |
-| `[[trusted_issuers]]` carries an invalid `https://` URL, unsupported algorithm, invalid `subject_rules`, invalid `replay_policy`, or malformed static JWKS (such as RSA `< 2048` bits, `> 4096` bits, even or weak exponent, `HS*`, `none`, or private JWK members) | Names the offending field and reports the core `ExternalUrlError`, `ExternalKeyError`, or `TrustedIssuerError` reason without echoing untrusted JSON. |
-| `[[clients]]` combines multiple authentication methods, sets both `dpop_bound_access_tokens` and `tls_client_certificate_bound_access_tokens`, enables `token-exchange` without `delegation_policy`, configures invalid `authorization_details_types` or `id_jag_targets` (`max_lifetime_seconds` outside `1` to `300`, empty `allowed_scopes`, or more than `16` targets), or sets `federated_issuer_id` without `federated_subject_match` | Names the offending client field and reports the exact `ClientConfigError`, `AuthorizationDetailsError`, `IdJagTargetError`, or conflict rule. |
-| `[cimd]` uses an unknown key, sets `mode` outside `"allowlist"` or `"public"`, sets `allowed_hosts` with `mode = "public"`, enables CIMD without `allowed_audiences`, `allowed_scopes`, non-empty `allowed_hosts` (in `"allowlist"` mode), or at least one auth method (`allow_public` or `allow_private_key_jwt`), or specifies an unreadable `ca_bundle` | Names the offending `[cimd]` field and reports the policy, host syntax, or CA bundle load error without echoing untrusted payloads. |
+Each request commits independently. If a later write or deletion fails, earlier changes persist. Run one reconciler at a time and pause other administrative writes during pruning. Resolve name or issuer URL conflicts before changing an identifier.
