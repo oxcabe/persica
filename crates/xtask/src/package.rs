@@ -326,7 +326,10 @@ mod tests {
 
     // Keep the path dependency so Cargo must verify the temporary registry.
     async fn libraries() -> Result<(TempWorkDir, WorkspaceMetadata), String> {
-        let project = TempWorkDir::new("repackage")?;
+        // Keep nested builds under the same cache root when it is writable.
+        let target = crate::cargo_meta::target_dir(&crate::cargo_meta::workspace_root());
+        let project =
+            TempWorkDir::new_in(&target, "repackage").or_else(|_| TempWorkDir::new("repackage"))?;
         project.write_file(
             "Cargo.toml",
             r#"[workspace]
@@ -359,6 +362,7 @@ carozo-crypto = { path = "../carozo-crypto", version = "1.2.3" }
             .args(["generate-lockfile", "--offline"]);
         run_checked_async(&mut lock, "generate test lockfile").await?;
         let mut meta = load_workspace_metadata(root)?;
+        // A shared target directory must never receive the test archives.
         meta.target_directory = root.join("isolated-target");
         Ok((project, meta))
     }
