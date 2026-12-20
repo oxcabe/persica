@@ -76,6 +76,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let path = match invocation {
         Invocation::Serve(path) => path,
+        Invocation::Probe(probe) => return probe.run().await,
         Invocation::Migrate(path) => {
             let config = Config::load(&path)?;
             let Some(store_config) = config.store() else {
