@@ -6,7 +6,7 @@ This guide shows how to enter the reproducible development environment, run per-
 
 You can work either inside the pinned Nix flake environment defined in [flake.nix](../../flake.nix) or with a bare host toolchain matching [rust-toolchain.toml](../../rust-toolchain.toml).
 
-1. Enter the default Nix development shell to obtain Rust 1.94.1, `mbx` (`mr-boxington` Cargo shim on `PATH`), `cargo-nextest`, `cargo-deny`, `cargo-audit`, `cargo-sweep`, `gitleaks`, PostgreSQL 18, OpenSSL, Prometheus (`prometheus` and `promtool`), OpenTelemetry Collector (`otelcol`), `curl`, `grpcurl`, `protobuf` (`protoc`), Python 3, and `nixfmt`:
+1. Run the following command to enter the default development shell. The flake supplies the pinned compiler, build tools, PostgreSQL 18, OpenSSL, Prometheus, the OpenTelemetry Collector, gRPC tools, Node.js, and kubectl.
 
 ```sh
 nix develop
@@ -27,7 +27,7 @@ watch_file rust-toolchain.toml
 use flake
 ```
 
-Contributors without Nix can run bare `cargo --locked` commands with Rust 1.94.1 (`rustfmt` and `clippy` installed), `cargo-nextest`, `cargo-deny`, `curl` with TLS 1.3 and HTTP/2 support, and local PostgreSQL 18 utilities (`initdb`, `pg_ctl`, `createdb`, `pg_dump`, and `psql`).
+Without Nix, use Rust 1.94.1 with `rustfmt` and `clippy`. Install cargo-nextest and cargo-deny for the workspace gate. For the full runtime checks, also install PostgreSQL 18 (`initdb`, `pg_ctl`, `createdb`, `pg_dump`, and `psql`), OpenSSL 3.5 or later, Node.js, kubectl with Kustomize, `protoc`, `grpcurl`, `otelcol`, `prometheus`, and `promtool`. Run the checks as a user who can start a private PostgreSQL cluster. On Linux, provide `ps` and `kill` on `PATH`.
 
 ## Running Hermetic Flake Checks
 
@@ -75,24 +75,26 @@ nix run .#gate
 
 ## Running Runtime Verification Suites
 
-When a change affects server runtime behavior, protocol flows, operational controls, multi-factor authentication, service accounts, post-quantum cryptography, performance, packaging, or PostgreSQL persistence, run the full verification pipeline or targeted `cargo xtask` subcommands from the repository root:
+Run the full pipeline on a clean checkout before publishing or after a change to runtime behavior, storage, or packaging. Use an otherwise idle machine. A competing build can affect latency and resident memory.
 
 ```sh
 cargo xtask verify-all
 ```
 
-To run individual runtime verification suites, invoke any subcommand directly:
+The full run stops at the first failing stage and prints elapsed times. It runs the workspace gate, PostgreSQL tests, interoperability checks, operational checks, packaging, load tests with the [architecture targets](../architecture/architecture.md), and both property suites. It uses the default load and 2,000 cases per property even when the shell sets `LOAD_*` or `FUZZ_CASES`. Run the [release dependency checks](#running-release-dependency-checks) and [history scan](#checking-the-publication-history) separately.
+
+To repeat a single stage, run the corresponding command.
 
 ```sh
 cargo xtask verify-postgres
 cargo xtask verify-interop
 cargo xtask verify-cloud-scale
 cargo xtask package
-cargo xtask load
+cargo xtask load --enforce-targets
 cargo xtask fuzz
 ```
 
-On a Nix host, build the `persica` binary or reproducible Linux OCI image, or run the full or targeted verification apps with PostgreSQL 18, Prometheus, OpenTelemetry Collector, OpenSSL, `grpcurl`, and `protobuf` supplied automatically:
+The flake exposes the same checks as Nix applications. Build `persica-oci` on a Linux host or with a Linux builder.
 
 ```sh
 nix build .#persica
@@ -106,15 +108,14 @@ nix run .#check-load
 nix run .#check-fuzz
 ```
 
-Each `cargo xtask` verification suite validates TLS 1.3 with ALPN `h2` against an explicit CA certificate and exercises a distinct operational surface:
+### Selecting the Checks to Repeat
 
-- **`cargo xtask verify-postgres`** (`nix run .#verify-postgres`) starts a disposable PostgreSQL 18 cluster on a private Unix socket. It checks migration and issuer consistency, concurrent registry and audit writes, signing-key rotation and discovery across two replicas, protocol state across restarts, backup and restore, and readiness during read-only operation, recovery, and shutdown.
-- **`cargo xtask verify-interop` (`nix run .#verify-interop`):** Runs external-tool interoperability checks against live `persica` processes, with optional `--pqc`, `--grpc`, `--prometheus`, and `--node` selectors. It tests OpenSSL 3.5+ `s_client` RFC 10024 hybrid TLS 1.3 (`X25519MLKEM768` and `SecP384r1MLKEM1024`) and RFC 9964 `AKP` JWKS verification, `protoc` compilation of [admin.proto](../../proto/persica/admin/v1/admin.proto) and [health.proto](../../proto/grpc/health/v1/health.proto) with live `grpcurl` calls against `persica.admin.v1.AdminService`, `promtool check metrics` with a live Prometheus TLS 1.3 HTTP/2 scrape, and browser ID token cross-checking when `node` is on `PATH`.
-- **`cargo xtask verify-cloud-scale` (`nix run .#verify-cloud-scale`):** Validates the Kubernetes base and managed overlay without rendering Secrets, exercises `persica probe`, confirms startup refusal of non-loopback cleartext PostgreSQL URLs, starts ephemeral PostgreSQL 18, `otelcol`, and `prometheus` instances, and verifies idempotent `persica reconcile` (including `--prune`). It also tests live `SIGHUP` rotation of `admin.token_verifier` with fail-closed rollback, file-mtime and `SIGHUP` TLS certificate rotation, bounded `/assets/override.css` and escaped title branding under strict CSP, live OTLP trace export with W3C `traceparent` propagation, and live Prometheus `/metrics` scraping.
-- **`cargo xtask package` (`nix run .#check-package`):** Verifies the workspace publishability policy (`carozo` and `carozo-crypto` publishable; `persica-tls`, `persica-server`, `persica-testkit`, and `xtask` set to `publish = false`), runs offline `cargo package` for `carozo-crypto` and `carozo`, confirms zero C or assembly crates enter `persica-server`, and builds the packaged release binary (`nix build .#persica` when available, or `cargo build --release` with `--cargo-only`). It then proves live `/healthz`, `/readyz`, HTTP/1.1 refusal, `SIGHUP` TLS certificate rotation, and clean `SIGTERM` shutdown.
-- **`cargo xtask load` (`nix run .#check-load`):** Builds and runs the release-mode `load-test` benchmark against a release `persica` binary in both in-memory and live PostgreSQL 18 modes (pass `--skip-postgres` to run the in-memory baseline alone), verifying latency, throughput, startup, `RateLimiter` contention, audit sink integrity, and memory budgets in [Performance Benchmarks](../reference/benchmarks.md) and [System Architecture](../architecture/architecture.md).
-- **`cargo xtask fuzz`** (`nix run .#check-fuzz`) runs the property tests and fixed regression cases in both `fuzz_targets` binaries. The `--cases` option sets `PROPTEST_CASES` for property tests. The default is `2000`. The summary counts required target names separately from other tests.
-- **`cargo xtask verify-all` (`nix run .#verify-all`):** Executes `gate`, `verify-postgres`, `verify-interop`, `verify-cloud-scale`, `package`, `load`, and `fuzz` sequentially and prints per-stage wall-clock timing totals.
+- `verify-postgres` creates a PostgreSQL 18 cluster on a private Unix socket. It runs the six live test binaries, checks signing and discovery across two replicas, restores a backup, and tests readiness during read-only operation and shutdown.
+- `verify-interop` runs all five checks by default. The independent OpenID Connect client checks discovery and JWKS (`--client`). Node.js runs the sample browser verifier against a passkey ID token (`--node`). The remaining options check hybrid TLS and published keys with OpenSSL (`--pqc`), administrative RPCs (`--grpc`), and a live metrics scrape (`--prometheus`). Combine options to run a subset.
+- `verify-cloud-scale` uses `kubectl kustomize` to render the Kubernetes base and managed overlay offline. It also checks local readiness, reconciliation and pruning, credential and TLS rotation, branding, traces, and Prometheus metrics. For live cluster checks, follow [Deploying Persica on Kubernetes](deploy-on-kubernetes.md).
+- `package` checks the [crate publication policy](../reference/dependencies.md#workspace-crate-publishability-policy) and packages both libraries offline. It builds the server with Nix when available. Use `--cargo-only` for a Cargo release build. It checks health and readiness, HTTP/1.1 refusal, live TLS rotation, and clean shutdown.
+- `load --enforce-targets` checks both storage modes at the standard load. Use `load` for local measurements or `load --skip-postgres` for in-memory checks alone. See [Performance Benchmarks](../reference/benchmarks.md) for the controls and units.
+- `fuzz` runs the parser property tests and fixed regression cases in both `fuzz_targets` binaries. Set a positive count with `--cases` or `FUZZ_CASES`. The command-line option takes precedence. The summary counts required target names separately from other tests.
 
 For local MCP walkthroughs, `cargo xtask serve-cimd --listen <addr> --cert <path> --key <path>` also serves a local TLS 1.3 HTTP/2 Client ID Metadata Document host.
 

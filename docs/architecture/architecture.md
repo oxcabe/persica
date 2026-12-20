@@ -328,18 +328,19 @@ Durable architectural decisions live exclusively in the [Architecture Decision R
 
 ## Quality Requirements and Performance Targets
 
-Latency variance matters more than peak throughput because the server sits on the authorization critical path. The table below defines the architectural acceptance targets and their design rationale; verified release-mode measurements across in-memory and live PostgreSQL 18 workloads live exclusively in [Performance Benchmarks](../reference/benchmarks.md) (reproduced with `cargo xtask load`).
+Run `cargo xtask load --enforce-targets` to check the numeric targets against the release binaries. [Performance Benchmarks](../reference/benchmarks.md) defines the workloads, units, and measurement environment. The load test checks audit delivery. Credential pool tests check concurrency and admission timeouts.
 
 | Measurement | Architectural target | Design rationale and verification method |
 | --- | --- | --- |
-| Token issuance latency, p50 | Under 3 ms | Keeps authorization-code exchange, refresh rotation, and service issuance off the user-visible critical path (`cargo xtask load`). |
-| Token issuance latency, p99 | Under 15 ms | Bounds tail latency under atomic row locks, signing, and durable audit emission (`cargo xtask load`). |
+| Token issuance latency, p50 | Under 3 ms | Measures refresh rotation in both storage modes and service issuance with PostgreSQL. |
+| Token issuance latency, p99 | Under 15 ms | Bounds tail latency in the same workloads, including durable audit writes on PostgreSQL. |
 | PAR push latency (`POST /oauth2/par`) | Under 3 ms p50, under 15 ms p99 | Prevents mandatory PAR from adding noticeable round-trip latency before browser redirects (`cargo xtask load`). |
 | ES256 verification | Over 1,000 ops/s per core | Ensures pure-Rust `p256` verification clears high-rate token introspection and assertion workloads without C assembly. |
 | Ed25519 verification | Over 5,000 ops/s per core | Confirms pure-Rust `ed25519-dalek` throughput for high-frequency service and workload assertions. |
 | Argon2id verification | Bounded concurrency and memory | Caps peak password-hashing RAM through the 4-permit blocking pool at the OWASP floor ([ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md)). |
-| Decision audit overhead | Negligible relative to crypto | Guarantees that constructing `Decision<T>` and `AuditTrail` values never bottlenecks signing or verification. |
-| JWKS response latency, cache hit | Under 100 µs | Serves atomically cached public key snapshots from memory under high resource-server polling (`cargo xtask load`). |
+| Decision audit overhead | Small relative to signing time | The load test includes audit work in end-to-end issuance latency. It does not time the construction of `Decision<T>` separately. |
+| Audit delivery | One matching event per measured issuance or pushed request | Check that every measured PostgreSQL request emits the expected event and that the sink reports zero errors. |
+| JWKS response latency, cache hit | Under 100 µs | Measures the mean in-memory handler time after warmup. PostgreSQL replicas also check publication revisions. |
 | Resident memory at rest | Under 50 MB | Preserves small container footprints for single-trust-domain deployments (`cargo xtask load`). |
 | Resident memory per idle connection | Under 64 KB | Bounds memory growth across long-lived TLS 1.3 and HTTP/2 keep-alive pools (`server.max_connections`). |
 | Startup to ready | Under 500 ms | Supports fast stateless replica rollouts and container readiness checks (`GET /readyz`). |
@@ -355,9 +356,9 @@ The following active risks, operational constraints, and accepted trade-offs gov
 | Internal `persica-tls` TLS 1.3 `CryptoProvider` maintenance | Contributors maintain the adapter to `rustls`. | The adapter uses RustCrypto and dalek crates. The verification suites check `SigningKey::public_key()`, hybrid ML-KEM key exchange, and OpenSSL interoperability. See [ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md). |
 | TOTP-before-Argon2id latency signal on enrolled accounts | Checking TOTP before acquiring an Argon2id permit produces a faster refusal than full password verification. | Mitigated per [ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md) by unified `AttemptLimiter` lockouts, per-peer `[rate_limit]`, and one uniform `SigninOutcome::Refused` page. |
 | TOTP shared secrets stored without application-layer AEAD | Reading the PostgreSQL `principal_totp` table discloses TOTP shared secrets unless the database layer is protected. | Accepted trade-off: TOTP secrets use zeroizing `Secret<Vec<u8>>` in memory, passkeys store only public keys, and recovery codes store only SHA-256 digests. Operators protect PostgreSQL with disk encryption, network isolation, and mode-`0600` backups. |
-| Published sustained benchmarks measured on `aarch64-darwin` | Linux kernel scheduling and container storage latencies can differ slightly from the `arm64` macOS baseline. | Linux hosts reproduce the identical in-memory and PostgreSQL 18 suite with `nix develop -c cargo xtask load`, and [Performance Benchmarks](../reference/benchmarks.md) records the hardware baseline and Linux OCI artifact sizes. |
+| Portability of performance results | Scheduling, storage, and virtualization affect tail latency and memory use. | Repeat the [reference workloads](../reference/benchmarks.md) on the deployment hardware before choosing capacity. |
 | Verification client dependencies | `openidconnect` brings older dependency versions into `persica-testkit` and `xtask`. | The [release dependency policy](../reference/dependencies.md#release-dependency-policy) confines advisory exceptions to verification tools. |
-| Kubelet with HTTP/2 probes disabled | HTTPS `httpGet` probe fails ALPN handshake. | Standard kubelets negotiate `h2`; `tcpSocket` is the documented fallback ([ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md)). |
+| Kubernetes probe trust | A changed certificate or CA can prevent a pod from becoming ready. | The [deployment](../how-to/deploy-on-kubernetes.md) runs `persica probe` inside each pod. Roll out the current credentials and trust bundle together. |
 | HTTP/2 trickle on subsequent request heads | A slow peer can tie up a connection after the first request head. | Bounded by first-head and body deadlines, idle timeout, maximum connection lifetime, and HTTP/2 keep-alive probes. |
 
 No open architectural questions remain. Headless administrative isolation ([ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)), offline verification gating ([ADR 0014](../adr/0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md)), and static UI asset delivery ([ADR 0015](../adr/0015-serve-static-ui-assets-conditional-passkeys-and-anti-phishing-consent.md)) are decided and implemented.
