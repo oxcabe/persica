@@ -4,7 +4,7 @@ Check `GET /healthz` and `GET /readyz` directly on each replica. Liveness report
 
 | Symptom | Start here |
 | --- | --- |
-| The process exits before `listening` | [Startup checks](configuration.md) |
+| The process exits before `listening` | [Configuration](configuration.md) and [startup logs](observability.md#startup-and-migration-log-records) |
 | `checks.store` is `unavailable` | [Database access](#database-access) |
 | `checks.signing` is `unavailable` or the JWKS differs across replicas | [Signing keys](#signing-keys) |
 | New connections fail before an HTTP response | [TLS certificates](#tls-certificates) |
@@ -26,7 +26,7 @@ Here `signing` reflects the last local snapshot. The replica cannot confirm the 
 - The readiness check has a two-second timeout. A connection in recovery or a read-only transaction fails the check. During a read-only transition, some reads can still succeed.
 - Discovery and `/oauth2/jwks` return `503` if the replica cannot read the shared publication. Consumers with cached keys can still verify signatures offline.
 - A storage failure during authorization, token processing, factor management, registration, or audit queries can produce `503` with an empty body. Do not treat this as a user refusal. Before retrying a write, check whether it already took effect.
-- A failed audit write after a protocol decision leaves the response unchanged. Look for `failed to persist security audit trail` and an increase in `persica_audit_sink_errors_total`. Preserve structured output to help investigate gaps.
+- A failed audit write after a protocol decision leaves the response unchanged. Look for `failed to persist security audit trail` and an increase in `persica_audit_sink_errors_total`. Preserve [structured output](observability.md#security-audit-events) to help investigate gaps.
 
 ### Restore Connectivity
 

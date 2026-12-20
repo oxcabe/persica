@@ -1,9 +1,9 @@
 //! The OAuth 2.0 token introspection endpoint (`POST /oauth2/introspect`, RFC
 //! 7662).
 //!
-//! Validates the request media type and required confidential `Authorization`
-//! header, invokes [`carozo::introspect`], emits the returned audit trail,
-//! and renders the RFC 7662 JSON response with cache-prevention headers.
+//! Checks the form encoding and passes the optional authorization header,
+//! client certificate, and form to [`carozo::introspect`] for confidential
+//! client authentication. Emits the audit trail before returning JSON.
 //!
 //! # Security invariant
 //!

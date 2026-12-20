@@ -50,6 +50,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::scan;
@@ -593,33 +595,57 @@ struct CimdRoute {
     body: String,
 }
 
-async fn spawn_cimd_server(
-    listen_addr: SocketAddr,
-    cert_path: &Path,
-    key_path: &Path,
-    routes: BTreeMap<String, CimdRoute>,
-) -> Result<(Arc<AtomicUsize>, tokio::task::JoinHandle<()>), String> {
-    let acceptor = load_tls_acceptor(cert_path, key_path)?;
-    let listener = TcpListener::bind(listen_addr)
-        .await
-        .map_err(|e| format!("bind CIMD server {listen_addr}: {e}"))?;
-    let routes = Arc::new(routes);
-    let hits = Arc::new(AtomicUsize::new(0));
-    let loop_hits = Arc::clone(&hits);
+struct CimdServer {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    routes: Arc<BTreeMap<String, CimdRoute>>,
+    hits: Arc<AtomicUsize>,
+}
 
-    let handle = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let acc = acceptor.clone();
-            let routes = Arc::clone(&routes);
-            let hits = Arc::clone(&loop_hits);
-            tokio::spawn(async move {
-                let Ok(tls) = acc.accept(stream).await else {
+impl CimdServer {
+    // Bind before the verification suites start their first request.
+    async fn bind(
+        listen: SocketAddr,
+        cert: &Path,
+        key: &Path,
+        pkjwt_key: &Es256SigningKey,
+    ) -> Result<Self, String> {
+        let acceptor = load_tls_acceptor(cert, key)?;
+        let listener = TcpListener::bind(listen)
+            .await
+            .map_err(|e| format!("bind CIMD server {listen}: {e}"))?;
+        Ok(Self {
+            listener,
+            acceptor,
+            routes: Arc::new(build_cimd_routes(listen, pkjwt_key)),
+            hits: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    // Dropping this future closes the listener and aborts unfinished connections.
+    async fn serve(self) -> Result<(), String> {
+        const MAX_CONNECTIONS: usize = 32;
+        let mut connections = JoinSet::new();
+        loop {
+            let (stream, _) = tokio::select! {
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                result = self.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                    result.map_err(|e| format!("accept CIMD connection: {e}"))?
+                }
+            };
+            let acc = self.acceptor.clone();
+            let routes = Arc::clone(&self.routes);
+            let hits = Arc::clone(&self.hits);
+            connections.spawn(async move {
+                let Ok(Ok(tls)) = timeout(IO_TIMEOUT, acc.accept(stream)).await else {
                     return;
                 };
-                let Ok(mut conn) = h2::server::handshake(tls).await else {
+                let Ok(Ok(mut conn)) = timeout(IO_TIMEOUT, h2::server::handshake(tls)).await else {
                     return;
                 };
-                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                while let Ok(Some(Ok((req, mut respond)))) =
+                    timeout(IO_TIMEOUT, conn.accept()).await
+                {
                     hits.fetch_add(1, Ordering::SeqCst);
                     let path = req.uri().path();
                     if let Some(route) = routes.get(path) {
@@ -647,9 +673,7 @@ async fn spawn_cimd_server(
                 }
             });
         }
-    });
-
-    Ok((hits, handle))
+    }
 }
 
 fn build_cimd_routes(
@@ -1260,8 +1284,9 @@ async fn exchange_token_with_dpop(
 // Subcommand implementations
 // ---------------------------------------------------------------------------
 
-/// Serves a local TLS 1.3 HTTP/2 Client ID Metadata Document host at `listen`
-/// until `Ctrl+C` terminates the listener.
+/// Serves local Client ID Metadata Documents at `listen` on the caller's
+/// Tokio runtime. Dropping this future closes the listener and cancels
+/// pending connections. The caller handles shutdown signals.
 ///
 /// # Security Invariant
 ///
@@ -1270,12 +1295,14 @@ async fn exchange_token_with_dpop(
 ///
 /// # Errors
 ///
-/// Returns an error string when the TLS certificate or key cannot be loaded or
-/// when binding `listen` fails.
-pub fn serve_cimd(listen: SocketAddr, cert: &Path, key: &Path) -> Result<(), String> {
-    let cert_path = cert.to_path_buf();
-    let key_path = key.to_path_buf();
-    super::run_async(async move { run_serve_cimd(listen, &cert_path, &key_path).await })
+/// Returns an error if the fixture key or TLS configuration is invalid,
+/// binding `listen` fails, or the listener cannot accept a connection.
+pub async fn serve_cimd(listen: SocketAddr, cert: &Path, key: &Path) -> Result<(), String> {
+    let pkjwt_key =
+        Es256SigningKey::from_scalar([0x31_u8; 32]).map_err(|e| format!("init ES256 key: {e}"))?;
+    let server = CimdServer::bind(listen, cert, key, &pkjwt_key).await?;
+    println!("check-mcp-agents serve-cimd listening on https://{listen}/agent/client.json");
+    server.serve().await
 }
 
 /// Verifies that a server with CIMD disabled omits
@@ -1346,21 +1373,6 @@ pub fn verify(cfg: &McpVerifyConfig) -> Result<usize, String> {
     super::run_async(run_verify(owned))
 }
 
-async fn run_serve_cimd(
-    listen: SocketAddr,
-    cert_path: &Path,
-    key_path: &Path,
-) -> Result<(), String> {
-    let pkjwt_key =
-        Es256SigningKey::from_scalar([0x31_u8; 32]).map_err(|e| format!("init ES256 key: {e}"))?;
-    let routes = build_cimd_routes(listen, &pkjwt_key);
-    let (_hits, handle) = spawn_cimd_server(listen, cert_path, key_path, routes).await?;
-    println!("check-mcp-agents serve-cimd listening on https://{listen}/agent/client.json");
-    let _ = tokio::signal::ctrl_c().await;
-    handle.abort();
-    Ok(())
-}
-
 async fn run_verify_disabled(public_url: &str, ca_cert: &Path) -> Result<usize, String> {
     let client = H2Client::new(ca_cert)?;
     let mut report = Report::new();
@@ -1411,8 +1423,9 @@ async fn run_verify_ssrf(
     let mut report = Report::new();
     let pkjwt_key =
         Es256SigningKey::from_scalar([0x31_u8; 32]).map_err(|e| format!("init ES256 key: {e}"))?;
-    let routes = build_cimd_routes(cimd_listen, &pkjwt_key);
-    let (hits, cimd_handle) = spawn_cimd_server(cimd_listen, cert_path, key_path, routes).await?;
+    let server = CimdServer::bind(cimd_listen, cert_path, key_path, &pkjwt_key).await?;
+    let hits = Arc::clone(&server.hits);
+    let cimd_handle = tokio::spawn(server.serve());
 
     let loopback_client_id = format!("https://{cimd_listen}/public/client.json");
     let query = scan::form(&[
@@ -1467,9 +1480,8 @@ async fn run_verify(cfg: McpVerifyConfig) -> Result<usize, String> {
         Issuer::parse(&cfg.public_url).map_err(|e| format!("invalid public_url issuer: {e}"))?;
 
     // Spawn embedded CIMD metadata host and RFC 9728 Protected MCP Resource Server.
-    let cimd_routes = build_cimd_routes(cfg.cimd_listen, &pkjwt_key);
-    let (_cimd_hits, cimd_handle) =
-        spawn_cimd_server(cfg.cimd_listen, &cfg.cert_path, &cfg.key_path, cimd_routes).await?;
+    let cimd = CimdServer::bind(cfg.cimd_listen, &cfg.cert_path, &cfg.key_path, &pkjwt_key).await?;
+    let cimd_handle = tokio::spawn(cimd.serve());
     let mcp_rs_handle = spawn_mcp_rs_server(
         cfg.mcp_rs_listen,
         &cfg.cert_path,

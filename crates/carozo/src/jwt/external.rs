@@ -689,13 +689,14 @@ impl VerifiedIdJagAssertion {
     ///
     /// # Security invariant
     ///
-    /// Rejects forbidden header parameters, requires explicit `typ` equal to
-    /// `oauth-id-jag+jwt`, restricts `alg` to
-    /// `trusted_issuer.allowed_algorithms()`, verifies the signature over
-    /// exact raw octets, enforces exact `iss` match, enforces strict RFC 10070
-    /// single-string `aud == as_issuer`, enforces `exp`, `nbf`, mandatory
-    /// `iat`, and `max_token_age`, requires a bounded `jti`, `client_id`, and
-    /// `resource`, and enforces `trusted_issuer.matches_subject(sub)`.
+    /// Requires `typ` to be `oauth-id-jag+jwt` and checks the header, allowed
+    /// algorithm, signature, issuer, and subject against the trusted issuer.
+    /// The sole audience must equal `as_issuer`. Both a string and an array
+    /// containing that one string are valid.
+    ///
+    /// Checks the validity interval and maximum token age. Requires `iat`,
+    /// a bounded `jti`, a client identifier, and a resource URI. The caller
+    /// remains responsible for enforcing single use of the assertion.
     ///
     /// # Error Conditions
     ///

@@ -49,7 +49,7 @@ public_requests_per_minute = 600
 admin_requests_per_minute = 120
 ```
 
-The public limit covers protocol requests. Discovery, JWKS, health checks, and static assets are exempt. Include administrative requests, gRPC calls, and metrics scrapes when sizing the separate administrative limit. For an authenticated client's token quota, see `tokens_per_minute` in [Server Configuration](../reference/configuration.md).
+The public limit covers protocol requests. Discovery, JWKS, health checks, and static assets are exempt. Include administrative requests, gRPC calls, and metrics scrapes when sizing the separate administrative limit. For an authenticated client's token quota, see [`tokens_per_minute`](../reference/configuration.md#lifecycle-and-quotas).
 
 ## Apply and Check the Change
 

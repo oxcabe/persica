@@ -13,7 +13,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// Parses CLI arguments and serves the local CIMD metadata document.
+/// Serves the local metadata document until the xtask signal handler drops
+/// this future and releases the listener.
 ///
 /// # Errors
 ///
@@ -63,9 +64,5 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     let cert = cert.ok_or_else(|| "serve-cimd: missing required --cert <path>".to_owned())?;
     let key = key.ok_or_else(|| "serve-cimd: missing required --key <path>".to_owned())?;
 
-    tokio::task::spawn_blocking(move || {
-        persica_testkit::suites::mcp_agents::serve_cimd(listen, &cert, &key)
-    })
-    .await
-    .map_err(|err| format!("serve-cimd task failed: {err}"))?
+    persica_testkit::suites::mcp_agents::serve_cimd(listen, &cert, &key).await
 }

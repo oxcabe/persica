@@ -1,82 +1,45 @@
-# Sample MCP Protected Resource Server
+# Inspect a Protected MCP Tool
 
-In this walkthrough, you run a minimal Model Context Protocol (MCP) protected resource server against a local `persica` instance. The resource server publishes RFC 9728 Protected Resource Metadata, verifies `at+jwt` signatures against the Authorization Server JWKS endpoint, validates RFC 9396 `authorization_details`, enforces optional DPoP sender binding, and triggers RFC 9470 step-up challenges for high-risk tools. This sample requires only Python 3, `curl`, and `openssl`, with no third-party packages.
+The [sample server](server.py) exposes two HTTP actions. It checks access tokens and asks for stronger authentication before approving a simulated delete. Both actions return JSON. Neither action modifies data.
 
-## What the Sample Holds
+Use the [client walkthrough](../mcp-agent-client/README.md) to run the complete flow. The shorter check below needs only the tool server. It shows how a client discovers the issuer before it has a token.
 
-The following table lists each file in this directory and its purpose:
+## Inspect the Resource Metadata
 
-| File | Contents |
-| --- | --- |
-| `server.py` | TLS 1.3 protected resource server hosting RFC 9728 discovery metadata and two guarded MCP tool endpoints |
-| `README.md` | This walkthrough and endpoint reference |
-
-## What the Sample Is Not
-
-Review the following boundaries before reusing code from this directory:
-
-- This sample is not a production resource server. It targets local development and protocol verification.
-- This sample stores DPoP proof `jti` replay state in bounded in-memory storage and does not persist replay state across process restarts.
-- This sample does not terminate mutual TLS client authentication and rejects `cnf.x5t#S256` certificate-bound tokens.
-- This sample relies on `curl` and `openssl` subprocess calls rather than an embedded TLS and cryptographic library.
-
-## Exposed Endpoints
-
-The `server.py` script listens over TLS 1.3 on `https://127.0.0.1:9090` by default and exposes three endpoints:
-
-| Method and path | Security requirement | Failure behavior |
-| --- | --- | --- |
-| `GET /.well-known/oauth-protected-resource` | Public RFC 9728 metadata returning `resource`, `authorization_servers`, `scopes_supported`, `bearer_methods_supported`, and `authorization_details_types_supported` | Returns HTTP `200` with JSON metadata |
-| `POST /mcp/tools/read` | Verified `at+jwt` with `aud` matching `resource`, valid DPoP proof when `cnf.jkt` is present, and `authorization_details` granting `type: "mcp_tool"` with action `"read"` | Returns HTTP `401` with `WWW-Authenticate: Bearer` or `DPoP` on authentication failure, or HTTP `403` with `error="insufficient_scope"` when the `"read"` action is absent |
-| `POST /mcp/tools/delete` | All `read` verification rules plus `authorization_details` action `"delete"`, `acr: "urn:carozo:acr:2"`, and fresh `auth_time` within `max_age` seconds | Returns HTTP `403` with `error="insufficient_scope"` when the `"delete"` action is absent, or HTTP `401` with `error="insufficient_user_authentication", acr_values="urn:carozo:acr:2", max_age=60, resource_metadata="..."` when `acr` or `auth_time` is insufficient |
-
-## Step 1: Start the Authorization Server
-
-Run `persica` with the Resource Authorization Server configuration in [Sample MCP Agent Client](../mcp-agent-client/README.md) from the repository root:
+In a [development shell](../../CONTRIBUTING.md#development-environment) at the repository root, start the server. Keep it on loopback. All example credentials and keys are public.
 
 ```sh
-cargo run -p persica-server --bin persica --locked -- serve --config examples/mcp-agent-client/resource-as.example.toml
+python3 examples/mcp-resource-server/server.py
 ```
 
-The Authorization Server binds `127.0.0.1:8080` over TLS 1.3 and HTTP/2 and publishes signing keys at `https://127.0.0.1:8080/oauth2/jwks`.
-
-## Step 2: Start the MCP Resource Server
-
-Run the resource server from the repository root in a second terminal inside `nix develop`:
+Expect `mcp-resource-server listening on https://127.0.0.1:9090`. In another development shell, read the metadata and call a tool without a token.
 
 ```sh
-python3 examples/mcp-resource-server/server.py \
-    --listen 127.0.0.1:9090 \
-    --resource https://127.0.0.1:9090 \
-    --issuer https://127.0.0.1:8080 \
-    --ca-cert fixtures/tls/dev-certificate.pem \
-    --tls-cert fixtures/tls/dev-certificate.pem \
-    --tls-key fixtures/tls/dev-key.pem
+tool=https://127.0.0.1:9090
+ca=fixtures/tls/dev-certificate.pem
+curl -fsS --noproxy '*' --cacert "$ca" \
+  "$tool/.well-known/oauth-protected-resource" | jq .
+curl -i -sS --noproxy '*' --cacert "$ca" \
+  -X POST "$tool/mcp/tools/read"
 ```
 
-The server binds `https://127.0.0.1:9090` over TLS 1.3 using the development certificate fixture.
+The first response names `https://127.0.0.1:9090` as the resource and `https://127.0.0.1:8080` in `authorization_servers`. It lists `mcp_tool` as a supported authorization detail type. The second request returns `401`. The `WWW-Authenticate` header includes the resource metadata URL.
 
-## Step 3: Verify Protected Resource Metadata
+Use `Ctrl+C` to stop the server. If you continue with the client walkthrough while it runs, skip the second start of this server.
 
-Query the RFC 9728 metadata document and verify that an unauthenticated tool call returns the RFC 9728 `WWW-Authenticate` challenge:
+## Interpret Tool Responses
 
-```sh
-curl -fsS --cacert fixtures/tls/dev-certificate.pem \
-    https://127.0.0.1:9090/.well-known/oauth-protected-resource
-curl -i -sS --cacert fixtures/tls/dev-certificate.pem \
-    -X POST https://127.0.0.1:9090/mcp/tools/read
-```
+Both `POST /mcp/tools/read` and `POST /mcp/tools/delete` require a signed access token from the configured issuer. The audience must include this resource. The `authorization_details` array must grant the requested action under `type` set to `mcp_tool`. If a detail lists `locations`, it must include this resource.
 
-The metadata response lists `https://127.0.0.1:8080` under `authorization_servers` and `"mcp_tool"` under `authorization_details_types_supported`. The unauthenticated `POST` call returns HTTP `401` with `WWW-Authenticate: Bearer resource_metadata="https://127.0.0.1:9090/.well-known/oauth-protected-resource"`.
+- **`200`.** The action was authorized. The read response reports the subject, client, actor, and permissions. The delete response includes authentication strength, methods, and time.
+- **`401`.** Check the challenge. An absent, invalid, or expired token, or an invalid proof, requires a valid credential. For `insufficient_user_authentication`, [repeat authorization](../../docs/how-to/authorize-mcp-agents.md#answer-a-step-up-challenge) with the requested strength and freshness. Delete requires `urn:carozo:acr:2` and a sign-in within 60 seconds by default. Change the interval with `--max-age`.
+- **`403 insufficient_scope`.** The requested action is missing. A stronger sign-in alone cannot grant it.
+- **`503`.** Check that the issuer and public keys are reachable. `GET /healthz` reports the local process only.
 
-## What the Resource Server Verifies
+## Scope of the Example
 
-Each request to `/mcp/tools/read` and `/mcp/tools/delete` passes the following checks in order:
+The Python server uses HTTP/1.1 over TLS 1.3. It uses curl over HTTP/2 to fetch Persica's JWKS and OpenSSL to check ES256, ES384, or Ed25519 signatures. It checks the signed `at+jwt` type, issuer, audience, and times locally. A cached public key can remain in use for five minutes. The server does not [introspect tokens](../../docs/how-to/revoke-and-introspect-tokens.md).
 
-1. Parses the compact JWS with duplicate-key rejection, forbids header parameters `jwk`, `jku`, `x5u`, `x5c`, `crit`, and `b64`, and requires `typ: "at+jwt"`.
-2. Fetches and caches `/oauth2/jwks` from the configured Authorization Server over TLS 1.3 HTTP/2 and refreshes on an unknown `kid`.
-3. Verifies the `ES256`, `ES384`, or `Ed25519` signature cryptographically with `openssl`.
-4. Validates `iss`, `aud` equality with `resource`, `exp`, and `iat`.
-5. Rejects any `cnf` claim that is not a single-key `cnf.jkt` object, including `cnf.x5t#S256` mutual TLS bindings. When `cnf.jkt` is present, requires `Authorization: DPoP` and forbids `jku`, `x5u`, `x5c`, `crit`, and `b64` in the `DPoP` proof header. Verifies the proof signature, RFC 7638 thumbprint, `htm`, `htu`, `ath`, `iat`, and bounded in-memory `(jkt, jti)` replay protection.
-6. Confirms that `authorization_details` contains a `type: "mcp_tool"` object permitting the requested action for this `resource`, returning HTTP `403` with `insufficient_scope` otherwise.
-7. For `/mcp/tools/delete`, verifies that `acr` equals `"urn:carozo:acr:2"` and that `auth_time` is within `max_age` seconds, returning an RFC 9470 challenge with the active `Bearer` or `DPoP` scheme otherwise.
+For `cnf.jkt`, the server requires the DPoP authorization scheme and a fresh signed proof of the method, URL, and access token. Its bounded replay cache lives in one process. A restart loses this history. The sample rejects certificate-bound tokens.
+
+These endpoints demonstrate authorization decisions for tools. They provide no general MCP transport or tool registry. For a Rust resource server, see [Verify a DPoP Request at an API](../../docs/how-to/verify-dpop-requests.md).
