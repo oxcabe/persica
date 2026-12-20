@@ -1,91 +1,192 @@
-# Deploying with PostgreSQL Persistence
+# Run Two Replicas With PostgreSQL
 
-This guide shows how to configure `persica` to persist runtime state in PostgreSQL 18 instead of in-memory storage. Use this procedure when sessions, grants, lockout windows, MFA factors, client registrations, and audit logs must survive restarts or serve multiple stateless replicas.
+Start two Persica processes for one issuer. Make a change through one process and read it through the other. You can keep both running to [rotate the signing key](rotate-signing-keys.md) or [rehearse a restore](backup-and-restore.md).
 
-## Prerequisites and Transport Boundary
+Use a dedicated terminal at the repository root. Run `nix develop`, wait for the prompt, and stay in the same shell. You need free loopback ports `8080`, `8081`, `8443`, and `8444`. Stop any previous tutorial first. Stop at the first unexpected result.
 
-Before you configure PostgreSQL persistence, verify that the following prerequisites exist:
+## Create a Private Database
 
-- A running PostgreSQL 18 instance with client utilities (`createdb` and `psql`) available on `PATH`.
-- One dedicated empty database for this deployment `server.issuer`, because `persica` enforces one store per trust domain.
-- A valid `persica` configuration file based on [config/postgres.example.toml](../../config/postgres.example.toml).
-
-The server does not negotiate TLS inside its PostgreSQL driver (`sqlx` with `tls-none`) so the default build stays free of C and assembly. Both `persica serve` and `persica migrate` refuse non-loopback cleartext TCP connection URIs at startup unless `store.allow_insecure_tcp = true` is explicitly configured. Unix domain sockets and loopback TCP hosts (`127.0.0.0/8`, `::1`, and `localhost`) are always permitted. For remote managed PostgreSQL deployments, route database traffic through a pod-local mTLS sidecar (`pg-tls-sidecar`, as documented in [Deploying on Kubernetes at Cloud Scale](deploy-on-kubernetes.md)) or set `store.allow_insecure_tcp = true` only inside an encrypted service mesh.
-
-## Configuring the Store Table
-
-Adding a `[store]` table to your TOML configuration moves all runtime state, client and principal registrations, MFA factors, signing-key metadata, and audit records from memory to PostgreSQL. Review [config/postgres.example.toml](../../config/postgres.example.toml) for a working development example.
-
-Supply the PostgreSQL connection URI through one of two mutually exclusive fields in `[store]`:
-
-- **`store.url_env`:** Specify an ASCII environment variable name (up to 128 bytes of letters, digits, and underscores, starting with a letter or underscore) that holds the PostgreSQL connection URI.
-- **`store.url_file`:** Specify a path to a file that holds the PostgreSQL connection URI with owner-only permissions (`0600` or `0400`).
-
-Startup refuses inline connection strings in TOML files so that database credentials never enter configuration files. Shared permissions such as `0644` on `store.url_file` are refused with no waiver; run `chmod 600 <path>` to fix a shared mode. At runtime, `persica` zeroizes the loaded URI buffer after building connect options and disables SQL statement logging on every pooled connection.
-
-You can tune optional `[store]` pool, timeout, and transport-guard fields (`max_connections`, `acquire_timeout_seconds`, `idle_timeout_seconds`, `statement_timeout_seconds`, and `allow_insecure_tcp`). Consult [Configuration Reference](../reference/configuration.md) for default values, permitted ranges, and startup refusals.
-
-## Migrating an Empty Database
-
-The `persica serve` command never executes schema DDL. Create an empty database and apply embedded migrations explicitly before starting the server.
-
-1. Create an empty database and export the connection URI (or write that URI to your mode-`0600` `store.url_file`):
+Build the binary and start PostgreSQL 18 in a fresh directory. This exercise uses [local trust authentication](https://www.postgresql.org/docs/18/auth-trust.html). Anyone who can reach the socket can connect as any role. Keep the directory private and TCP disabled.
 
 ```sh
-createdb persica
-export PERSICA_DATABASE_URL="postgres://persica:password@127.0.0.1:5432/persica"
+set -o pipefail
+cargo build --locked -p persica-server
+persica="$PWD/target/debug/persica"
+unset PGDATA PGSERVICE PGHOSTADDR PGHOST PGPORT PGUSER PGDATABASE PGOPTIONS
+umask 077
+lab=$(mktemp -d /tmp/persica.XXXXXXXX)
+socket="$lab/socket"
+mkdir -m 700 "$socket"
+initdb -D "$lab/pg" --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject
+pg_ctl -D "$lab/pg" -o "-k $socket -h ''" -l "$lab/pg.log" -w start
 ```
 
-2. Run the embedded migrations from the repository root:
+Expect `server started`. Create a database owner for migrations and a separate login for serving requests.
 
 ```sh
-cargo run -p persica-server --locked -- migrate --config config/postgres.example.toml
+psql -X -h "$socket" -v ON_ERROR_STOP=1 -d postgres \
+  -c 'CREATE ROLE persica_migrator LOGIN' \
+  -c 'CREATE ROLE persica_app LOGIN'
+createdb -h "$socket" -O persica_migrator persica
 ```
 
-This command applies all embedded schema migrations, binds the single-row `instance` table to `server.issuer`, prints one structured JSON `"migrated"` record reporting the current `schema_version`, and exits with status `0`.
+For a remote database, use a [local TLS proxy](deploy-on-kubernetes.md#configure-connections-and-trust). Persica's database driver has no TLS support. Setting `store.allow_insecure_tcp` disables a connection check and adds no encryption.
 
-The embedded schema stores runtime authorization state, refresh-token families, signing-key metadata, dynamic client and principal registrations, MFA factors, Pushed Authorization Requests, single-use replay entries, encrypted ACME accounts, certificates, and validation challenges, and append-only audit events. For feature configuration and recovery, see [Configuring WebAuthn Passkeys and TOTP Multi-Factor Authentication](configure-passkeys-and-totp.md), [Configuring Service Accounts, Pushed Authorization Requests, and DPoP](configure-services-par-and-dpop.md), and [Managing Signing Keys, Automatic HTTPS, and Credentials](manage-keys-and-tls.md).
+## Create the Issuer Once
 
-The migrator checks that recorded migrations form a successful prefix of the embedded history with matching checksums and a matching issuer and version. It commits pending migrations and the issuer binding together. A failed migration rolls back the transaction.
-
-Running `persica migrate` again against an already migrated database for the same issuer is idempotent and logs `"newly_applied":0`. If the database is bound to a different `server.issuer`, then both `migrate` and `serve` exit with status `1` without modifying the schema. Starting `serve` against an unmigrated database also exits with status `1` and directs you to run `persica migrate`.
-
-## Starting the Server and Verifying Readiness
-
-Use the same issuer, policy, and private signing files on each replica. The server role needs `SELECT` on `instance`, `UPDATE` on its `key_revision`, `client_revision`, and `max_signing_lifetime_ms` columns, and `SELECT`, `INSERT`, and `UPDATE` on `signing_key`. Keep schema ownership with the migration role. Stop older binaries before changing schema versions.
-
-After migration succeeds, start `persica` with the same configuration file and connection source:
+Generate fresh signing material, an administrative credential, and a configuration file. The command saves the one-time token in the private directory. Use it only with this deployment.
 
 ```sh
-cargo run -p persica-server --locked -- serve --config config/postgres.example.toml
+issuer=https://localhost:8080
+config="$lab/issuer/persica.toml"
+ca="$lab/issuer/tls/ca-cert.pem"
+"$persica" init --dir "$lab/issuer" --listen 127.0.0.1:8080 \
+  --issuer "$issuer" --store postgres --tls internal |
+  jq -er '.admin.token | select(type == "string" and length > 0)' > "$lab/admin.token"
 ```
 
-1. Confirm that the JSON `"listening"` record reports `"store":"postgres"`.
-2. Probe `/readyz` on each replica to check signing readiness and database access.
+Check that `test -s "$lab/admin.token"` succeeds. The server creates the certificate authority (CA) file on first startup.
+
+For this **disposable issuer only**, set a 60-second lifetime for access, ID, and refresh tokens. This lets you observe signing key retirement in a minute. Shortening a policy later cannot reduce an existing retention window.
 
 ```sh
-curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
-  https://127.0.0.1:8080/readyz
+sed -E 's/^(access|id|refresh)_token_lifetime_seconds = .*/\1_token_lifetime_seconds = 60/' \
+  "$config" > "$lab/short.toml" &&
+  mv "$lab/short.toml" "$config"
 ```
 
-A ready replica can read the current publication from the writable primary and has matching files for the active and staged keys. The probe returns HTTP `200` in this case.
+Add one initial client to the generated file so you can test which registration survives a restart. The callback address is an example. This exercise sends no requests to it.
 
-```json
-{"status":"ready","checks":{"signing":"ok","store":"ok"}}
+```sh
+cat >> "$config" <<'TOML'
+
+[[clients]]
+identifier = "catalog"
+client_type = "web"
+redirect_uris = ["https://catalog.example.test/callback"]
+scopes = ["openid"]
+audience = ["https://api.example.test"]
+TOML
 ```
 
-If PostgreSQL enters recovery, reports a read-only transaction, becomes unreachable, or exceeds the timeout, `/readyz` returns HTTP `503` with `{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`. The `/healthz` route remains `200` so that orchestrators stop routing traffic without restarting a healthy process during a database outage.
+## Migrate the Empty Database
 
-If `checks.signing` reports `unavailable`, restore the matching local key files and repeat the probe. See [Rotating Signing Keys](rotate-signing-keys.md) for staging and promotion across replicas.
+Use the owner login just for this command. `persica serve` requires an existing schema.
 
-## Ephemeral Row Pruning Behavior
+```sh
+PERSICA_DATABASE_URL="postgres:///persica?host=$socket&user=persica_migrator" \
+  "$persica" migrate --config "$config"
+```
 
-While running in PostgreSQL mode, `persica` runs one background pruning task every 60 seconds. Each pass deletes expired rows from `parked_request`, `par_request`, `session`, `attempt_window`, `auth_challenge`, `replay_jti`, `acme_challenge`, and expired access-token records in `grant_token`.
+Check the `migrated` record for `https://localhost:8080` and `schema_version` `13`. Repeating the command for this issuer reports `"newly_applied":0`. If the issuer or migration history differs, stop and check the database and configuration. Leave the migration records intact.
 
-Pruning removes noninteractive grants with no remaining tokens. It preserves authorization code grants and `grant_code` records for replay detection across restarts. On `SIGINT` or `SIGTERM`, the server stops accepting connections, drains in-flight requests within 5 seconds, stops the pruning task, and closes the database pool cleanly.
+## Grant Runtime Access
 
-## Reversing a PostgreSQL Store Change
+Run [grant-runtime.sql](../../deploy/postgres/grant-runtime.sql) as the migration owner after migration and after restoring a dump without privileges. The script assumes that Persica owns the entire `public` schema in a dedicated database and that the runtime login has no inherited privileges. It grants access to tables and sequences, then limits writes to the issuer, migration, signing, and audit records in the same transaction.
 
-To revert from PostgreSQL to in-memory storage, restore your previous configuration file that omits `[store]` and restart `persica`. Confirm that the startup log reports `"store":"memory"` and that `/readyz` returns `{"status":"ready","checks":{"signing":"ok"}}`.
+```sh
+psql -h "$socket" -U persica_migrator -X -v ON_ERROR_STOP=1 \
+  -v runtime_role=persica_app -d persica -f deploy/postgres/grant-runtime.sql
+```
 
-Switching back to in-memory storage rebuilds the configured registrations. Existing sessions, parked requests, and unredeemed codes stored in PostgreSQL do not carry over. To stay on PostgreSQL and recover prior database state, follow [Backing Up and Restoring PostgreSQL State](backup-and-restore.md).
+Expect `COMMIT`. For a managed database, use the owner's connection settings in place of `-h "$socket"` and substitute your database and runtime role. Keep `ON_ERROR_STOP=1`. Run the server as the runtime login.
+
+## Start the First Replica
+
+Use the same writable primary for both processes.
+
+```sh
+export PERSICA_DATABASE_URL="postgres:///persica?host=$socket&user=persica_app"
+"$persica" serve --config "$config" > "$lab/first.log" 2>&1 &
+first_pid=$!
+```
+
+Wait for the `listening` entry in `"$lab/first.log"`. Check that the store is `postgres`. If the process exits, [diagnose the startup error](../reference/failure-analysis.md) before continuing.
+
+Define two functions for this shell. The public check connects to a specific port while keeping the issuer hostname for TLS. The administrative check reads the token from disk with [curl 8.3 or later](https://curl.se/docs/manpage.html#--variable).
+
+```sh
+persica_public() {
+  curl -fsS --noproxy '*' --http2 --cacert "$ca" \
+    --connect-to "localhost:8080:127.0.0.1:$1" "$issuer/$2"
+}
+
+persica_admin() {
+  local url="https://localhost:$1/admin/v1/$2"
+  shift 2
+  curl -fsS --noproxy '*' --http2 --cacert "$ca" \
+    --variable "token@$lab/admin.token" \
+    --expand-header 'Authorization: Bearer {{token:trim}}' "$url" "$@"
+}
+```
+
+Check readiness and read the initial registration.
+
+```sh
+persica_public 8080 readyz | jq .
+persica_admin 8443 clients/catalog | jq '{identifier, scopes}'
+```
+
+Expect `"status":"ready"` with `signing` and `store` both `ok`. The client `catalog` has only `openid` in its scopes.
+
+## Add a Second Replica
+
+Change only the listener ports. Both processes on this host share the same private directory. On separate hosts, provision the [required files](../reference/state-and-reloads.md) on every replica.
+
+```sh
+second="$lab/issuer/second.toml"
+sed -e 's/^listen = "127.0.0.1:8080"/listen = "127.0.0.1:8081"/' \
+    -e 's/^listen = "127.0.0.1:8443"/listen = "127.0.0.1:8444"/' \
+  "$config" > "$second"
+"$persica" serve --config "$second" > "$lab/second.log" 2>&1 &
+second_pid=$!
+```
+
+Wait for `listening` in `"$lab/second.log"`. Check both replicas directly.
+
+```sh
+for port in 8080 8081; do
+  persica_public "$port" readyz | jq .
+  persica_public "$port" .well-known/openid-configuration | jq .issuer
+  persica_public "$port" oauth2/jwks | jq '[.keys[].kid]'
+done
+```
+
+Both must be ready and agree on `https://localhost:8080` and the signing key ID. If either fails, check [readiness](../reference/failure-analysis.md) before routing requests.
+
+## Verify a Shared Registration
+
+Add `profile` through the first administrative listener. Read the updated client from the second. A `PUT` replaces the client, so send all the fields you intend to keep.
+
+```sh
+persica_admin 8443 clients/catalog -X PUT --json '{
+  "client_type": "web",
+  "redirect_uris": ["https://catalog.example.test/callback"],
+  "scopes": ["openid", "profile"],
+  "audience": ["https://api.example.test"]
+}' | jq .scopes
+persica_admin 8444 clients/catalog | jq .scopes
+```
+
+Both responses must include `openid` and `profile`. The original TOML still lists only `openid`. PostgreSQL keeps the updated registration when either process restarts.
+
+Continue in this shell to [rotate signing keys](rotate-signing-keys.md) or [back up and restore this database](backup-and-restore.md). Otherwise, stop here.
+
+## Stop the Local Deployment
+
+If both original processes are still running, stop them before stopping the database.
+
+```sh
+kill -TERM "$first_pid" "$second_pid"
+wait "$first_pid"
+wait "$second_pid"
+```
+
+After both have exited, stop the private cluster and print its directory.
+
+```sh
+pg_ctl -D "$lab/pg" -m fast -w stop
+printf '%s\n' "$lab"
+```
+
+Check that the path identifies this exercise. Delete that directory when you no longer need its test data, keys, or backups. Exit the shell to discard the environment settings.

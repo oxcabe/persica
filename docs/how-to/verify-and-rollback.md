@@ -1,12 +1,10 @@
-# Verifying Builds, Running Gates, and Rolling Back
+# Verify a Persica Build
 
-This guide shows how to enter the reproducible development environment, run per-change quality gates and runtime verification suites with `cargo xtask` and Nix, audit release dependencies, upgrade the internal TLS 1.3 provider, stop the server cleanly, and roll back changes. Run these checks from the repository root before merging changes or deploying an updated `persica` binary.
+Use this guide to select and run checks from a source checkout. If you need to stop a running server or recover an earlier deployment, [roll back a deployment](roll-back-a-deployment.md).
 
 ## Entering the Development Environment
 
-You can work either inside the pinned Nix flake environment defined in [flake.nix](../../flake.nix) or with a bare host toolchain matching [rust-toolchain.toml](../../rust-toolchain.toml).
-
-1. Run the following command to enter the default development shell. The flake supplies the pinned compiler, build tools, PostgreSQL 18, OpenSSL, Prometheus, the OpenTelemetry Collector, gRPC tools, Node.js, and kubectl.
+From the repository root, enter the [development shell](../../flake.nix). It supplies the pinned compiler, build tools, PostgreSQL 18, OpenSSL, Prometheus, the OpenTelemetry Collector, gRPC tools, Node.js, and kubectl.
 
 ```sh
 nix develop
@@ -14,13 +12,13 @@ nix develop
 
 Verify that `command -v cargo` resolves under `libexec/mbx`, and run `mbx doctor` to check local build cache health.
 
-2. Enter the IDE development shell when your editor requires `rust-src`, `rust-analyzer`, and `RUST_SRC_PATH`:
+If your editor needs `rust-src`, `rust-analyzer`, and `RUST_SRC_PATH`, use the IDE shell.
 
 ```sh
 nix develop .#ide
 ```
 
-3. Optionally enable automatic shell loading with `direnv` by creating an untracked `.envrc` file in the repository root and running `direnv allow`. Never commit `.envrc` to Git:
+To load the shell automatically with `direnv`, add the following lines to an untracked `.envrc` at the repository root. Review the file, then run `direnv allow`.
 
 ```sh
 watch_file rust-toolchain.toml
@@ -177,14 +175,8 @@ By default, `nix run .#sweep` runs `cargo sweep --time 7` to remove artifacts un
 
 ## Stopping the Server Cleanly
 
-Send `SIGINT` with `Ctrl+C` in an interactive terminal, or send `SIGTERM` with `kill` from a service manager or container runtime. The server stops accepting new connections, drains in-flight requests within a 5-second deadline, and disconnects any peer still open at that deadline. When `[store]` is enabled, the process stops the PostgreSQL pruning task, closes the database pool, prints a `"stopped"` JSON record, and exits with status `0`.
+[Drain and stop a replica](roll-back-a-deployment.md#contain-the-change) before replacing the process.
 
 ## Reversing Configuration and Binary Changes
 
-Match the rollback to the state that changed.
-
-- **Process configuration**. Restore the previous TOML file and restart each replica. In memory mode, the server rebuilds its initial registrations from that file.
-- **PostgreSQL registrations**. Startup inserts missing clients, principals, and trusted issuers. It preserves existing rows. Restore the desired state through the [administrative API](operate-admin-api-and-metrics.md) or [declarative reconciliation](../reference/configuration.md#declarative-reconciliation). Remove obsolete seed entries from every replica before deleting their stored registrations.
-- **Binary changes**. Redeploy a previous binary only if it accepts the current migration history and configuration. If it requires an older schema, [restore the matching pre-upgrade backup](backup-and-restore.md) into a separate database. Never edit the migration ledger to force a downgrade.
-
-Check `/readyz` and verify the affected flow before returning a replica to service.
+[Choose the recovery steps](roll-back-a-deployment.md#reverse-the-affected-change) for the settings, stored registrations, keys, or binary that changed.
