@@ -49,11 +49,10 @@ pub use migrate::{EXPECTED_SCHEMA_VERSION, MigrationReport, migrator};
 /// The correction printed when a database URL file grants shared permissions.
 const MODE_CORRECTION: &str = "run chmod 600 on the file";
 
-/// Maximum duration for a live `/readyz` store connectivity probe.
+/// Maximum duration for a live `/readyz` store probe.
 pub const READINESS_PING_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Coalescing window for [`PostgresStore::ping`] so concurrent readiness probes
-/// share one `SELECT 1` round-trip.
+/// Interval during which readiness probes share the last [`PostgresStore::ping`] result.
 const READINESS_PING_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// Interval between supervised ephemeral-row pruning passes in PostgreSQL mode.
@@ -230,20 +229,19 @@ impl PostgresStore {
         &self.pool
     }
 
-    /// Probes PostgreSQL reachability within [`READINESS_PING_TIMEOUT`],
-    /// coalescing concurrent probes behind a 500 ms singleflight cache.
+    /// Checks that PostgreSQL accepts a read-write transaction within
+    /// [`READINESS_PING_TIMEOUT`]. Concurrent probes share the result for 500 ms.
     ///
     /// # Security Invariant
     ///
-    /// The probe runs a constant `SELECT 1` statement under a bounded deadline
-    /// and never leaks connection strings or database errors to callers.
-    /// Coalescing ensures concurrent readiness probes cannot exhaust the
-    /// database connection pool.
+    /// The probe checks the transaction mode and recovery state without writing
+    /// data. It uses at most one pooled connection and never exposes connection
+    /// strings or database errors to callers.
     ///
     /// # Error Conditions
     ///
-    /// Returns [`Unavailable`] with capability name `store` when the query
-    /// fails or exceeds [`READINESS_PING_TIMEOUT`].
+    /// Returns [`Unavailable`] with capability name `store` when PostgreSQL is
+    /// in recovery, the transaction is read-only, or the query fails or times out.
     pub async fn ping(&self) -> Result<(), Unavailable> {
         let mut guard = self.ping_cache.state.lock().await;
         if let Some(cached) = *guard
@@ -256,10 +254,13 @@ impl PostgresStore {
             };
         }
 
-        let check = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.pool);
+        let check = sqlx::query_scalar::<_, bool>(
+            "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean",
+        )
+        .fetch_one(&self.pool);
         let ok = matches!(
             tokio::time::timeout(READINESS_PING_TIMEOUT, check).await,
-            Ok(Ok(_))
+            Ok(Ok(true))
         );
         *guard = Some(CachedPing {
             checked_at: Instant::now(),

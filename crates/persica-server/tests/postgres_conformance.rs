@@ -14,6 +14,8 @@
 //! cargo test -p persica-server --test postgres_conformance --locked -- --ignored --test-threads=1
 //! ```
 
+mod support;
+
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,6 +51,11 @@ const DATABASE_ENV: &str = "PERSICA_TEST_DATABASE_URL";
 
 /// Builds a [`Config`] pointing `[store]` at [`DATABASE_ENV`] with `issuer`.
 fn postgres_config(issuer: &str) -> Config {
+    postgres_config_with_source(issuer, &format!("url_env = \"{DATABASE_ENV}\""))
+}
+
+/// Configures a connection source without changing the environment of other tests.
+fn postgres_config_with_source(issuer: &str, source: &str) -> Config {
     let doc = format!(
         r#"
 [server]
@@ -62,7 +69,7 @@ authorization_code_lifetime_seconds = 60
 id_token_lifetime_seconds = 300
 
 [store]
-url_env = "{DATABASE_ENV}"
+{source}
 max_connections = 16
 acquire_timeout_seconds = 5
 idle_timeout_seconds = 300
@@ -172,6 +179,41 @@ fn embedded_migrations_include_0007_through_0012() {
             && sql_11.contains("'id_jag'"),
         "migration 0011 must define RAR columns, scope-or-RAR checks, and id_jag grant"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL instance in PERSICA_TEST_DATABASE_URL"]
+async fn readiness_rejects_read_only_transactions_and_recovers_on_writable_reconnect() {
+    require_database_env();
+    let issuer = "https://127.0.0.1:8080";
+    let config = postgres_config(issuer);
+    let writable = config.store().unwrap();
+    PostgresStore::migrate(writable, config.issuer())
+        .await
+        .unwrap();
+
+    // Restrict only this pool. Other tests share the same database and role.
+    let url = carozo::Secret::new(env::var(DATABASE_ENV).unwrap());
+    let base = url.expose().trim();
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let read_only = carozo::Secret::new(format!(
+        "{base}{separator}options[default_transaction_read_only]=on"
+    ));
+    let dir = support::TempDir::new("postgres-read-only");
+    let path = dir.write("store.url", read_only.expose(), 0o600);
+    let restricted =
+        postgres_config_with_source(issuer, &format!("url_file = \"{}\"", path.display()));
+    let store = PostgresStore::connect(restricted.store().unwrap(), config.issuer())
+        .await
+        .expect("read-only connections can verify the schema and issuer");
+    assert_eq!(store.ping().await.unwrap_err().capability, "store");
+    store.close().await;
+
+    let store = PostgresStore::connect(writable, config.issuer())
+        .await
+        .unwrap();
+    store.ping().await.expect("writable connection is ready");
+    store.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
