@@ -1,142 +1,188 @@
-# Workspace Dependency Budget and Policy Reference
+# Workspace Dependencies and Rust Versions
 
-This reference specifies the pinned Rust toolchain, workspace crate publishability policy, direct dependency budget, optional feature crates, development dependencies, transport security provider policy, rejected dependency candidates, core allowlist gate, and release audit rules for Persica. Contributors and reviewers use this document to evaluate every supply-chain change against the pure-Rust constraint and the core purity boundary. Adding a direct crate requires a verified version, a minimum supported Rust version check, and an entry in this document.
+Review a dependency change against the [direct dependencies](#default-dependency-budget), [excluded crates](#rejected-dependency-candidates), and [dependency gate](#core-dependency-allowlist-gate). A package in [Cargo.lock](../../Cargo.lock) can belong to a test tool or another target. Its presence alone does not authorize direct use.
+
+Find a package by the component that uses it.
+
+- [Protocol core](#protocol-core) and [cryptographic primitives](#cryptographic-primitives)
+- [TLS provider](#tls-provider) and [server adapters](#server-adapters)
+- [Development and verification](#development-dependency-set)
 
 ## Toolchain and Minimum Supported Rust Version
 
-The workspace uses Rust Edition 2024 with a minimum supported Rust version (MSRV) floor of `1.94`, set by `sqlx 0.9.1`, which requires Rust `1.94.0`. The pinned development compiler in [rust-toolchain.toml](../../rust-toolchain.toml) is `1.94.1` with the `minimal` profile and the `rustfmt` and `clippy` components.
+The [workspace manifest](../../Cargo.toml) sets Rust Edition 2024 and a minimum supported Rust version (MSRV) of `1.94`. The PostgreSQL driver `sqlx` requires `1.94.0`. The [toolchain file](../../rust-toolchain.toml) pins `1.94.1` with `rustfmt` and `clippy`. Use the [Nix development shell](../../CONTRIBUTING.md#development-environment). Changing the Rust version floor requires an [architecture decision](../adr/README.md#when-a-record-is-required).
 
-The Nix flake in [flake.nix](../../flake.nix) pins `nixpkgs`, `oxalica/rust-overlay`, `ipetkov/crane`, and `jdx/mr-boxington`. It reads [rust-toolchain.toml](../../rust-toolchain.toml) for `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux`. [Cargo.lock](../../Cargo.lock) records the resolved crate versions.
+The tables give the **resolved version** and the **upstream MSRV** of each direct dependency. Check both when you add or update a crate. `cargo metadata --locked --format-version 1` reports `version`, `rust_version`, and `manifest_path` for each package. Use the resolved package ID to distinguish releases that share a name.
 
 ## Workspace Crate Publishability Policy
 
-The Cargo workspace divides its six crates into two publishable libraries and four unpublished internal crates, enforced by Check 7 of `cargo xtask gate-deps` and verified offline by `cargo xtask package`:
+All six packages inherit version `0.1.0` and MSRV `1.94`. Four also serve as direct path dependencies.
 
-- **Publishable crates.io libraries (`carozo` and `carozo-crypto`):** Declare complete crates.io package metadata (`description`, `readme`, `license = "Apache-2.0"`, `repository`, `homepage`, `keywords`, and `categories`), omit `publish = false`, and pin versioned inter-crate dependencies (`carozo` depends on `carozo-crypto` with both `path` and `version`).
-- **Unpublished workspace crates (`persica-tls`, `persica-server`, `persica-testkit`, and `xtask`):** Set `publish = false` so application binaries, internal TLS adapters, verification suites, and automation runners stay out of the public crate registry while sharing the same pinned lockfile.
+| Path dependency | Direct consumers |
+| --- | --- |
+| [`carozo`](../../crates/carozo/Cargo.toml) | `persica-server`, `persica-testkit`, `xtask` |
+| [`carozo-crypto`](../../crates/carozo-crypto/Cargo.toml) | `carozo`, `persica-server`, `persica-testkit`, `xtask` |
+| [`persica-tls`](../../crates/persica-tls/Cargo.toml) | `persica-server`, `persica-testkit` |
+| [`persica-testkit`](../../crates/persica-testkit/Cargo.toml) | `xtask` and the tests in `persica-server` |
+
+Only `carozo` and `carozo-crypto` can publish to crates.io. They provide a description, README, Apache-2.0 license, repository, homepage, keywords, and categories. For these libraries, normal and build dependencies that use a path must also specify a version. The `carozo` dependency on `carozo-crypto` shows both fields.
+
+The [server](../../crates/persica-server/Cargo.toml), TLS provider, test kit, and [`xtask`](../../crates/xtask/Cargo.toml) set `publish = false`. Check 7 of `cargo xtask gate-deps` enforces the publication boundary. `cargo xtask package` packages both libraries offline.
 
 ## Default Dependency Budget
 
-This table records the approved release dependency budget across the workspace crates. A row marked `Active` is declared in a workspace crate manifest today. A row marked `Budget` is pre-approved for planned capabilities and is not yet declared in a package `[dependencies]` table, even if it already appears transitively in `Cargo.lock`.
+Each registry package in this section appears under the first component that declares it as a normal dependency. The [workspace manifest](../../Cargo.toml) sets common features. Member manifests record additional features and the [verification dependencies](#development-dependency-set).
 
-| Crate | Version | Status | Owner | Purpose and configuration |
-| --- | --- | --- | --- | --- |
-| `serde` | `1.0.230` | Active | `carozo`, `persica-server`, `xtask` | Serialization derives for wire and administrative JSON types. The workspace enables `derive`. MSRV `1.71`. |
-| `serde_json` | `1.0.157` | Active | `carozo`, `persica-server`, `persica-testkit`, `xtask` | JOSE payload, JWK, audit record, and administrative JSON encoding and parsing (`default-features = false`, `std`). The `preserve_order` feature is forbidden so JSON key order never affects decisions. |
-| `base64` | `0.23.1` | Active | `carozo`, `carozo-crypto`, `persica-server`, `persica-testkit`, `xtask` | Unpadded base64url encoding and strict decoding for JOSE segments, PKCE challenges, JWK coordinates, identifiers, ACME JWS payloads, and offline key provisioning. |
-| `jiff` | `1.0.1` | Active | `carozo` | Timestamp arithmetic and RFC 3339 parsing (`default-features = false`, `std`, omitting the bundled IANA time zone database). Cross-target evaluation records three target-gated `jiff` helper crates (`jiff-static`, `portable-atomic`, and `portable-atomic-util`) in [crates/xtask/core-deps.allow](../../crates/xtask/core-deps.allow) per [ADR 0001](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md). |
-| `thiserror` | `2.0.21` | Active | `carozo`, `carozo-crypto` | `Display` and `Error` derives for `Fault` and pure domain errors. Shares `syn` and `quote` with `serde`. |
-| `zeroize` | `1.9.2` | Active | `carozo`, `carozo-crypto`, `persica-tls`, `persica-server` | Erases `Secret`, private-key, and ephemeral key-exchange buffers on drop. |
-| `subtle` | `2.6.1` | Active | `carozo`, `carozo-crypto`, `persica-server` | Constant-time equality for PKCE challenge verification, key consistency checks, and secret or MAC comparisons. |
-| `sha1` | `0.11.0` | Active | `carozo-crypto` | Pure-Rust SHA-1 (`default-features = false`) exclusively for RFC 6238 HMAC-SHA1 TOTP verification; never used for signatures or password and token hashing. |
-| `sha2` | `0.11.1` | Active | `carozo-crypto`, `persica-tls`, `persica-server`, `persica-testkit` | SHA-256, SHA-384, and SHA-512 digests for JWK thumbprints, PKCE `S256` challenges, `at_hash` claims (`ES256`, `ES384`, and `Ed25519`), HMAC-SHA256 TOTP, TLS 1.3 transcripts and WebPKI verification, hashes at rest, and `Hkdf::<Sha256>` subkey derivation for PostgreSQL ACME private key encryption. |
-| `shake` | `0.1.0` | Active | `carozo-crypto` | Pure-Rust SHAKE256 extendable-output digest (`default-features = false`, MSRV `1.85`, `MIT OR Apache-2.0`) for OpenID Connect `at_hash` derivation on RFC 9964 `ML-DSA` ID tokens and internal `ML-DSA` hashing. |
-| `hmac` | `0.13.0` | Active | `carozo-crypto`, `persica-tls` | Pure-Rust HMAC-SHA1, HMAC-SHA256, and HMAC-SHA384 for RFC 6238 TOTP verification, stateless `DPoP-Nonce` authentication (`carozo_crypto::hmac_sha256`), and TLS 1.3 HKDF (`zeroize` enabled). |
-| `aes-gcm` | `0.11.1` | Active | `persica-tls`, `persica-server` | Pure-Rust `AES-128-GCM` and `AES-256-GCM` authenticated encryption (`default-features = false`, features `aes`, `alloc`, `zeroize`) for TLS 1.3 record protection and application-layer encryption of PostgreSQL ACME private keys at rest. |
-| `chacha20poly1305` | `0.11.0` | Active | `persica-tls` | Pure-Rust `ChaCha20-Poly1305` authenticated encryption (`default-features = false`, features `alloc`, `zeroize`, MSRV `1.85`, `Apache-2.0 OR MIT`) for the TLS 1.3 `TLS13_CHACHA20_POLY1305_SHA256` cipher suite. |
-| `hkdf` | `0.13.0` | Active | `persica-server` | Pure-Rust `HKDF-SHA256` key derivation (`default-features = false`) deriving table-scoped subkeys for PostgreSQL ACME private key encryption from `tls.storage_key_file`. |
-| `p256` | `0.14.0` | Active | `carozo-crypto`, `persica-tls`, `persica-server`, `persica-testkit` | Pure-Rust `ES256` signing and verification (`default-features = false`, features `ecdsa`, `pem`, `alloc`), TLS 1.3 `secp256r1` ECDHE (`ecdh` in `persica-tls`), embedded internal PKI leaf and CA signing, and ACME account and leaf keys. |
-| `p384` | `0.14.0` | Active | `carozo-crypto`, `persica-tls`, `persica-server`, `persica-testkit` | Pure-Rust `ES384` signing and verification (`default-features = false`, features `ecdsa`, `pem`, `alloc`), TLS 1.3 `secp384r1` and `SecP384r1MLKEM1024` ECDHE key exchange (`ecdh` in `persica-tls`), and `P-384` certificate minting (MSRV `1.85`, `Apache-2.0 OR MIT`). |
-| `ed25519-dalek` | `3.0.0` | Active | `carozo-crypto`, `persica-tls`, `persica-testkit` | Ed25519 signing and strict verification (`default-features = false`, features `fast`, `zeroize`, `pem`, `pkcs8`) for JOSE tokens and TLS 1.3 handshakes, resolving `curve25519-dalek 5.1.0` with zero entropy or C crates. |
-| `rsa` | `0.10.0` | Active | `carozo-crypto`, `persica-tls`, `persica-testkit` | Pure-Rust verify-only RSA (`default-features = false`, features `encoding`, `pkcs1v15`, MSRV `1.87`, `MIT OR Apache-2.0`) for outbound WebPKI certificate chain and TLS 1.3 verification in `persica-tls`, and isolated verify-only external `RS256` and `PS256` verification in `carozo-crypto` (`2048`-bit to `4096`-bit modulus, odd `e >= 65537`, zero signing or entropy exposure per [ADR 0007](../adr/0007-enforce-witness-typed-jwt-verification-refresh-rotation-and-isolated-external-rsa.md)). Adds `crypto-primes`, `pkcs1`, and `rsa` to [crates/xtask/core-deps.allow](../../crates/xtask/core-deps.allow). |
-| `ml-dsa` | `0.1.2` | Active | `carozo-crypto` | Pure-Rust FIPS 204 and RFC 9964 `ML-DSA-44`, `ML-DSA-65`, and `ML-DSA-87` pure deterministic and caller-supplied hedged signing, lazy verification, and PKCS#8 encoding (`default-features = false`, features `alloc`, `pkcs8`, `zeroize`, MSRV `1.87`, `Apache-2.0 OR MIT`), reaching zero entropy crates. |
-| `ml-kem` | `0.3.4` | Active | `persica-tls` | Pure-Rust FIPS 203 `ML-KEM-768` and `ML-KEM-1024` encapsulation and decapsulation (`default-features = false`, features `alloc`, `zeroize`, `hazmat`, MSRV `1.87`, `Apache-2.0 OR MIT`) for RFC 10024 hybrid TLS 1.3 key exchange (`X25519MLKEM768` and `SecP384r1MLKEM1024`). |
-| `x25519-dalek` | `3.0.0` | Active | `persica-tls` | Pure-Rust X25519 Diffie-Hellman component (`default-features = false`, features `static_secrets`, `zeroize`, MSRV `1.85`, `BSD-3-Clause`) for classical `X25519` and RFC 10024 `X25519MLKEM768` hybrid TLS 1.3 key exchange. |
-| `argon2` | `0.6.0` | Active | `carozo-crypto` | Argon2id principal credential verification (`default-features = false`, features `alloc`, `password-hash`, `zeroize`) within closed core parameter bounds. |
-| `getrandom` | `0.4.3` | Active | `persica-tls`, `persica-server`, `persica-testkit`, `carozo-crypto` (dev) | Sole operating system entropy source (`SystemRandomSource`, TLS 1.3 provider randomness, and test fixtures). Never enters `carozo` or non-dev `carozo-crypto`. |
-| `tokio` | `1.54.1` | Active | `persica-server`, `persica-testkit`, `xtask` | Async runtime (`rt-multi-thread`, `net`, `signal`, `time`, `sync`, `macros`; `io-util` in test and dev only). Excludes `fs` and `process`. |
-| `hyper` | `1.12.0` | Active | `persica-server` | HTTP/2-only inbound servers (including unary gRPC trailers and the `[mtls]` listener), outbound HTTP/2 clients for ACME, `reconcile`, and OTLP trace export, and opt-in outbound-only HTTP/1.1 fallback inside `outbound_http` (`default-features = false`, features `server`, `client`, `http2`, `http1`). Enabling `http1` adds pure-Rust `httparse 1.10.1` (`MIT OR Apache-2.0`, zero non-dev dependencies, verified against Rust `1.94.1`). |
-| `hyper-util` | `0.1.21` | Active | `persica-server` | Tokio runtime adapters for `hyper` (`tokio`, `server`; no client feature). |
-| `rustls` | `0.23.46` | Active | `persica-tls`, `persica-server`, `persica-testkit` | Pure-Rust TLS 1.3 engine with ALPN (`default-features = false`, `std`). Its `rustls-pki-types` PEM decoder removes any need for a separate PEM crate. |
-| `tokio-rustls` | `0.26.6` | Active | `persica-server`, `persica-testkit` | Async TLS handshakes and `LazyConfigAcceptor` dispatch on Tokio (`default-features = false`, `logging`). |
-| `webpki-roots` | `1.0.12` | Active | `persica-server` | Pure-Rust Mozilla WebPKI root certificates (`CDLA-Permissive-2.0`, zero C or FFI) used for outbound external JWKS, ACME, `reconcile`, and OTLP HTTPS verification when an explicit CA bundle is omitted. |
-| `x509-cert` | `0.3.1` | Active | `persica-server`, `persica-testkit`, `persica-tls` (dev) | Pure-Rust X.509 certificate, PKCS#10 CSR, RFC 8705 client certificate SAN, EKU, and BasicConstraints, and RFC 8737 `id-pe-acmeIdentifier` builder and parser (`builder`, `pem`, `std`) for `[mtls]`, `tls.mode = "internal"`, `tls.mode = "acme"`, and development fixtures. |
-| `h2` | `0.4.20` | Active | `persica-server` (dev), `persica-testkit` | HTTP/2 framing engine behind `hyper` and test HTTP/2 client for evidence checks. |
-| `http` | `1.5.0` | Active | `persica-server`, `persica-testkit`, `xtask` | HTTP method, status, and header types exposed by `hyper`. |
-| `http-body-util` | `0.1.5` | Active | `persica-server` | Bounded request body collection enforcing the 65,536-byte limit. |
-| `bytes` | `1.12.2` | Active | `persica-server`, `persica-testkit` | Reference-counted byte buffers for zero-copy cached discovery and JWKS responses. |
-| `sqlx` | `0.9.1` | Active | `persica-server` | PostgreSQL pool and embedded migration runner (`default-features = false`, features `runtime-tokio`, `postgres`, `migrate`, `tls-none`). No compile-time SQL macros. |
-| `tracing` | `0.1.44` | Active | `persica-server` | Structured diagnostics and audit trail emission. |
-| `tracing-subscriber` | `0.3.23` | Active | `persica-server` | JSON diagnostic formatting (`fmt`, `json`). Excludes `env-filter` because it pulls `regex`. |
-| `toml` | `1.2.2` | Active | `persica-server` | Parses configuration files into a table walked manually by `persica-server`. |
+To see all consumers of a particular version, use an inverse dependency tree. For example, the two `rsa` versions reach different workspace packages.
 
-## Optional Feature Crates
+```sh
+cargo tree --locked --workspace --target all -i rsa@0.10.0
+cargo tree --locked --workspace --target all -i rsa@0.9.10
+```
 
-The following optional feature crates are deferred budget entries and are not enabled in the default build. Several primitives already appear directly in `persica-tls` or `persica-server`; each row names the direct crates that the planned protocol feature exposes.
+### Protocol Core
 
-| Feature name | Crates and versions | Status | Planned purpose |
+[`carozo`](../../crates/carozo/Cargo.toml) owns the protocol and wire types. Keep `serde_json` on `std` without `preserve_order`. The core takes time as an input and uses `jiff` without the bundled time zone database.
+
+| Package | Version | MSRV | Use |
 | --- | --- | --- | --- |
-| `legacy-rsa` | `rsa` `0.10.0` | Deferred protocol feature (verify-only active in `carozo-crypto` and `persica-tls`) | Opt-in first-party RS256 and PS256 JOSE signing interoperability with legacy relying parties and external OIDF submissions |
-| `jwe` | `aes-gcm` `0.11.1`, `hkdf` `0.13.0` | Deferred protocol feature (primitives active in `persica-tls` and `persica-server`) | JSON Web Encryption token support (`aes-gcm` and `hkdf` are active in `persica-tls` and `persica-server`) |
+| `base64` | `0.23.1` | `1.71.0` | Unpadded base64url for tokens, keys, and PKCE |
+| `jiff` | `1.0.1` | `1.85` | Timestamp conversion and formatting |
+| `serde` | `1.0.230` | `1.71` | Serialization derives for wire types |
+| `serde_json` | `1.0.157` | `1.71` | JOSE, administrative, and audit JSON |
+| `subtle` | `2.6.1` | `1.41` | Constant-time equality checks |
+| `thiserror` | `2.0.21` | `1.77` | Domain errors and `Fault` |
+| `zeroize` | `1.9.2` | `1.85` | Erasure of secret buffers |
+
+The `subtle` manifest omits `rust-version`. Its [versioned documentation](https://docs.rs/subtle/2.6.1/subtle/#minimum-supported-rust-version) gives the MSRV.
+
+### Cryptographic Primitives
+
+[`carozo-crypto`](../../crates/carozo-crypto/Cargo.toml) also uses `base64`, `subtle`, `thiserror`, and `zeroize`. Neither pure crate obtains operating system randomness.
+
+| Package | Version | MSRV | Use |
+| --- | --- | --- | --- |
+| `argon2` | `0.6.0` | `1.85` | Argon2id password verification |
+| `ed25519-dalek` | `3.0.0` | `1.85` | Ed25519 for tokens and TLS |
+| `hmac` | `0.13.0` | `1.85` | TOTP, DPoP nonces, and the TLS key schedule |
+| `ml-dsa` | `0.1.2` | `1.87` | ML-DSA token signatures and PKCS#8 keys |
+| `p256` | `0.14.0` | `1.85` | ES256, certificates, and TLS key exchange |
+| `p384` | `0.14.0` | `1.85` | ES384, certificates, and TLS key exchange |
+| `rsa` | `0.10.0` | `1.87` | External signature and TLS verification |
+| `sha1` | `0.11.0` | `1.85` | HMAC-SHA1 for TOTP only |
+| `sha2` | `0.11.1` | `1.88` | PKCE, thumbprints, token hashes, and TLS |
+| `shake` | `0.1.0` | `1.85` | SHAKE256 for `at_hash` on ML-DSA ID tokens |
+
+### TLS Provider
+
+[`persica-tls`](../../crates/persica-tls/Cargo.toml) enables `ecdh` on `p256` and `p384`. It uses `rustls` with `std` and the [workspace provider](#transport-security-provider-policy).
+
+| Package | Version | MSRV | Use |
+| --- | --- | --- | --- |
+| `aes-gcm` | `0.11.1` | `1.85` | TLS records and stored ACME keys |
+| `chacha20poly1305` | `0.11.0` | `1.85` | TLS records |
+| `getrandom` | `0.4.3` | `1.85` | Operating system randomness for TLS and the server |
+| `ml-kem` | `0.3.4` | `1.87` | Hybrid TLS groups |
+| `rustls` | `0.23.46` | `1.71` | TLS 1.3 and protocol negotiation |
+| `x25519-dalek` | `3.0.0` | `1.85` | X25519 and the X25519 hybrid group |
+
+### Server Adapters
+
+[`persica-server`](../../crates/persica-server/Cargo.toml) uses `sqlx` with `runtime-tokio`, `postgres`, `migrate`, and `tls-none`. Enabling HTTPS on a Persica listener leaves the database connection unchanged.
+
+| Package | Version | MSRV | Use |
+| --- | --- | --- | --- |
+| `bytes` | `1.12.2` | `1.57` | Shared HTTP response buffers |
+| `hkdf` | `0.13.0` | `1.85` | Subkeys for ACME key storage in PostgreSQL |
+| `http` | `1.5.0` | `1.57.0` | Request methods, headers, and status codes |
+| `http-body-util` | `0.1.5` | `1.61` | Bounded HTTP body collection |
+| `hyper` | `1.12.0` | `1.63` | HTTP/2 and restricted outbound HTTP/1.1 |
+| `hyper-util` | `0.1.21` | `1.85` | Tokio adapters for `hyper` |
+| `sqlx` | `0.9.1` | `1.94.0` | PostgreSQL pool and migrations |
+| `tokio` | `1.54.1` | `1.85` | Async runtime, networking, timers, and signals |
+| `tokio-rustls` | `0.26.6` | `1.71` | TLS handshakes and ACME challenge dispatch |
+| `toml` | `1.2.2+spec-1.1.0` | `1.85` | Configuration parsing |
+| `tracing` | `0.1.44` | `1.65.0` | Structured diagnostics and audit events |
+| `tracing-subscriber` | `0.3.23` | `1.65.0` | JSON diagnostics without `env-filter` |
+| `webpki-roots` | `1.0.12` | `1.71` | Mozilla trust anchors for outbound HTTPS |
+| `x509-cert` | `0.3.1` | `1.87` | Certificate parsing and issuance requests |
 
 ## Development Dependency Set
 
-The workspace uses `proptest` in tests. The unpublished `persica-testkit` crate depends directly on `openidconnect`, so `xtask` also builds that client. The release dependency checks cover the server, its TLS provider, and both publishable libraries.
+The [test kit](../../crates/persica-testkit/Cargo.toml) declares `h2` and `openidconnect` as normal dependencies. They reach `xtask` through the test kit. The server declares `h2` only for tests, although `hyper` also brings it into the server transitively. The two pure crates, the server, and the test kit declare `proptest` only for tests.
 
-| Crate | Version | Purpose and configuration |
-| --- | --- | --- |
-| `proptest` | `1.12.0` | Property-based tests for parsers, domain types, and protocol state machines. |
-| `openidconnect` | `4.1.0` | Independent OpenID Connect client (`default-features = false`, no HTTP client) that validates discovery metadata, `/oauth2/jwks`, and issued ID tokens in `persica-testkit` (`suites::interop` and `suites::conformance`) via `cargo xtask gate`. |
+| Package | Version | MSRV | Use |
+| --- | --- | --- | --- |
+| `h2` | `0.4.20` | `1.63` | HTTP/2 clients and fixture servers |
+| `openidconnect` | `4.1.0` | `1.88` | Independent discovery, key, and ID token checks |
+| `proptest` | `1.12.0` | `1.88` | Property tests for parsers and state transitions |
 
-Upgrading or isolating external differential client tooling outside the primary workspace lockfile to retire duplicate-version skips and development advisories in [deny.toml](../../deny.toml) remains deferred (see [Technical Risks and Open Questions](../architecture/architecture.md#technical-risks-and-open-questions)).
+Development dependencies also include `getrandom` and `serde_json` in `carozo-crypto`, `x509-cert` in `persica-tls`, and `tokio` with `io-util` in `persica-server`. The test kit also enables `io-util`.
 
 ## Transport Security Provider Policy
 
-The server uses `rustls` with the internal [`persica-tls` provider](../../crates/persica-tls/src/lib.rs). It negotiates HTTP/2 (`h2`) over TLS 1.3. Neither `carozo` nor `carozo-crypto` depends on TLS crates.
+The [TLS provider](../../crates/persica-tls/src/lib.rs) supplies TLS 1.3 suites and exposes each loaded signing key's public key for certificate matching. It provides no TLS 1.2 or QUIC suites. HTTP handlers require `h2`. Only the [outbound client](../../crates/persica-server/src/outbound_http.rs) can opt into HTTP/1.1 fallback for external key sets and client metadata.
 
-The provider offers no TLS 1.2 or QUIC suites. It derives the public key for each supported private key so that `CertifiedKey::keys_match()` can reject a mismatched certificate at startup or reload. A client that fails to negotiate `h2` cannot reach an HTTP handler.
+Every workspace crate forbids `unsafe` Rust in its own code. Dependency checks cannot establish whether a third party independently audited an implementation. See the [security policy](../../SECURITY.md).
 
-Each workspace crate forbids `unsafe` Rust in its own source. The dependency gate checks the default server graph for prohibited crates. Neither check establishes the safety or independent audit status of third-party implementations. See the [security policy](../../SECURITY.md) for the status of the project.
+## Optional Feature Crates
+
+The `legacy-rsa` and `jwe` proposals remain deferred. Neither exists as a Cargo feature. The server uses RSA for verification and uses `aes-gcm` and `hkdf` for stored ACME keys. See [OpenID Connect compatibility](conformance-profile.md#excluded-profile-capabilities) for the limits on signing and encryption.
 
 ## Rejected Dependency Candidates
 
-Reviewers must not re-open the following rejected crates without new architectural evidence:
+Reconsider these choices only with new architectural evidence. This review list covers direct adoption. [`deny.toml`](../../deny.toml) and the [dependency gate](#core-dependency-allowlist-gate) define the automated checks, including checks on transitive dependencies.
 
-| Rejected candidate | Reason for rejection |
-| --- | --- |
-| `axum`, `actix-web` | The fixed public route table is small; a hand-written router removes `tower`, `matchit`, and their transitive graph. |
-| `ring`, `aws-lc-rs` (default build) | Both compile C and assembly, violating the pure-Rust default build constraint. |
-| `chrono` | `jiff` supersedes it with a smaller, cleaner API. |
-| `uuid` | 128-bit random identifiers from `getrandom` encoded as base64url remove a crate and features. |
-| `regex` | Catastrophic backtracking on attacker-controlled input is a denial-of-service class; every parser is a bounded linear byte scanner. |
-| `anyhow` | Type-erased errors undermine the two-channel `Outcome` and `Fault` taxonomy; startup uses `Box<dyn Error + Send + Sync>`. |
-| `jsonwebtoken`, `josekit` | `carozo` owns its JOSE serialization and verification boundary. |
-| `openssl` | C codebase with a large attack surface and memory-safety history. |
-| `moka` | Version 1 uses immutable `Arc` snapshots for key sets and bounded maps for runtime adapters. |
-| `metrics`, `prometheus` | A small Prometheus text-format writer removes an entire dependency tree. |
-| `rand` | `getrandom` supplies the sole entropy capability required by the server. |
-| `sqlx` with `sqlite` | Bundled SQLite compiles C. |
-| `rcgen` | Pulls `ring` or `aws-lc-rs` C backends regardless of feature selection; internal PKI, ACME certificates, and development fixtures use `x509-cert`, `p256`, and `p384`. |
-| `instant-acme`, `rustls-acme`, `yacme` | Pull `ring` or `aws-lc-rs` C backends, depend on rejected `rcgen`, or introduce duplicate dependency majors and omit RFC 8737 `TLS-ALPN-01` ([ADR 0005](../adr/0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md)). |
-| `rustls-rustcrypto` | Remained pre-release (`0.1.0-pre.0`), pulled unmaintained `paste` (`RUSTSEC-2024-0436`), omitted `SigningKey::public_key()`, and lacked RFC 10024 hybrid key exchange; replaced by internal `persica-tls` ([ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md)). |
-| `ps-rustcrypto`, `oxitls-adapter-rustls-rustcrypto` | Limited review history and duplicate RustCrypto major versions compared to the internal `persica-tls` provider ([ADR 0004](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md)). |
-| `embedded-tls` | Client-only implementation that cannot terminate a server listener. |
-| `tonic`, `prost`, `prost-build` | Pull `regex` on the build edge (failing `cargo xtask gate-deps` Check 5), introduce a duplicate `base64` version (failing `deny.toml`), and pull already-rejected `axum`, `tower`, and `anyhow`; `persica-server` uses a zero-dependency bounded linear Proto3 codec over `hyper` HTTP/2 trailers ([ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)). |
-| `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp` | Pull rejected `tonic`, `prost`, `regex`, and duplicate dependency majors; `persica-server::telemetry` exports bounded OTLP/gRPC and OTLP/HTTP traces directly over `proto_wire` and `hyper` HTTP/2 ([ADR 0014](../adr/0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md)). |
-| `quick-protobuf` | Pulls `regex` and `anyhow` on its code generation path; `persica-server` uses a zero-dependency bounded linear Proto3 codec ([ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)). |
-| `protobuf` | Links the C++ `upb` runtime through FFI, violating the zero-C default build constraint ([ADR 0013](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)). |
+| Area | Excluded candidates | Workspace choice |
+| --- | --- | --- |
+| Routing and views | `axum`, `actix-web`, `askama`, `maud` | Fixed routes and escaped HTML views |
+| Outbound HTTP | `reqwest` | Existing `hyper` and TLS adapters |
+| Parsers and errors | `regex`, `anyhow` | Bounded byte scanners, `Outcome`, and `Fault` |
+| Tokens | `jsonwebtoken`, `josekit` | JOSE types and verification in `carozo` |
+| Time and identifiers | `chrono`, `uuid`, `rand` | `jiff` and base64url identifiers from `getrandom` |
+| Storage and caching | `sqlx` with SQLite, `moka` | PostgreSQL, bounded maps, and immutable snapshots |
+| Automation | `xshell`, `cargo_metadata` | Standard library processes and Cargo JSON |
+| Native providers | `ring`, `aws-lc-rs`, `openssl` | Pure-Rust default build |
+
+The transport and wire format decisions also constrain which libraries fit the workspace.
+
+- The [TLS provider](../adr/0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md) handles server handshakes, key matching, and hybrid groups. Excluded providers include `rustls-rustcrypto`, `ps-rustcrypto`, `oxitls-adapter-rustls-rustcrypto`, and `embedded-tls`.
+- [Certificate management](../adr/0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md) uses `x509-cert` and handles TLS-ALPN-01 directly. Excluded libraries include `rcgen`, `instant-acme`, `rustls-acme`, and `yacme`.
+- [Administrative gRPC](../adr/0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md) uses a bounded Proto3 codec over HTTP/2. Excluded libraries include `tonic`, `prost`, `prost-build`, `quick-protobuf`, and `protobuf`.
+- [Telemetry](../adr/0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md) reuses the Proto3 codec and writes Prometheus text directly. Excluded libraries include `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-otlp`, `metrics`, and `prometheus`.
 
 ## Core Dependency Allowlist Gate
 
-The [dependency gate](../../crates/xtask/src/gate_deps.rs) runs these checks in both `cargo xtask gate` and `cargo xtask release`.
+Both `cargo xtask gate` and `cargo xtask release` run [`cargo xtask gate-deps`](../../crates/xtask/src/gate_deps.rs). Its first check compares **package names** with [`core-deps.allow`](../../crates/xtask/core-deps.allow). The set must match exactly after removing `carozo` itself, including packages for other targets.
 
-1. **Cross-target exact allowlist match:** Computes `cargo tree -p carozo --edges normal,build --prefix none --locked --target all --format '{p}'` and requires exact equality with [crates/xtask/core-deps.allow](../../crates/xtask/core-deps.allow). Per [ADR 0001](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md), evaluating across `--target all` produces identical results on macOS and Linux and explicitly accounts for `libc` (reached by `cpufeatures` on `aarch64-darwin`) and the target-gated `jiff` helper crates (`jiff-static`, `portable-atomic`, and `portable-atomic-util`).
-2. **Feature-expanded entropy ban:** Computes `cargo tree --all-features --edges normal,build,features --target all` for both `carozo` and `carozo-crypto` and rejects `getrandom` and `rand`. (`rand_core` is permitted because it is an interface crate with no entropy source.)
-3. **Pure source IO scan:** Scans every `.rs` file in `crates/carozo/src` and `crates/carozo-crypto/src` for ambient standard library modules (`std::fs`, `std::net`, `std::process`, `std::env`, `std::io`, `std::time::SystemTime`, `std::time::Instant`, `std::os`, including grouped `use std::{...}` imports). The scan also rejects runtime, driver, and entropy crate names.
-4. **Technology-free port scan:** Scans every `crates/carozo/src` file declaring a `pub trait` and forbids runtime, HTTP, database, crypto library, and standard IO names.
-5. **Server zero-C, zero-assembly, and zero-regex check:** Computes `cargo tree -p persica-server --edges normal,build --prefix none --locked --target all --format '{p}'`. It rejects C or assembly build tools and bindings (`cc`, `cmake`, `bindgen`, `pkg-config`, `nasm-rs`, `autotools`, `meson`, `vcpkg`, `ring`, `aws-lc-sys`, `aws-lc-rs`, `openssl`, `openssl-sys`, `libsqlite3-sys`, `libpq-sys`, `libz-sys`, `zstd-sys`, `bzip2-sys`, `curl-sys`, `boring-sys`, and `libsodium-sys`). It also rejects regular-expression crates (`regex`, `regex-automata`, `regex-syntax`, `regex-lite`, and `fancy-regex`).
-6. **Inbound HTTP/2-only and outbound HTTP/1.1 isolation scan:** Scans every `.rs` file in `crates/persica-server/src` with a linear Rust 2024 lexer to forbid `hyper::server::conn::http1`, `server::conn::http1`, and `hyper_util::server::conn::auto` across all server sources. Confines `client::conn::http1` strictly to `crates/persica-server/src/outbound_http.rs` and confines `b"http/1.1"` strictly to `crates/persica-server/src/http2_transport.rs` and `crates/persica-server/src/outbound_http.rs`.
-7. **Workspace publishability verification:** Confirms that `carozo` and `carozo-crypto` include complete registry metadata and that the four internal crates set `publish = false`.
-8. **Advisory exceptions:** Checks normal and build dependencies across all features and targets for each workspace crate except `persica-testkit` and `xtask`. Release dependency graphs must exclude all versions of `chrono` and versions of `rsa` below `0.10.0`.
+```sh
+cargo tree --locked -p carozo --edges normal,build --target all --prefix none --format '{p}'
+```
+
+A name found only in the tree requires a dependency review. A name found only in the allowlist means that entry is stale. The [core dependency decision](../adr/0001-enforce-pure-protocol-core-and-dependency-budget.md) explains why a host-only tree is insufficient.
+
+| Check | Rule |
+| --- | --- |
+| 1. Core graph | Exact set of normal and build dependencies across targets |
+| 2. Entropy | No `getrandom` or `rand` in either pure crate's normal or build graph with all features and targets |
+| 3. Pure sources | No ambient I/O, system clocks, drivers, runtimes, or entropy sources in the two pure crates |
+| 4. Ports | No adapter or library names from the gate's exclusion list in files that declare public traits in `carozo` |
+| 5. Server graph | No listed C or assembly tools, native bindings, or regular expression engines in normal and build dependencies across targets |
+| 6. HTTP/1.1 | No HTTP/1.1 server. Only `outbound_http.rs` can use the HTTP/1.1 client. Only that file and `http2_transport.rs` can offer its protocol identifier. |
+| 7. Publication | [Registry metadata, path versions, and private crates](#workspace-crate-publishability-policy) |
+| 8. Advisories | [Verification tool exceptions](#release-dependency-policy) stay outside release graphs |
 
 ## Release Dependency Policy
 
-The [deny.toml](../../deny.toml) manifest configures `cargo deny --locked check`, invoked alongside `cargo audit` by `cargo xtask release` (and `nix run .#check-release`) before releases:
+[`deny.toml`](../../deny.toml) permits crates.io as the only registry and excludes Git dependencies. It defines allowed licenses, prohibited crates, and exceptions for specific duplicate versions. It covers all workspace features and includes development dependencies in duplicate checks. Wildcard requirements fail except for unpublished workspace path dependencies.
 
-- **Graph coverage.** The `[graph]` setting `all-features = true` includes optional dependencies in the policy checks.
-- **Advisories (`[advisories]`):** Denies yanked crates (`yanked = "deny"`) and ignores the following documented RustSec findings that also appear in `cargo xtask release`:
-  - [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) covers `rsa 0.9.10`. The `openidconnect` verification client uses public keys to verify signatures.
-  - [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) covers `chrono`, which `openidconnect` and `oauth2` use. The server and protocol core use `jiff`.
-- **Licenses (`[licenses]`):** Enforces `confidence-threshold = 0.8` and `unused-allowed-license = "deny"` over verified SPDX identifiers (`MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-1-Clause`, `BSD-3-Clause`, `CDLA-Permissive-2.0`, `ISC`, `Unicode-3.0`, `Unlicense`, `LGPL-2.1-or-later`, and `Zlib`, covering `webpki-roots 1.0.12`, `foldhash 0.2.0`, and all `Apache-2.0` workspace crates).
-- **Bans (`[bans]`):** Denies wildcard versions (`wildcards = "deny"`) and duplicate crate versions across normal and development graphs (`multiple-versions = "deny"`, `multiple-versions-include-dev = true`). The policy permits internal unpublished path dependencies (`allow-wildcard-paths = true`) and records a fixed `skip` list of existing transitive duplicates in [deny.toml](../../deny.toml).
-- **Sources (`[sources]`):** Denies unknown registries and git sources (`unknown-registry = "deny"`, `unknown-git = "deny"`), permitting only `https://github.com/rust-lang/crates.io-index`.
+The [per-change gate](../../crates/xtask/src/gate.rs) checks bans, licenses, and sources offline. The [release check](../../crates/xtask/src/release.rs) also checks advisories and yanked versions with `cargo deny --locked check` and runs `cargo audit`.
+
+Both release tools allow two exceptions for the independent `openidconnect` client.
+
+| Advisory | Path through the verification tools |
+| --- | --- |
+| [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) | `openidconnect` uses `rsa 0.9.10` for public key verification. |
+| [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) | `openidconnect` and its `oauth2` dependency use `chrono`. |
+
+Check 8 rejects every `chrono` version and `rsa` versions before `0.10.0` in normal and build dependencies of the server, TLS provider, and both publishable libraries. It checks all features and targets. Remove each exception from the release tools when the client drops the affected dependency.
