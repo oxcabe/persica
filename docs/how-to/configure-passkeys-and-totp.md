@@ -53,7 +53,7 @@ Complete the following steps to enroll a passkey:
 4. Approve the authenticator prompt using a platform biometric authenticator or a hardware security key that supports `ES256` or `Ed25519`.
 5. Confirm that the server verifies the CBOR attestation object, records the `COSE_Key` public key, credential identifier, and initial `sign_count`, and displays enrollment confirmation.
 
-When an enrolled passkey completes user verification (`UV` bit set), sign-in produces `acr = "urn:carozo:acr:2"` and `amr = ["hwk", "user", "mfa"]`. A presence-only assertion (`UP` bit set without `UV`) produces `acr = "urn:carozo:acr:1"` and `amr = ["hwk"]`. For authenticators reporting a non-zero `sign_count`, `persica` enforces a monotonic compare-and-swap on every assertion to reject cloned or replayed counters.
+Check whether the authenticator verifies the user or confirms only user presence. The sign-in result determines the authentication strength. For authenticators reporting a non-zero `sign_count`, `persica` enforces a monotonic compare-and-swap on every assertion to reject cloned or replayed counters.
 
 ## Enrolling an RFC 6238 TOTP Factor and Recovery Codes
 
@@ -77,15 +77,7 @@ Principals can sign in through three interactive paths depending on their enroll
 - **Password and RFC 6238 TOTP code:** On the sign-in form, enter `username`, `password`, and the current 6-digit code in the optional `totp` input. For TOTP-enrolled principals, `persica` verifies the TOTP code before running Argon2id and commits `last_used_step` only after password verification succeeds.
 - **Password and single-use recovery code:** On the sign-in form, enter `username`, `password`, and one unused recovery code in the `totp` input. After the password matches, `persica` deletes that recovery-code digest permanently so that no caller can reuse that code.
 
-When a client requests the `openid` scope, `POST /oauth2/token` emits closed-vocabulary `acr` and `amr` claims on the signed ID token matching the factor used to establish the session:
-
-| Sign-in method | `acr` claim | `amr` claim |
-| --- | --- | --- |
-| Password only | `urn:carozo:acr:1` | `["pwd"]` |
-| Password and RFC 6238 TOTP code | `urn:carozo:acr:2` | `["pwd", "otp", "mfa"]` |
-| Password and single-use recovery code | `urn:carozo:acr:2` | `["pwd", "mfa"]` |
-| User-verified resident WebAuthn passkey | `urn:carozo:acr:2` | `["hwk", "user", "mfa"]` |
-| Presence-only WebAuthn passkey | `urn:carozo:acr:1` | `["hwk"]` |
+Request the `openid` scope and verify the ID token. Compare the `acr` and `amr` claims with the [method used to sign in](../architecture/domain-model.md#closed-authentication-strength-mapping).
 
 Verify that `/.well-known/openid-configuration` advertises `acr_values_supported` alongside `acr` and `amr` in `claims_supported`:
 

@@ -99,7 +99,7 @@ Configure these four required tables in every deployment to bind the HTTPS liste
 | `policy.parked_request_lifetime_seconds` | Integer | `300` | Optional positive count of seconds that a parked authorization request remains valid between start and consent completion. |
 | `policy.session_lifetime_seconds` | Integer | `policy.refresh_token_lifetime_seconds` | Optional positive count of seconds for an authenticated interactive session lifetime. |
 | `policy.par_request_lifetime_seconds` | Integer | `60` | Optional lifetime in seconds for pushed authorization request (`request_uri`) handles (`5` to `600`). |
-| `policy.require_pushed_authorization_requests` | Boolean | `false` | When `true`, refuses direct `GET /oauth2/authorize` requests lacking a pushed `request_uri` across all clients and advertises `true` in discovery metadata. |
+| `policy.require_pushed_authorization_requests` | Boolean | `false` | When `true`, requires a pushed `request_uri` for every client on both authorization request methods and advertises `true` in discovery metadata. |
 | `keys.directory` | String | Required | Non-empty path to the directory holding one PEM key file per key identifier. |
 | `keys.active` | String | Required | Key identifier (`1` to `64` characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `-`). Loads `<directory>/<active>.pem` as unencrypted PKCS#8 P-256, Ed25519, P-384, or RFC 9881 `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`. |
 | `keys.verify_only` | Array of strings | Empty array | Up to 16 staged or retiring key identifiers published in `/oauth2/jwks` and accepted for verification. Must not overlap `keys.active` or contain duplicates; reloaded atomically on `SIGHUP`. |
@@ -130,7 +130,7 @@ Configure these optional tables to register static OAuth clients and principal a
 | `clients.client_type` | String | Required in entry | `"native"` or `"web"`. A `"web"` client cannot register a cleartext `http` redirect URI. |
 | `clients.redirect_uris` | Array of strings | Required if `authorization_code` enabled | 1 to 16 absolute URIs without fragment or userinfo (optional when `grant_types` omits `authorization_code`). Matches byte for byte, ignoring only the port on loopback redirects for `"native"` clients. |
 | `clients.post_logout_redirect_uris` | Array of strings | Absent | Optional list of 1 to 16 registered post-logout redirect URIs permitted at `/oauth2/session/end` under the same client-type rules as `redirect_uris`. |
-| `clients.scopes` | Array of strings | Required in entry | One or more valid scope tokens. Used as the default scope set when an authorization request omits `scope`. |
+| `clients.scopes` | Array of strings | Required in entry | One or more case-sensitive scope tokens. These tokens form the default set when the client omits both `scope` and `authorization_details`. |
 | `clients.audience` | Array of strings | Required in entry | One or more absolute URIs carried in the `aud` claim of issued access tokens. |
 | `clients.grant_types` | Array of strings | `["authorization_code", "refresh_token"]` | Optional non-empty list of permitted grant types from `"authorization_code"`, `"refresh_token"`, `"client_credentials"`, `"urn:ietf:params:oauth:grant-type:token-exchange"`, and `"urn:ietf:params:oauth:grant-type:jwt-bearer"`. |
 | `clients.access_token_lifetime_seconds` | Integer | Deployment policy | Optional positive count of seconds overriding `policy.access_token_lifetime_seconds` for this client alone. |

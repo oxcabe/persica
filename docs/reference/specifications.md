@@ -8,7 +8,7 @@ The `carozo` protocol core supports a subset of the OAuth 2.1 draft and selected
 
 | Specification | Title and canonical link | Status | Persica implementation status |
 | --- | --- | --- | --- |
-| RFC 6749 | [The OAuth 2.0 Authorization Framework](https://www.rfc-editor.org/rfc/rfc6749) | Proposed Standard | Authorization code, refresh token, and `client_credentials` grants. Persica folds scope names to lowercase, which differs from the case-sensitive comparison in section 3.3. |
+| RFC 6749 | [The OAuth 2.0 Authorization Framework](https://www.rfc-editor.org/rfc/rfc6749) | Proposed Standard | Authorization code, refresh token, and `client_credentials` grants. Scope tokens use case-sensitive comparison under section 3.3. |
 | RFC 6750 | [The OAuth 2.0 Authorization Framework: Bearer Token Usage](https://www.rfc-editor.org/rfc/rfc6750) | Proposed Standard | Implemented via `Authorization: Bearer` header and form body on `/oauth2/userinfo`; query-parameter tokens rejected |
 | RFC 7009 | [OAuth 2.0 Token Revocation](https://www.rfc-editor.org/rfc/rfc7009) | Proposed Standard | Implemented at `POST /oauth2/revoke`, revoking the owning grant atomically across access and refresh tokens |
 | RFC 7521 | [Assertion Framework for OAuth 2.0 Client Authentication and Authorization Grants](https://www.rfc-editor.org/rfc/rfc7521) | Proposed Standard | Implemented as the base assertion framework for `private_key_jwt` and `jwt-bearer` flows |
@@ -37,7 +37,7 @@ The `carozo` protocol core supports a subset of the OAuth 2.1 draft and selected
 
 ## OpenID Connect Specifications
 
-Persica supports a [restricted OpenID Connect profile](conformance-profile.md), discovery metadata, and RP-Initiated Logout. Clients must start authorization with `GET`. The provider omits initial form POST requests, iframe-based logout, and dynamic registration.
+Persica supports a [restricted OpenID Connect profile](conformance-profile.md), discovery metadata, and RP-Initiated Logout. Clients can start authorization with a query or a form body. Persica omits iframe-based logout and dynamic registration.
 
 | Specification | Title and canonical link | Status | Persica implementation status |
 | --- | --- | --- | --- |
@@ -95,7 +95,7 @@ The `persica-tls` provider and `persica-server` runtime implement pure-Rust TLS 
 | RFC 8737 | [Automated Certificate Management Environment (ACME) TLS ALPN Challenge Extension](https://www.rfc-editor.org/rfc/rfc8737) | Proposed Standard | Implemented for `TLS-ALPN-01` challenge responses using `LazyConfigAcceptor` |
 | RFC 9773 | [Automated Certificate Management Environment (ACME) Renewal Information (ARI) Extension](https://www.rfc-editor.org/rfc/rfc9773) | Proposed Standard | Implemented for proactive ARI renewal scheduling |
 | RFC 6238 | [TOTP: Time-Based One-Time Password Algorithm](https://www.rfc-editor.org/rfc/rfc6238) | Informational | Implemented for `SHA1` (default) and `SHA256` with single-use step tracking and eight recovery codes |
-| RFC 8176 | [Authentication Method Reference Values](https://www.rfc-editor.org/rfc/rfc8176) | Proposed Standard | Implemented with closed `amr` values (`pwd`, `otp`, `hwk`, `user`, and `mfa`) |
+| RFC 8176 | [Authentication Method Reference Values](https://www.rfc-editor.org/rfc/rfc8176) | Proposed Standard | Persica uses `pwd`, `otp`, `user`, and `mfa` from section 2 and `pop` from the [IANA registry](https://www.iana.org/assignments/authentication-method-reference-values/authentication-method-reference-values.xhtml). See the [authentication strength mapping](../architecture/domain-model.md#closed-authentication-strength-mapping). |
 | RFC 8949 | [Concise Binary Object Representation (CBOR)](https://www.rfc-editor.org/rfc/rfc8949) | Internet Standard | Implemented as a bounded linear decoder for WebAuthn attestation objects in `carozo` |
 | RFC 9052 and RFC 9053 | [CBOR Object Signing and Encryption (COSE) Structures](https://www.rfc-editor.org/rfc/rfc9052) and [Initial Algorithms](https://www.rfc-editor.org/rfc/rfc9053) | Internet Standard | Implemented for `COSE_Key` `ES256` (`-7`) and `EdDSA` (`-8`) WebAuthn passkey decoding |
 | W3C WebAuthn Level 2 | [Web Authentication: An API for accessing Public Key Credentials Level 2](https://www.w3.org/TR/webauthn-2/) | W3C Recommendation | Implemented for discoverable resident passkey enrollment and sign-in with monotonic `sign_count` |

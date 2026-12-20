@@ -45,10 +45,9 @@ pub enum Route {
     Discovery,
     /// The advertised authorization endpoint.
     ///
-    /// `GET` answers the authorization request and renders the sign-in form, or
-    /// the error page for a refusal that carries no redirect. `POST` answers the
-    /// sign-in form that the page served, and it reads its body within the
-    /// adapter body limit and the adapter read deadline.
+    /// A query or form can start authorization. Sign-in and consent require
+    /// a POST with a matching correlator. The adapter limits the size and
+    /// read time of every body.
     Authorize,
     /// Server-rendered consent prompt for a live authenticated parked request
     /// (`/oauth2/authorize/consent`).

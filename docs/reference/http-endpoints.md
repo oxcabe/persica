@@ -13,7 +13,7 @@ The fixed public router matches registered paths exactly and enforces shared rou
 | `GET` | `/oauth2/jwks` | `200` cached multi-key JWKS |
 | `POST` | `/oauth2/par` | `201` `request_uri` JSON, `400`, `401`, `408`, `413`, `429`, or `503` |
 | `GET` | `/oauth2/authorize` | `200` HTML form, `303` error redirect, `400`, `429`, or `503` |
-| `POST` | `/oauth2/authorize` | `200` consent page, `303` redirect, `400`, `408`, `413`, `429`, or `503` |
+| `POST` | `/oauth2/authorize` | `200` sign-in or consent page, `303` redirect, `400`, `408`, `413`, `429`, or `503` |
 | `GET` | `/oauth2/authorize/consent` | `200` consent page, `400`, `404` on `[mtls]`, `405`, `429`, or `503` |
 | `POST` | `/oauth2/token` | `200` JSON token response, `400`, `401`, `408`, `413`, `429`, or `503` |
 | `POST` | `/oauth2/revoke` | `200` empty body, `400`, `401`, `408`, `413`, `429`, or `503` |
@@ -101,7 +101,11 @@ The `/oauth2/authorize` endpoint handles browser-based authorization requests, p
 
 ### Authorization Request Processing
 
-Clients start an authorization-code flow at `GET /oauth2/authorize` with RFC 6749 section 4.1.1 parameters (or a PAR `request_uri`) and mandatory PKCE (`code_challenge_method=S256`):
+Start an authorization code flow at `/oauth2/authorize` with `response_type=code` and PKCE `S256`. Use a `GET` query or send the parameters in a `POST` body with `Content-Type: application/x-www-form-urlencoded`. For a pushed request, send only `client_id` and `request_uri` by either method.
+
+A POST request with a nonempty query returns `400`. Keep the local interaction fields `handle`, `username`, `password`, `totp`, and `decision` out of the initial form. A form that mixes client parameters and interaction fields returns `400` without a redirect.
+
+Use a top-level GET navigation to resume a session from another site. Browsers omit the [`SameSite=Lax` session cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie#lax) on cross-site form POST requests.
 
 ```sh
 curl -sS -D - --http2 --cacert fixtures/tls/dev-certificate.pem \
@@ -112,6 +116,7 @@ The endpoint evaluates session state, scopes, resources, step-up authentication,
 
 - **Session detection:** Without a live `__Host-persica-session` cookie, the server renders the sign-in form and sets `__Host-persica-correlator`. A live session skips sign-in and renders consent; invalid or expired cookies fall back to sign-in.
 - **Silent prompt handling:** Under `prompt=none`, missing sign-in redirects with `login_required`, missing consent redirects with `consent_required`, and unsupported account selection redirects with `account_selection_required`.
+- **Scope matching.** Each token must match its registered spelling. For example, `OpenID` is a separate permission from `openid`. Only `openid` requests OpenID Connect.
 - **Default scope resolution:** An omitted `scope` defaults to the client registered scope set when `authorization_details` is absent, or resolves to an empty `Scope` when valid RFC 9396 `authorization_details` is supplied (RFC 9396 section 3.1).
 - **Resource narrowing:** Single or repeated RFC 8707 `resource` parameters narrow access token `aud` claims across `PushedAuthorization` and `ParkedRequest`. Unregistered, empty, relative, fragment, or userinfo values fail closed with `invalid_target`.
 - **Dynamic CIMD clients:** When `[cimd].enabled = true`, `client_id` can carry an HTTPS `ClientMetadataUrl` resolved through `ClientMetadataResolver` under `[cimd]` ceilings. When disabled, URL-formatted `client_id` values answer `400` with zero outbound IO.
@@ -234,7 +239,7 @@ Clients push authorization request parameters directly over TLS 1.3 and HTTP/2 t
 - **DPoP binding:** Accepts `dpop_jkt` form parameters and `DPoP` HTTP headers per RFC 9449 section 10.1, returning `400 invalid_dpop_proof` on mismatch or `400 use_dpop_nonce` with `DPoP-Nonce` when a fresh nonce is required.
 - **Handle storage and response:** Stores only a domain-separated SHA-256 `ParHandleHash` in `ParStore` and answers `201 Created` with `{"request_uri":"urn:ietf:params:oauth:request_uri:<43-char-handle>","expires_in":60}`.
 - **Response headers:** Emits `Content-Type: application/json`, `Cache-Control: no-cache, no-store`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, optional proactive `DPoP-Nonce`, and zero CORS headers.
-- **Redemption at authorize:** `GET /oauth2/authorize?client_id=<id>&request_uri=<uri>` consumes the handle atomically once for the bound `client_id`, refuses extra query parameters or expired handles with `400` and no `Location`, and enforces `require_pushed_authorization_requests`.
+- **Redemption at authorize.** Both [authorization request methods](#authorization-request-processing) consume the same single-use handle for the bound client. Extra parameters and expired handles return `400` without a `Location` header.
 
 ## Token Exchange, Workload Federation, and Refresh Endpoint
 
