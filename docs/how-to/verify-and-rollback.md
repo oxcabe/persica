@@ -106,9 +106,15 @@ The [operations runner](../../crates/xtask/src/cloud_scale.rs) checks readiness,
 cargo xtask package
 ```
 
-The [packaging check](../../crates/xtask/src/package.rs) verifies [which crates can publish](../reference/dependencies.md#workspace-crate-publishability-policy), packages both libraries offline, and checks the server dependency tree. It builds the server with Nix when available. Use `--cargo-only` for a Cargo release build. It checks health and readiness, HTTP/1.1 refusal, live TLS rotation, and clean shutdown. It uploads nothing.
+The [packaging check](../../crates/xtask/src/package.rs) confirms [which crates can publish](../reference/dependencies.md#workspace-crate-publishability-policy). It packages both libraries offline in a fresh directory. After Cargo verifies both, the check replaces each `.crate` file in the Cargo target directory under `package/`. It uploads nothing.
 
-If Cargo reports `no hash listed` while checking a local package, repeat the check in a clean checkout with a fresh build directory. Reusing the same version after a package changes can leave stale files in `target/package/tmp-registry`. Keep the original error for comparison. A failure with fresh artifacts warrants checking the package contents and lockfile.
+Wait for `package: ok` before using the results. A failed check can leave files from an earlier run. To inspect the README that ships with `carozo` in the default target directory, run the following command.
+
+```sh
+tar -xOf target/package/carozo-0.1.0.crate carozo-0.1.0/README.md
+```
+
+The check also inspects the server dependency tree and builds the server with Nix when available. Use `--cargo-only` for a Cargo release build. It tests health, readiness, HTTP/1.1 refusal, live TLS rotation, and clean shutdown.
 
 Use `nix build .#persica` to build the server alone. Building `.#persica-oci` requires Linux or a Linux builder.
 

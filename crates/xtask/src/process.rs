@@ -62,6 +62,12 @@ impl TempWorkDir {
     ///
     /// Returns an error string when directory creation fails.
     pub fn new(label: &str) -> Result<Self, String> {
+        Self::new_in(&env::temp_dir(), label)
+    }
+
+    /// Creates an exclusive private directory on the same filesystem as `parent`
+    /// so the caller can replace a file with a single rename.
+    pub(crate) fn new_in(parent: &Path, label: &str) -> Result<Self, String> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -78,8 +84,7 @@ impl TempWorkDir {
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path =
-                env::temp_dir().join(format!("persica-xtask-{clean_label}-{pid}-{stamp}-{seq}"));
+            let path = parent.join(format!("persica-xtask-{clean_label}-{pid}-{stamp}-{seq}"));
             match create_private_dir_exclusive(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
