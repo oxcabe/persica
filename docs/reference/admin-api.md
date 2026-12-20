@@ -1,6 +1,10 @@
 # Administrative API
 
-The administrative listener serves REST, optional [gRPC](#grpc-transport), and [Prometheus metrics](observability.md#prometheus-metrics). For authenticated requests against a disposable server, see [Manage Registrations and Read Audit Events](../how-to/operate-admin-api-and-metrics.md).
+The administrative listener serves REST, optional [gRPC](#grpc-transport), and [Prometheus metrics](observability.md#prometheus-metrics). To try the API, [set up authenticated requests](../how-to/operate-admin-api-and-metrics.md#connect-to-the-administrative-listener).
+
+- [Create, list, replace, or delete](#registration-operations) a [client](#client-registrations), [principal](#principal-accounts), or [trusted issuer](#trusted-issuers).
+- [Reset a factor or lockout](#factors-and-lockouts), [query audit records](#audit-records), or check [signing keys](#signing-keys) and [TLS certificates](#tls-certificates).
+- Check [error responses](#error-responses) and [partial writes](#partial-writes-and-retries) before retrying a change.
 
 ## Requests and Responses
 
@@ -14,27 +18,25 @@ REST paths below start at `/admin/v1`. For example, `GET /clients` means `GET /a
 
 ## Registration Operations
 
-Each collection supports the same operations. The path variable identifies a single entry. The list field contains an array of entries.
+The three collections use the same operations. A list response contains an array whose name depends on the collection.
 
-| Collection | Path | Item path | List field |
-| --- | --- | --- | --- |
-| [Clients](#client-registrations) | `/clients` | `/clients/{identifier}` | `clients` |
-| [Principals](#principal-accounts) | `/principals` | `/principals/{subject}` | `principals` |
-| [Trusted issuers](#trusted-issuers) | `/trusted-issuers` | `/trusted-issuers/{id}` | `trusted_issuers` |
+- `/clients` lists `clients`. Use `/clients/{identifier}` for one client.
+- `/principals` lists `principals`. Use `/principals/{subject}` for one account.
+- `/trusted-issuers` lists `trusted_issuers`. Use `/trusted-issuers/{id}` for one issuer.
 
 IDs contain 1 to 64 ASCII letters, digits, or characters from `-._~`. REST accepts only raw path segments. An empty segment, `.`, `..`, or a segment containing `%` fails routing with `404`.
 
-| REST request | HTTP success | Client RPC | Principal RPC | Trusted issuer RPC |
-| --- | --- | --- | --- | --- |
-| `GET` collection | `200` page | `ListClients` | `ListPrincipals` | `ListTrustedIssuers` |
-| `POST` collection | `201` entry | `CreateClient` | `CreatePrincipal` | `CreateTrustedIssuer` |
-| `GET` item | `200` entry | `GetClient` | `GetPrincipal` | `GetTrustedIssuer` |
-| `PUT` item | `201` new or `200` replaced entry | `PutClient` | `PutPrincipal` | `PutTrustedIssuer` |
-| `DELETE` item | `204` empty | `DeleteClient` | `DeletePrincipal` | `DeleteTrustedIssuer` |
+| Request | Successful response |
+| --- | --- |
+| `GET` collection | `200` page |
+| `POST` collection | `201` created entry |
+| `GET` item | `200` entry |
+| `PUT` item | `201` new or `200` replaced entry |
+| `DELETE` item | `204` empty body |
 
 Include the ID field named in the item path on POST. On PUT, omit the ID or match the path exactly. A mismatch returns `400` with `invalid_client_id`, `invalid_subject`, or `invalid_trusted_issuer_id`.
 
-The corresponding gRPC methods require the ID in the request. For Put responses, `created` is `true` on insert and defaults to `false` on replacement.
+The [gRPC service](#grpc-transport) uses `ListClients`, `ListPrincipals`, and `ListTrustedIssuers` for collections. For individual entries, combine `Create`, `Get`, `Put`, or `Delete` with `Client`, `Principal`, or `TrustedIssuer`. For example, `PutClient` requires the ID in the request. The response sets `created` to `true` on insert and defaults to `false` on replacement.
 
 **PUT replaces the registration.** Send the full desired settings, including any client authentication material. Omitted settings revert to their defaults except for an existing principal password. [Reconciliation](configuration.md#declarative-reconciliation) reads TOML and local verifier files. API requests carry the verifier strings themselves.
 
@@ -101,16 +103,11 @@ Creating, replacing, or deleting a client refreshes `scopes_supported` and `auth
 
 ### Client Fields
 
-| Field | Rules |
-| --- | --- |
-| `client_type` | Required. Accepts `web` or `native`. |
-| `redirect_uris`, `post_logout_redirect_uris` | Up to 16 distinct URIs per list, each at most 1,024 bytes. Use HTTPS without fragments or `localhost`. Native clients can also use HTTP with a loopback IP literal. Authorization code grants require `redirect_uris`. |
-| `scopes` | Required. Supply 1 to 32 tokens, each up to 128 visible ASCII bytes excluding double quotes and backslashes. Persica sorts and deduplicates the tokens. |
-| `audience` | Required. Supply 1 to 8 absolute URIs with hosts, each at most 512 bytes, without user information or fragments. Persica normalizes scheme, host, and default port. |
-| `authorization_details_types` | Up to 32 distinct case-sensitive strings, each 1 to 128 visible ASCII bytes. |
-| `access_token_lifetime_seconds` | From 1 to 86,400, within the signing key retention window. |
-| `status`, `expires_at_ms`, `owner_contact` | Status defaults to `active`. Expiry must be positive. The contact accepts 1 to 128 printable ASCII bytes. |
-| `max_token_lifetime_seconds`, `tokens_per_minute` | A positive lifetime cap and a quota from 1 to 60,000. The quota requires client authentication. |
+Supply `client_type` (`web` or `native`), `scopes`, and `audience` on every write. Authorization code grants also require `redirect_uris`. See the [registration fields](configuration.md#client-registrations) for scope syntax, URI restrictions, and list sizes. JSON uses arrays for these lists and for `post_logout_redirect_uris` and `authorization_details_types`.
+
+- **Lifetime.** `access_token_lifetime_seconds` accepts 1 to 86,400 within the signing key retention window. A positive `max_token_lifetime_seconds` sets an additional cap.
+- **Lifecycle.** `status` defaults to `active`. Optional `expires_at_ms` must be positive. `owner_contact` takes 1 to 128 printable ASCII bytes.
+- **Quota.** `tokens_per_minute` accepts 1 to 60,000 for an authenticated client. The limit applies [per process](runtime-limits.md#work-per-process).
 
 `grant_types` defaults to `authorization_code` and `refresh_token`. An explicit JSON array must be nonempty and contain no duplicates. An empty repeated field in gRPC selects the default. `issue_refresh_tokens` adds or removes `refresh_token`. The resulting set must remain nonempty.
 
@@ -122,15 +119,12 @@ A delegation policy can include up to 16 `id_jag_targets`. Each requires `target
 
 ### Client Authentication
 
-Choose at most one row. Omitting all authentication fields, including on replacement, selects `none`. Responses never include `secret_verifier`.
+Choose one set of write fields. The response reports the corresponding `auth_method`. Omitting all authentication fields, including on replacement, selects `none`.
 
-| `auth_method` | Write fields |
-| --- | --- |
-| `client_secret_basic` | `secret_verifier` containing `sha256$` followed by the 43-character unpadded base64url digest |
-| `private_key_jwt` | `jwks` containing a public JWK Set object with 1 to 8 unique key IDs and a maximum size of 49,152 bytes |
-| `tls_client_auth` | One of `tls_client_auth_subject_dn`, `tls_client_auth_san_dns`, `tls_client_auth_san_uri`, `tls_client_auth_san_ip`, or `tls_client_auth_san_email` |
-| `self_signed_tls_client_auth` | `mtls_cert_thumbprints` containing up to 8 SHA-256 certificate thumbprints in unpadded base64url |
-| `federated_jwt` | `federated_issuer_id` and `federated_subject_match` using a [subject rule](#trusted-issuers) |
+- `client_secret_basic` requires a `secret_verifier` string. Use `sha256$` followed by the 43-character unpadded base64url digest. Responses omit the verifier.
+- `private_key_jwt` requires `jwks` as a public JWK Set object. It can contain 1 to 8 distinct key IDs and up to 49,152 bytes.
+- `tls_client_auth` uses one [certificate identity](configuration.md#client-certificate-identities). `self_signed_tls_client_auth` uses the `mtls_cert_thumbprints` array instead.
+- `federated_jwt` requires `federated_issuer_id` and `federated_subject_match` with a [subject rule](#trusted-issuers).
 
 Both `dpop_bound_access_tokens` and `tls_client_certificate_bound_access_tokens` default to `false`. Enabling both returns `400 conflicting_token_binding`.
 
@@ -139,7 +133,7 @@ Both `dpop_bound_access_tokens` and `tls_client_certificate_bound_access_tokens`
 - `PUT /clients/{identifier}/jwks` (`UpdateClientJwks`) takes the JWK Set itself, with `keys` as its only top-level field. It replaces the entire set and returns `200` with the updated client. Other authentication methods return `409 not_private_key_jwt`.
 - `PUT /clients/{identifier}/status` (`SetClientStatus`) accepts `{"status":"suspended"}` or `{"status":"active"}`. A typical `200` response is `{"client_id":"catalog","status":"suspended","revoked_grants":0}`. gRPC calls the ID field `identifier`.
 
-Suspending or deleting a client revokes its active grants. Reactivation cannot restore them. Include `"status":"suspended"` in a full replacement to preserve a suspension.
+A successful suspension or deletion revokes the client's active grants. [Check for partial writes](#partial-writes-and-retries) after an error. Reactivation cannot restore them. Include `"status":"suspended"` in a full replacement to preserve a suspension.
 
 ## Principal Accounts
 
@@ -161,16 +155,15 @@ The `200` response omits any previous email address because the replacement omit
 - `name` accepts 1 to 64 visible ASCII bytes. Optional `display_name` accepts 1 to 128 bytes without ASCII control characters.
 - `email` accepts up to 254 visible ASCII bytes with one `@` between nonempty parts. `email_verified` defaults to `false` and requires `email` when true.
 
-Deleting a principal removes the verifier, destroys the sessions, and revokes active grants.
+A successful deletion removes the verifier and factors, destroys the sessions, and revokes active grants. [Check for partial writes](#partial-writes-and-retries) after an error.
 
 ### Factors and Lockouts
 
-| Request | gRPC | Success |
-| --- | --- | --- |
-| `GET /principals/{subject}/factors` | `ListPrincipalFactors` | `200` with enrollment metadata |
-| `DELETE /principals/{subject}/passkeys/{credential_id}` | `DeletePrincipalPasskey` | `204` after removing the passkey identified by its base64url ID |
-| `DELETE /principals/{subject}/totp` | `DeletePrincipalTotp` | `204` after removing TOTP and remaining recovery codes |
-| `DELETE /lockouts/{name}` | `ClearLockout` | `204` even if the sign-in name has no active lockout |
+`GET /principals/{subject}/factors` (`ListPrincipalFactors`) returns `200` with enrollment metadata. The following requests return `204` on success.
+
+- `DELETE /principals/{subject}/passkeys/{credential_id}` (`DeletePrincipalPasskey`) removes the passkey identified by its base64url ID.
+- `DELETE /principals/{subject}/totp` (`DeletePrincipalTotp`) removes TOTP and the remaining recovery codes.
+- `DELETE /lockouts/{name}` (`ClearLockout`) clears the lockout for a sign-in name. It returns `204` even if the name has no active lockout.
 
 The REST factor response contains `totp_enrolled`, nullable `totp_algorithm`, `recovery_codes_remaining`, and `passkeys`. Each passkey has `credential_id`, `algorithm`, `sign_count`, `created_at_ms`, nullable `last_used_at_ms`, and `label`. gRPC groups TOTP data in an optional `totp` message. Use `ClearLockout` when the sign-in name cannot fit in a raw REST path segment.
 
@@ -232,12 +225,12 @@ The same defaults apply to `PUT /trusted-issuers/{id}`. Omitting `enabled` react
 }
 ```
 
-| Optional parameter | Meaning |
-| --- | --- |
-| `limit` | From 1 to 200, default 50 |
-| `after_seq` | Exclusive unsigned 64-bit sequence number |
-| `event` | One exact [event name](../../crates/carozo/src/audit/event.rs), such as `admin_principal_updated` or `trusted_issuer_registered` |
-| `since_ms`, `until_ms` | Inclusive signed 64-bit time bounds on `recorded_at_ms`. The start cannot exceed the end. |
+Use any of these query parameters.
+
+- `limit` accepts 1 to 200 and defaults to 50.
+- `after_seq` excludes records at or below this unsigned 64-bit sequence number.
+- `event` takes one [event name](../../crates/carozo/src/audit/event.rs), such as `admin_principal_updated`.
+- `since_ms` and `until_ms` are inclusive signed 64-bit bounds on `recorded_at_ms`. The start cannot exceed the end.
 
 For the next page, send `after_seq=1` with the same filters. Preserve the integer precision of `next_cursor`. Sequences can have gaps. Stop when the cursor is absent. An unknown event or invalid range returns `400 invalid_query`. The `fields` object varies by event. gRPC serializes it as the string `fields_json`.
 
@@ -245,12 +238,10 @@ For the next page, send `after_seq=1` with the same filters. Preserve the intege
 
 Each request returns `200` with `active_kid` and a `keys` array. POST requests take a body such as `{"kid":"next"}`. Key IDs accept 1 to 64 ASCII letters, digits, or characters from `-._`.
 
-| Request | gRPC | Effect |
-| --- | --- | --- |
-| `GET /keys` | `ListKeys` | Reads lifecycle metadata |
-| `POST /keys/stage` | `StageKey` | Loads `<kid>.pem` and publishes its public key in `/oauth2/jwks`. At most 17 keys can be published. |
-| `POST /keys/promote` | `PromoteKey` | Switches signing and moves the previous active key to `verify_only` |
-| `POST /keys/retire` | `RetireKey` | Removes the key from publication. Active keys and keys within retention return `409`. |
+- `GET /keys` (`ListKeys`) reads lifecycle metadata.
+- `POST /keys/stage` (`StageKey`) loads `<kid>.pem` and publishes its public key. The set holds up to 17 keys.
+- `POST /keys/promote` (`PromoteKey`) switches signing and moves the previous active key to `verify_only`.
+- `POST /keys/retire` (`RetireKey`) removes a key from publication. An active key or one within its retention window returns `409`.
 
 Entries have `kid`, `alg` (`algorithm` in gRPC), `status`, and `created_at_ms`. The `active` status adds `activated_at_ms`. The `verify_only` status adds `deactivated_at_ms` and `retire_at_ms`. The `retired` status adds `retired_at_ms`. The `staged` status adds no timestamp.
 
@@ -279,20 +270,23 @@ Both successful and failed RPCs return HTTP `200` with `application/grpc+proto` 
 
 REST errors with bodies have one field, for example `{"error":"already_exists"}`. Empty responses have no JSON to decode.
 
-| HTTP | gRPC | Condition or REST body |
-| --- | --- | --- |
-| `400` | `3 INVALID_ARGUMENT` | `invalid_request`, `invalid_query`, or a field error such as `invalid_verifier` |
-| `401` | `16 UNAUTHENTICATED` | `unauthorized` with `WWW-Authenticate: Bearer realm="persica-admin"` |
-| `404` | `5 NOT_FOUND` | `not_found` for a missing entry or factor. REST also returns this for an unknown path. |
-| `405` | REST only | Empty body and an `Allow` header |
-| `408` | `4 DEADLINE_EXCEEDED` | Body read timeout. REST closes the connection and returns an empty body. |
-| `409` | `6 ALREADY_EXISTS` | `already_exists` for duplicate IDs, principal names, or issuer URLs |
-| `409` | `9 FAILED_PRECONDITION` | State conflict such as `key_capacity`, `publication_changed`, `cannot_retire_active_key`, or `retention_not_elapsed` |
-| `413` | `8 RESOURCE_EXHAUSTED` | Oversized request. REST returns an empty body. |
-| `415` | REST only | `unsupported_media_type` |
-| `429` | `8 RESOURCE_EXHAUSTED` | `temporarily_unavailable` with `Retry-After` in seconds |
-| `503` | `14 UNAVAILABLE` | Store or publication unavailable. REST returns an empty body except for `tls_bootstrap_pending`. |
+### Request and Authentication Errors
+
+- **`400`** (`3 INVALID_ARGUMENT`) carries `invalid_request`, `invalid_query`, or a field error such as `invalid_verifier`.
+- **`401`** (`16 UNAUTHENTICATED`) carries `unauthorized` and `WWW-Authenticate: Bearer realm="persica-admin"`.
+- **`404`** (`5 NOT_FOUND`) carries `not_found` for a missing entry or factor. An unknown REST path also returns `404`.
+- **`405`** returns an empty body with `Allow` on REST. **`415`** indicates `unsupported_media_type`.
+
+### Conflicts, Limits, and Availability
+
+- **`409`** (`6 ALREADY_EXISTS`) carries `already_exists` for duplicate IDs, principal names, or issuer URLs. State conflicts use `9 FAILED_PRECONDITION`. Check for `key_capacity`, `publication_changed`, `cannot_retire_active_key`, or `retention_not_elapsed`.
+- **`408`** (`4 DEADLINE_EXCEEDED`) indicates a body timeout. REST closes the connection and returns an empty body.
+- **`413`** (`8 RESOURCE_EXHAUSTED`) indicates an oversized request. REST returns an empty body.
+- **`429`** (`8 RESOURCE_EXHAUSTED`) carries `temporarily_unavailable` with `Retry-After` in seconds.
+- **`503`** (`14 UNAVAILABLE`) indicates unavailable storage or publication. REST returns an empty body except for `tls_bootstrap_pending`.
 
 Malformed RPCs, including an HTTP method other than POST, return `3 INVALID_ARGUMENT`. Unsupported gRPC media subtypes, compression, or unknown RPC names return `12 UNIMPLEMENTED`. `13 INTERNAL` indicates an internal failure.
+
+### Partial Writes and Retries
 
 **A failed response can follow a committed write.** Persica saves a client suspension or deletion before revoking grants. Principal deletion precedes session and grant cleanup. After a temporary failure, check for intervening writes before retrying. Repeating the same operation retries cleanup. A repeated deletion can finish cleanup and still return `404` because the entry is already absent.

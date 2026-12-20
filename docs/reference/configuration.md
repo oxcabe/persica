@@ -39,7 +39,7 @@ On a startup failure, `persica` writes a diagnostic to standard error and exits 
 
 ### Private Files and Fixture Exceptions
 
-Use owner-only permissions for private keys, credentials, and verifiers. The private file loader checks the open file for regular-file status, a 64 KiB size limit, UTF-8 text, and mode bits. A group or other permission bit causes a refusal that reports the octal mode. Use `chmod 600` or `chmod 400` for a read-only secret. Missing and unreadable files produce separate path diagnostics.
+Use owner-only permissions for private keys, credentials, and verifiers. The private file loader checks the open file for regular-file status, a 64 KiB size limit, UTF-8 text, and mode bits. A group or other permission bit causes a refusal that reports the octal mode. Use `chmod 600` for owner read and write access or `chmod 400` for read-only access. Missing and unreadable files produce separate path diagnostics.
 
 On a platform that cannot check modes, the loader refuses private files. A fixture option can waive the mode check only for its matching public test material. All such options default to `false`. The loader compares key thumbprints or trimmed verifier and nonce text. It never grants the exception to a different file just because the name matches.
 
@@ -78,7 +78,7 @@ In `[server]`, set both `listen` and `issuer`.
 - `authorization_code_lifetime_seconds` limits the time to exchange a code.
 - `id_token_lifetime_seconds` sets the OpenID Connect ID token lifetime.
 
-All lifetimes must be positive and fit in an unsigned 64-bit count of milliseconds. These settings are optional.
+All lifetimes must be positive and fit in an unsigned 64-bit count of milliseconds. The remaining fields in `[policy]` are optional.
 
 - `parked_request_lifetime_seconds` defaults to `300` and covers an authorization request awaiting sign-in or consent.
 - `session_lifetime_seconds` defaults to `refresh_token_lifetime_seconds`.
@@ -166,7 +166,7 @@ The following four fields are required for every client. The default grants also
 - `scopes` lists 1 to 32 case-sensitive tokens of 1 to 128 visible ASCII bytes each. Exclude double quotes and backslashes. These are the default scopes when the request omits both `scope` and `authorization_details`.
 - `audience` lists 1 to 8 absolute resource URIs with a host, up to 512 bytes each. Omit user information and fragments. The normalized values determine the access token `aud` claim.
 
-The client collection can contain up to 12800 registrations and 1024 distinct discovery scopes.
+The [registration limits](runtime-limits.md#registration-and-session-capacity) depend on the storage mode. They also cap the combined set of scopes published in discovery.
 
 #### Redirect and Logout Addresses
 

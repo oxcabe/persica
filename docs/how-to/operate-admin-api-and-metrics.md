@@ -85,7 +85,7 @@ curl -q --config admin.curl https://localhost:8443/admin/v1/clients/catalog
 
 To replace `catalog`, send the full registration to `PUT /admin/v1/clients/catalog`. Edit the original request body because the response includes read-only fields such as `confidential` and `auth_method`. Persica updates discovery when the supported scopes change.
 
-Before deleting a registration, review the [administrative endpoints](../reference/http-endpoints.md#isolated-administrative-and-metrics-listener). Deleting a client revokes its active grants.
+Deleting a client revokes its active grants. Review the [registration operations](../reference/admin-api.md#registration-operations) before deleting a registration. If a request fails, [check which changes took effect](../reference/admin-api.md#partial-writes-and-retries) before retrying.
 
 ### Create a Principal
 
@@ -205,7 +205,7 @@ PERSICA_ADMIN_TOKEN=$(cat admin.token) grpcurl -cacert ca-cert.pem \
   localhost:8443 grpc.health.v1.Health/Check
 ```
 
-A ready service returns `{"status":"SERVING"}`. For other calls, see the [service definition](../../proto/persica/admin/v1/admin.proto) and [list of methods](../reference/http-endpoints.md#optional-administrative-grpc-surface). To disable gRPC, remove `grpc_enabled` and restart Persica.
+A ready service returns `{"status":"SERVING"}`. For other calls, see the [service definition](../../proto/persica/admin/v1/admin.proto) and [list of methods](../reference/admin-api.md#grpc-transport). To disable gRPC, remove `grpc_enabled` and restart Persica.
 
 ## Collect Prometheus Metrics
 
@@ -237,6 +237,6 @@ scrape_configs:
 
 Run `promtool check config prometheus.yml`. If the check succeeds, reload Prometheus. After the first scrape, query `up{job="persica"}` and `persica_ready{job="persica"}`. A value of `1` for both confirms that Prometheus can collect metrics and Persica is ready.
 
-Use the [metric families](../reference/http-endpoints.md#published-prometheus-metric-families) to monitor sign-in lockouts, rate limits, audit write failures, and gRPC errors.
+Use the [metric families](../reference/observability.md#prometheus-metrics) to monitor sign-in lockouts, rate limits, audit write failures, and gRPC errors.
 
 When you [rotate the administrative token](manage-keys-and-tls.md#replace-the-administrative-token), update Prometheus and every other caller. Removing the `[admin]` table and restarting Persica disables HTTP administration, gRPC, and metrics.

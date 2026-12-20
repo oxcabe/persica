@@ -1,17 +1,24 @@
 # Persica Reference
 
-Use these pages to check a value, a response, or a supported feature. For instructions, choose a [how-to guide](../how-to/README.md).
+Look up a request, a setting, or a supported feature. For instructions, choose a [how-to guide](../how-to/README.md).
 
-## Applications and Operations
+## Application Integration
 
-- [OpenID Connect compatibility](conformance-profile.md) covers client requirements, exclusions, and local checks.
-- [Server configuration](configuration.md) defines CLI arguments, TOML fields, defaults, and startup errors.
-- [HTTP endpoints](http-endpoints.md) describes request fields, response codes, headers, and cookies.
-- [State and reloads](state-and-reloads.md) identifies which changes survive a restart and which files each replica needs.
-- [Failure analysis](failure-analysis.md) matches symptoms to checks and corrective actions.
+- Check [OpenID Connect compatibility](conformance-profile.md) for client requirements, exclusions, and local checks.
+- Look up [public HTTP endpoints](http-endpoints.md), including request and response fields, cookies, and browser origin rules.
+- Find JSON and gRPC operations, credentials, pagination rules, and errors in the [administrative API](admin-api.md).
+
+## Server Operation
+
+- Look up `persica` commands, required options, and exit status in the [command-line reference](cli.md).
+- Check TOML fields, defaults, and [reconciliation rules](configuration.md#declarative-reconciliation) in [server configuration](configuration.md).
+- Find out [what survives a restart](state-and-reloads.md) and which files each replica needs.
+- Check [connection and storage limits](runtime-limits.md) for deadlines and capacities.
+- Interpret [logs, metrics, and traces](observability.md) from each process.
+- Match symptoms to checks and corrective actions in [failure analysis](failure-analysis.md).
 
 ## Evidence and Dependencies
 
-- [Benchmarks](benchmarks.md) lists measured results, targets, and test conditions.
-- [Specifications](specifications.md) maps protocol features to standards and drafts.
-- [Dependencies](dependencies.md) records package versions, Rust requirements, and each dependency's role.
+- Compare [benchmark results](benchmarks.md) with targets and test conditions.
+- Find the [specifications](specifications.md) behind protocol features.
+- Look up [dependency versions](dependencies.md), Rust requirements, and each package's role.

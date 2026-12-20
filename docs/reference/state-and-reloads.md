@@ -22,11 +22,11 @@ Without `[store]`, each process rebuilds its registrations and signing state fro
 
 Startup inserts missing clients, principals, and trusted issuers. It leaves existing database records in place. Editing an initial password verifier and restarting cannot reset an existing principal's password. A deleted registration can return on restart if a startup entry still names it.
 
-- To change a stored entry, use [administrative operations](../how-to/operate-admin-api-and-metrics.md) or [reconciliation](configuration.md#declarative-reconciliation). Read it back and test its effective permissions.
+- To change a stored entry, use [administrative operations](admin-api.md#registration-operations) or [reconciliation](configuration.md#declarative-reconciliation). Read it back and test its effective permissions.
 - To remove an entry, also remove it from startup and desired configuration on every replica. Check the effect on sessions and grants separately.
 - To change the administrative bearer token, replace the local verifier and reload each process. The raw token stays with the callers.
 
-A reconciliation run can leave earlier writes in place if a later request fails. An error after a mutation can also leave work outstanding. Inspect current state before retrying.
+A reconciliation run can leave earlier writes in place if a later request fails. An error after a mutation can also leave work outstanding. [Inspect current state before retrying](admin-api.md#partial-writes-and-retries).
 
 ## Signing Keys
 

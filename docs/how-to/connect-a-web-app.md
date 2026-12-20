@@ -77,4 +77,4 @@ cargo nextest run --locked -p persica-server --test e2e_protocols \
 
 The [test client](../../crates/persica-testkit/src/suites/conformance.rs) uses a separate issuer on a free port and public test credentials. It checks the callback, ID token, UserInfo subject, and sign-out redirect. It needs no running application or browser.
 
-If registration fails, check the [client fields](../reference/configuration.md) and verifier permissions. To remove the test client, remove its entry and restart the in-memory server, or delete its stored registration through the administrative API. Delete the test secret and verifier when you finish.
+If registration fails, check the [client fields](../reference/configuration.md#client-registrations) and verifier permissions. To remove the test client, remove its entry and restart the in-memory server, or delete its stored registration through the administrative API. Delete the test secret and verifier when you finish.
