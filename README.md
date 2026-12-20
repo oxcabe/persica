@@ -4,7 +4,7 @@
 [![Rust MSRV](https://img.shields.io/badge/rust-1.94%2B-5B5751?style=flat)](Cargo.toml)
 [![Unsafe Code](https://img.shields.io/badge/unsafe-forbid-5B5751?style=flat)](Cargo.toml)
 
-Persica is a self-hosted, headless OAuth 2.1 and OpenID Connect identity provider. It issues and verifies tokens for browser users, backend services, and automated workloads from a single deployable binary, with strong defaults and a small codebase you can audit.
+Persica is a self-hosted identity provider for browser users, backend services, and automated workloads. One binary serves a [restricted OAuth and OpenID Connect profile](docs/reference/conformance-profile.md) with headless administration.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/overview-dark.svg">
@@ -14,28 +14,28 @@ Persica is a self-hosted, headless OAuth 2.1 and OpenID Connect identity provide
 
 ## Why Persica Exists
 
-General-purpose identity suites bundle web admin portals, legacy federation protocols, and multi-tenant state into large deployments that are hard to automate and audit. Writing OAuth 2.1 and OpenID Connect handlers by hand goes the other way and invites subtle cryptographic and protocol bugs.
+Persica serves one trust domain and one root HTTPS issuer per process. Operators can manage clients and principals from a terminal or reconcile declarative configuration as part of a deployment.
 
-Persica takes a narrower path. One process serves one trust domain and one root HTTPS issuer, managed strictly through an isolated REST and gRPC API, offline CLI commands, and declarative `persica reconcile`.
+The browser interface covers end-user authentication and consent. Administration uses an isolated REST and gRPC API, offline CLI commands, and declarative `persica reconcile`.
 
-All protocol logic lives inside `carozo`, a pure-Rust library with zero IO, zero ambient clocks, and zero ambient entropy. Network listeners, cryptography providers, and PostgreSQL storage live in `persica-server`, keeping the security boundary explicit and testable. Read [System Architecture](docs/architecture/architecture.md) for the full design and deliberate scope boundaries.
+The `carozo` protocol core takes time, randomness, and storage as explicit inputs. The server connects it to network listeners, cryptographic providers, and PostgreSQL. Read [System Architecture](docs/architecture/architecture.md) for the design and scope boundaries.
 
 ## Core Capabilities
 
 Persica focuses on five operational areas:
 
-- **Modern browser sign-in:** OAuth 2.1 with mandatory PKCE, OpenID Connect, WebAuthn passkeys, TOTP multi-factor authentication, and minimal built-in login and consent pages.
-- **Service and workload identity:** Asymmetric service authentication, proof-of-possession tokens, mutual TLS with SPIFFE trust-domain isolation, workload federation, and MCP agent authorization.
-- **Headless administration:** Manage clients, principals, and trust policies through an isolated REST and unary gRPC API, offline CLI commands, and declarative `persica reconcile`, with no admin web dashboard.
-- **Modern transport and cryptography:** TLS 1.3 over HTTP/2 with built-in automatic HTTPS, zero-downtime key rotation, and hybrid post-quantum protection in pure Rust with zero `unsafe` code, C, or assembly.
-- **Stateless operations:** Run in memory for local evaluation or scale stateless replicas over PostgreSQL 18 with Prometheus metrics, structured JSON logs, and OpenTelemetry trace export.
+- **Browser sign-in.** Use authorization codes with mandatory PKCE, OpenID Connect, WebAuthn passkeys, TOTP multi-factor authentication, and built-in login and consent pages.
+- **Service and workload identity.** Authenticate services with asymmetric keys, mutual TLS, or workload federation. Use proof-of-possession tokens and MCP agent authorization for delegated access.
+- **Headless administration.** Register clients, manage principals, and configure trust policies through the administrative API or `persica reconcile`.
+- **Transport and signing.** Persica serves HTTP/2 over TLS 1.3, supports automatic HTTPS and hybrid post-quantum key exchange, and publishes multiple signing keys during rotation. Each workspace crate forbids `unsafe` code.
+- **Storage and operations.** Use in-memory storage for local evaluation or PostgreSQL 18 for durable state. Monitor the server through Prometheus metrics, structured JSON logs, and OpenTelemetry traces.
 
 ## Project Status and Scope
 
 Review these project boundaries before deploying Persica:
 
 - **Pre-1.0 and pre-audit:** Persica and Carozo have not yet undergone an independent third-party cryptographic or security audit. Review [Threat Model](docs/architecture/threat-model.md) before production deployment.
-- **Single trust domain per process:** Persica deliberately excludes multi-tenant realms, SAML 2.0, LDAP or SCIM directories, embedded scripting, and SQLite. Read [Deliberate Scope Boundaries](docs/architecture/architecture.md#deliberate-scope-boundaries) for the complete list.
+- **Deployment scope.** Each process serves one trust domain. Replicas share PostgreSQL state but publish discovery metadata and signing keys locally. Coordinate configuration and key changes on every replica. See [System Architecture](docs/architecture/architecture.md).
 - **Reusable protocol library:** The zero-IO protocol core ([`carozo`](crates/carozo/README.md)) and cryptographic primitives ([`carozo-crypto`](crates/carozo-crypto/README.md)) live as separate pure-Rust crates for teams auditing or embedding the engine directly.
 
 ## Running Persica Locally
@@ -74,4 +74,4 @@ Start from the goal-oriented [Documentation Hub](docs/README.md), or open a sect
 | Reference | CLI flags, TOML schema, HTTP routes, benchmarks, and standards | [Reference Index](docs/reference/README.md) |
 | Architecture | System design, domain model, port contracts, and threat model | [Architecture Index](docs/architecture/README.md) |
 
-Governance and release documents live at the repository root: [Security Policy](SECURITY.md), [Contributing Guide](CONTRIBUTING.md), [Changelog](CHANGELOG.md), and [Apache-2.0 License](LICENSE).
+See the [Security Policy](SECURITY.md), [Contributing Guide](CONTRIBUTING.md), [Changelog](CHANGELOG.md), [Apache-2.0 License](LICENSE), and [third-party asset notices](docs/assets/NOTICE.txt).
