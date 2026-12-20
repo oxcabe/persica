@@ -135,9 +135,9 @@ pub async fn run(root: &Path) -> Result<(), String> {
         .args(["migrate", "--config"])
         .arg(&cfg_path);
     let mig1_out = run_checked_async(&mut mig1, "persica migrate (initial)").await?;
-    if !mig1_out.contains("\"schema_version\":12")
-        || !mig1_out.contains("\"newly_applied\":12")
-        || !mig1_out.contains("\"total_migrations\":12")
+    if !mig1_out.contains("\"schema_version\":13")
+        || !mig1_out.contains("\"newly_applied\":13")
+        || !mig1_out.contains("\"total_migrations\":13")
     {
         return Err(format!(
             "verify-postgres: unexpected initial migrate output:\n{mig1_out}"
@@ -150,12 +150,12 @@ pub async fn run(root: &Path) -> Result<(), String> {
         .args(["migrate", "--config"])
         .arg(&cfg_path);
     let mig2_out = run_checked_async(&mut mig2, "persica migrate (idempotent)").await?;
-    if !mig2_out.contains("\"newly_applied\":0") || !mig2_out.contains("\"schema_version\":12") {
+    if !mig2_out.contains("\"newly_applied\":0") || !mig2_out.contains("\"schema_version\":13") {
         return Err(format!(
             "verify-postgres: repeated migrate was not idempotent:\n{mig2_out}"
         ));
     }
-    println!("ok: persica migrate initialized schema_version=12 and proved idempotent");
+    println!("ok: persica migrate initialized schema_version=13 and proved idempotent");
 
     // Start persica against iam_backup_live.
     let mut server = PersicaProcess::spawn(
@@ -872,7 +872,7 @@ fn assert_restored_sql_counts(socket_dir: &Path) -> Result<(), String> {
         "SELECT schema_version FROM instance WHERE id = 1",
     )?;
 
-    if totp != "1" || recovery != "8" || challenge < 1 || svc != "1" || par < 1 || version != "12" {
+    if totp != "1" || recovery != "8" || challenge < 1 || svc != "1" || par < 1 || version != "13" {
         return Err(format!(
             "restored DB rows mismatch (totp={totp} recovery={recovery} challenge={challenge} svc={svc} par={par} version={version})"
         ));

@@ -69,7 +69,7 @@ pub(super) async fn dispatch_rpc(
             handle_delete_principal_totp(control, payload, now).await
         }
         GrpcMethod::ClearLockout => handle_clear_lockout(control, payload, now).await,
-        GrpcMethod::ListKeys => handle_list_keys(control, payload),
+        GrpcMethod::ListKeys => handle_list_keys(control, payload).await,
         GrpcMethod::StageKey => {
             handle_key_transition(control, KeyTransition::Stage, payload, now).await
         }
@@ -469,9 +469,9 @@ async fn handle_clear_lockout(
     Ok(Vec::new())
 }
 
-fn handle_list_keys(control: &AdminControl, payload: &[u8]) -> Result<Vec<u8>, RpcError> {
+async fn handle_list_keys(control: &AdminControl, payload: &[u8]) -> Result<Vec<u8>, RpcError> {
     codec::decode_empty_request(payload).map_err(RpcError::from_proto)?;
-    let snapshot = control.list_keys();
+    let snapshot = control.list_keys().await.map_err(RpcError::from_admin)?;
     Ok(ops::encode_key_ring_response(&snapshot))
 }
 

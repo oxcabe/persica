@@ -23,6 +23,20 @@ use carozo::{ClientAuth, ClientId, ClientSecretError, ClientSecretHash, ClientSp
 use crate::config::ClientSecretConfig;
 use crate::file_mode::{ModeRefusal, PrivateFile, ReadError};
 
+/// The registered policy cannot outlive verification of the key selected
+/// for this request. Delegation targets can have independent ID-JAG limits.
+pub(crate) fn fits_retention(client: &carozo::Client, retention: carozo::Lifetime) -> bool {
+    client
+        .access_token_lifetime_override()
+        .is_none_or(|ttl| ttl <= retention)
+        && client.delegation_policy().is_none_or(|policy| {
+            policy
+                .id_jag_targets()
+                .iter()
+                .all(|target| target.max_lifetime() <= retention)
+        })
+}
+
 /// The correction printed when a verifier file grants group or world bits.
 const MODE_CORRECTION: &str = "run chmod 600 on the file";
 

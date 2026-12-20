@@ -591,8 +591,8 @@ fn run_workloads_mode(label: &str, pg_url: Option<&str>) {
             "persica migrate failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(
-            stdout.contains("\"schema_version\":12") || stderr.contains("\"schema_version\":12"),
-            "migrate must report schema_version=12:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            stdout.contains("\"schema_version\":13") || stderr.contains("\"schema_version\":13"),
+            "migrate must report schema_version=13:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 

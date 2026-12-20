@@ -445,13 +445,18 @@ impl Config {
     }
 
     /// Returns the longest token lifetime across deployment defaults and all
-    /// registered client access-token lifetime overrides.
+    /// registered client access-token overrides and delegation targets.
     #[must_use]
     pub fn longest_token_lifetime(&self) -> Lifetime {
         let mut max_ms = self.policy.longest_token_lifetime().as_millis();
         for client in &self.clients {
             if let Some(override_lifetime) = client.access_token_lifetime {
                 max_ms = max_ms.max(override_lifetime.as_millis());
+            }
+            if let Some(policy) = &client.delegation_policy {
+                for target in policy.id_jag_targets() {
+                    max_ms = max_ms.max(target.max_lifetime().as_millis());
+                }
             }
         }
         if let Some(cimd_lifetime) = self

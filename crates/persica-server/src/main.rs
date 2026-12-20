@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use carozo::{AuditEvent, AuditSink, AuditTrail, Issuer, KeyDirectory, Signer};
+use carozo::{AuditEvent, AuditSink, AuditTrail, Issuer};
 use persica_server::acme::{
     AcmeCryptoBox, AcmeManager, AcmeStorage, FileAcmeStorage, PostgresAcmeStorage,
 };
@@ -144,17 +144,10 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         )?),
         None => None,
     };
-    let file_keys = Arc::new(FileKeys::load_at(
-        config.keys(),
-        startup_now,
-        config.longest_token_lifetime(),
-    )?);
     let branding_cfg = config.branding().clone();
     let branding = tokio::task::spawn_blocking(move || BrandingAssets::load(&branding_cfg))
         .await
         .map_err(|error| format!("branding asset loading task failed: {error}"))??;
-    let directory: Arc<dyn KeyDirectory> = file_keys.clone();
-    let signer: Arc<dyn Signer> = file_keys.clone();
     // The capabilities are built from the same configuration that the endpoint
     // pages describe, so a request reaches the clients and the principals that the
     // operator registered, and the credential check runs under the bounded pool
@@ -207,24 +200,14 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         TlsConfig::Files(_) | TlsConfig::Internal(_) => None,
     };
-    if let Some(store) = store_handle.as_ref() {
-        store
-            .sync_signing_keys(
-                file_keys.active_signing_key().key_id(),
-                &file_keys.public_key_set(),
-                composition::system_clock(),
-                config.longest_token_lifetime(),
-            )
-            .await?;
-    }
     let store_mode = if store_handle.is_some() {
         "postgres"
     } else {
         "memory"
     };
-    let mut routes = Routes::new(&config, directory, signer, adapters)
-        .await?
-        .with_branding(branding);
+    let (routes, file_keys) = Routes::from_config(&config, adapters).await?;
+    let startup_key = file_keys.active();
+    let mut routes = routes.with_branding(branding);
     if let Some(exporter) = telemetry_exporter.as_ref() {
         routes = routes.with_telemetry(exporter.clone());
     }
@@ -371,6 +354,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     };
     let (stop_reloader, reloader_handle) = spawn_sighup_reloader(
         path.clone(),
+        config.longest_token_lifetime(),
         file_keys,
         reload_routes,
         reload_tls,
@@ -391,7 +375,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             admin_grpc,
             mtls_address = mtls_address_display.as_deref().unwrap_or(""),
             issuer = %config.issuer(),
-            key = %config.keys().active(),
+            key = %startup_key,
             clients = config.clients().len(),
             accounts = config.principals().accounts().len(),
             store = store_mode,
@@ -406,7 +390,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             %address,
             mtls_address = mtls_address_display.as_deref().unwrap_or(""),
             issuer = %config.issuer(),
-            key = %config.keys().active(),
+            key = %startup_key,
             clients = config.clients().len(),
             accounts = config.principals().accounts().len(),
             store = store_mode,
@@ -746,6 +730,7 @@ fn spawn_mtls_trust_manager(
 #[allow(clippy::too_many_arguments)]
 fn spawn_sighup_reloader(
     config_path: std::path::PathBuf,
+    retention: carozo::Lifetime,
     file_keys: Arc<FileKeys>,
     routes: Arc<Routes>,
     tls: Tls,
@@ -800,12 +785,14 @@ fn spawn_sighup_reloader(
                             }
                         };
                     let now = composition::system_clock();
+                    // SIGHUP does not replace the live issuer or token policy.
+                    // Keep the retention floor of the policy issuing tokens.
                     match routes
                         .reload_keys(
                             &file_keys,
                             reloaded.keys(),
                             now,
-                            reloaded.longest_token_lifetime(),
+                            retention,
                         )
                         .await
                     {
@@ -814,7 +801,7 @@ fn spawn_sighup_reloader(
                                 cfg.update_keys(
                                     reloaded.keys().directory().to_path_buf(),
                                     reloaded.keys().accept_fixture_key(),
-                                    reloaded.longest_token_lifetime(),
+                                    retention,
                                 );
                             }
                             tracing::info!(
@@ -969,6 +956,7 @@ fn spawn_sighup_reloader(
 #[allow(clippy::too_many_arguments)]
 fn spawn_sighup_reloader(
     _config_path: std::path::PathBuf,
+    _retention: carozo::Lifetime,
     _file_keys: Arc<FileKeys>,
     _routes: Arc<Routes>,
     _tls: Tls,

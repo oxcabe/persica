@@ -17,7 +17,7 @@ use sqlx::postgres::{PgConnection, PgPool};
 use super::{StoreError, sanitize_sqlx_error};
 
 /// Schema version expected once all embedded SQL migrations are applied.
-pub const EXPECTED_SCHEMA_VERSION: i32 = 12;
+pub const EXPECTED_SCHEMA_VERSION: i32 = 13;
 
 /// Builds the embedded SQL migration set compiled into `persica-server`.
 ///
@@ -108,6 +108,13 @@ pub fn migrator() -> Migrator {
             Cow::Borrowed("hardening_indexes_and_scopes"),
             MigrationType::Simple,
             include_str!("../../migrations/0012_hardening_indexes_and_scopes.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            13,
+            Cow::Borrowed("publication_revisions"),
+            MigrationType::Simple,
+            include_str!("../../migrations/0013_publication_revisions.sql").into_sql_str(),
             false,
         ),
     ])

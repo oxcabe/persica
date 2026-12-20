@@ -243,7 +243,7 @@ fn postgres_checks_the_issuer_and_migration_history_together() {
             "UPDATE _sqlx_migrations SET success = false WHERE version = 3",
             "UPDATE _sqlx_migrations SET checksum = 'changed' WHERE version = 1",
             "DELETE FROM _sqlx_migrations WHERE version = 5",
-            "UPDATE _sqlx_migrations SET version = 999 WHERE version = 12",
+            "UPDATE _sqlx_migrations SET version = 999 WHERE version = 13",
             "DELETE FROM instance",
         ] {
             sqlx::query(change).execute(&pool).await.unwrap();
@@ -297,23 +297,23 @@ fn postgres_startup_refusals_and_idempotent_migrate() {
         "unmigrated startup refusal must name persica migrate:\n{unmigrated_out}"
     );
 
-    // 2. `migrate` initializes an empty database to schema_version=12 and is idempotent.
+    // 2. `migrate` initializes an empty database to schema_version=13 and is idempotent.
     let (ok, migrate_1) =
         run_persica_command(&["migrate", "--config"], &config_path, Some(db.url()));
     assert!(ok, "initial migrate must succeed:\n{migrate_1}");
     assert!(
-        migrate_1.contains("\"newly_applied\":12")
-            && migrate_1.contains("\"schema_version\":12")
-            && migrate_1.contains("\"total_migrations\":12"),
-        "initial migrate must report newly_applied=12, schema_version=12, total_migrations=12:\n{migrate_1}"
+        migrate_1.contains("\"newly_applied\":13")
+            && migrate_1.contains("\"schema_version\":13")
+            && migrate_1.contains("\"total_migrations\":13"),
+        "initial migrate must report newly_applied=13, schema_version=13, total_migrations=13:\n{migrate_1}"
     );
 
     let (ok, migrate_2) =
         run_persica_command(&["migrate", "--config"], &config_path, Some(db.url()));
     assert!(ok, "repeated migrate must succeed:\n{migrate_2}");
     assert!(
-        migrate_2.contains("\"newly_applied\":0") && migrate_2.contains("\"schema_version\":12"),
-        "repeated migrate must be idempotent at schema_version=12:\n{migrate_2}"
+        migrate_2.contains("\"newly_applied\":0") && migrate_2.contains("\"schema_version\":13"),
+        "repeated migrate must be idempotent at schema_version=13:\n{migrate_2}"
     );
 
     // Verify expected schema tables, columns, and schema_version directly in PostgreSQL.
@@ -381,7 +381,7 @@ fn postgres_startup_refusals_and_idempotent_migrate() {
                 .fetch_one(&pool)
                 .await
                 .expect("query instance schema_version");
-        assert_eq!(schema_version, 12);
+        assert_eq!(schema_version, 13);
     });
 
     // 3. Startup refuses a mismatched issuer against the migrated database.
@@ -582,7 +582,7 @@ fn postgres_process_restarts_code_replay_and_protocol_suites() {
     let (ok, migrate_out) =
         run_persica_command(&["migrate", "--config"], &config_path, Some(db.url()));
     assert!(ok, "migrate failed:\n{migrate_out}");
-    assert!(migrate_out.contains("\"schema_version\":12"));
+    assert!(migrate_out.contains("\"schema_version\":13"));
 
     let spawn_pg_server = || {
         let server = TestServer::builder()
@@ -1000,8 +1000,8 @@ accept_fixture_key = false
         run_persica_command(&["migrate", "--config"], &cfg_path, Some(db.url()));
     assert!(ok, "PQC migrate failed:\n{migrate_out}");
     assert!(
-        migrate_out.contains("\"schema_version\":12"),
-        "migrate must report schema_version=12:\n{migrate_out}"
+        migrate_out.contains("\"schema_version\":13"),
+        "migrate must report schema_version=13:\n{migrate_out}"
     );
 
     let server = TestServer::builder()

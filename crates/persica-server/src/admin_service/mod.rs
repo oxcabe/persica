@@ -464,7 +464,7 @@ impl AdminRoutes {
             AdminResolution::Found(AdminRoute::Lockout(name)) => {
                 self.clear_lockout_handler(name, now).await
             }
-            AdminResolution::Found(AdminRoute::Keys) => self.list_keys_handler(),
+            AdminResolution::Found(AdminRoute::Keys) => self.list_keys_handler().await,
             AdminResolution::Found(AdminRoute::KeyStage) => {
                 self.key_transition_handler(KeyTransition::Stage, headers, body, close, now)
                     .await
@@ -947,9 +947,11 @@ impl AdminRoutes {
         }
     }
 
-    fn list_keys_handler(&self) -> Response<ResponseBody> {
-        let snapshot = self.control.list_keys();
-        json_body(StatusCode::OK, &KeyListResponse::from_snapshot(&snapshot))
+    async fn list_keys_handler(&self) -> Response<ResponseBody> {
+        match self.control.list_keys().await {
+            Ok(snapshot) => json_body(StatusCode::OK, &KeyListResponse::from_snapshot(&snapshot)),
+            Err(error) => admin_error_response(error),
+        }
     }
 
     async fn key_transition_handler<B>(
