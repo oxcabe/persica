@@ -39,20 +39,17 @@ pub const DEFAULT_LIST_LIMIT: u16 = 50;
 /// Maximum page limit for bounded administrative listing operations.
 pub const MAX_LIST_LIMIT: u16 = 200;
 
-/// The future that every asynchronous port method returns.
+/// The boxed future returned by an asynchronous port method.
 ///
-/// A method that is `async fn` or returns `impl Future` is not callable through
-/// a trait object, and every port is held as a trait object in a capability
-/// context. The alias erases the future, which costs one small allocation per
-/// call.
+/// The port implementation must be `Send + Sync`. Its future must be `Send`
+/// and can borrow the port for `'a`. Callers can await it through a trait
+/// object without knowing the concrete future type.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The output carries [`Unavailable`] rather than [`crate::Fault`], so an
-/// adapter cannot report a core invariant violation, and a caller cannot
-/// mistake an outage for a protocol denial. The lifetime ties the future to the
-/// capability alone, because every argument is owned, so a caller never holds
-/// a borrowed input across an await.
+/// Report a capability failure as [`Unavailable`]. If the operation cannot
+/// continue, the core returns a [`crate::Fault`]. Keep capability failures
+/// separate from protocol denials.
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Unavailable>> + Send + 'a>>;
 
 /// The capability to produce a signature over a byte string with a named key.
@@ -78,16 +75,13 @@ pub trait Signer: Send + Sync {
     fn sign(&self, key: KeyId, input: SigningInput) -> PortFuture<'_, Signature>;
 }
 
-/// The capability to publish the verification key set.
+/// Supplies the verification keys for discovery and token verification.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The capability publishes every key that is not retired, including a key that
-/// no longer signs, because a token that a retired key issued stays valid until
-/// it expires. It publishes public material only, so a disclosure through the
-/// published document exposes no signing capability. The order is the
-/// publication order, so an operator can read which key the server signs with
-/// first.
+/// Return only public material. Include staged keys and keys retained for
+/// verification alongside active keys. Preserve publication order. Callers
+/// cannot infer which key signs new tokens from its position in the set.
 pub trait KeyDirectory: Send + Sync {
     /// Returns the verification key set.
     ///
@@ -732,11 +726,11 @@ pub trait CredentialCheck: Send + Sync {
     ///
     /// # Security invariant
     ///
-    /// The comparison runs over the whole verifier and the whole password, and
-    /// the verdict states whether they match and nothing about why they do not.
-    /// An implementation that cannot start the check within its concurrency
-    /// bound reports [`Verdict::Busy`] rather than [`Unavailable`], so a
-    /// saturated service answers with backpressure instead of an outage.
+    /// Compare the credential without disclosing any password bytes.
+    /// Keep a mismatch and an unusable verifier distinct for auditing, and
+    /// present a single refusal externally. If the check cannot start within
+    /// the concurrency bound, return [`Verdict::Busy`]. Report a capability
+    /// failure as [`Unavailable`].
     fn check(
         &self,
         verifier: CredentialVerifier,

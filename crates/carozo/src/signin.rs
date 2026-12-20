@@ -1,76 +1,28 @@
-//! The sign-in form, and the decision that authenticates a principal.
+//! Check the sign-in form and decide the next step for the browser.
 //!
-//! This module is the second use case of the authorization code grant. It reads
-//! the body of the sign-in form, checks the submitted credential, and either
-//! answers with the consent view or refuses the attempt. The consent decision,
-//! the redirect, and the code exchange are later use cases, and this module
-//! implements none of them.
+//! # Check Order
 //!
-//! # The Checks and Their Order
+//! 1. Parse the submitted name and handle. Either can fail before the limiter.
+//! 2. Count the attempt against the submitted name before checking the
+//!    directory. Reject an oversized password before lookup.
+//! 3. Resolve the principal and verifier. For an enrolled second factor,
+//!    check the submitted code without consuming it. A failed precheck
+//!    saves a password verification.
+//! 4. Check the password through [`crate::CredentialCheck`]. If the principal
+//!    or verifier is missing, use a dummy verifier at the configured cost.
+//! 5. After a match, call [`crate::Sessions::admit`] to check the parked
+//!    request and its required authentication strength. An unmet requirement
+//!    consumes the request without creating a session.
+//! 6. After admission, consume any verified second factor. If consumption
+//!    fails, attempt to remove the new session and consent handle.
+//! 7. On success, attempt to clear the counter and return the consent view
+//!    with [`AuditEvent::SigninSucceeded`].
 //!
-//! The order is part of the decision, because the audit trail records it and
-//! because one check exists to keep another from answering:
+//! # Security Invariant
 //!
-//! 1. The submitted name parses as a [`PrincipalName`]. An empty value, an
-//!    oversized one, and a byte outside the alphabet produce the refusal that a
-//!    wrong password produces, so the answer cannot separate the two.
-//! 2. The submitted handle parses as a [`ParkedHandle`]. A value that is not a
-//!    minted handle names no request, and the attempt never reaches a credential.
-//! 3. The attempt limiter counts the attempt, keyed on the submitted name. This
-//!    check runs before the directory is consulted, so the count is the same for
-//!    a name that exists and one that does not, and a limited answer cannot
-//!    confirm that a principal exists.
-//! 4. The directory resolves the name, and then the verifier of that principal.
-//!    When the name is unknown or has no stored verifier, the use case still
-//!    verifies the submitted password against a configured-cost Argon2id dummy
-//!    verifier so unknown accounts preserve timing and saturation parity.
-//! 5. [`crate::CredentialCheck`] answers a closed [`crate::Verdict`], and
-//!    [`crate::Verdict::Rejected`] and [`crate::Verdict::Unusable`] become one
-//!    refusal. The capability is reached through a port rather than inline in
-//!    this module so the adapter owns concurrency bounds and worker isolation.
-//!    A capability that refuses to start the check within its own bound answers
-//!    [`SigninOutcome::Busy`] and records [`AuditEvent::CredentialCheckBusy`].
-//! 6. The entropy capability mints a session identifier and a fresh consent
-//!    handle, and [`crate::Sessions::admit`] atomically verifies that the
-//!    submitted handle is live and awaiting sign-in, consumes it, creates the
-//!    session, and parks the request at [`crate::ParkedStep::AwaitingConsent`]
-//!    under the fresh handle. A handle that names no eligible live request
-//!    returns [`SigninOutcome::Refused`] without clearing the attempt counter
-//!    or emitting [`AuditEvent::SigninSucceeded`].
-//! 7. After admission commits, the use case clears the attempt count for the
-//!    authenticated name and records [`AuditEvent::SigninSucceeded`].
-//!
-//! # One Refusal
-//!
-//! [`SigninOutcome::Refused`] is a unit variant, so nothing in the answer
-//! separates a malformed name from a name that does not exist, or either one
-//! from a wrong password. The difference is exactly the fact that an attacker
-//! wants, and a distinct error would disclose it. The trail records which check
-//! ran, so the operator keeps the distinction and the browser does not receive
-//! it.
-//!
-//! # The Password
-//!
-//! The submitted password moves out of [`Form`] into a [`Secret`] before the
-//! checks run, and the wrapper renders no material and erases its contents on
-//! drop. No audit event has a field that can hold it, and every event
-//! constructor takes domain values, so a record cannot carry the password even
-//! when a later variant is added without care.
-//!
-//! # Security invariant
-//!
-//! The refusal carries no received text, and the consent view holds only domain
-//! values: the minted handle, the minted session identifier, the client and the
-//! scope set that the parked request recorded, and nothing that the form
-//! submitted. The password never leaves the [`Secret`] that holds it, and the
-//! attempt is counted before the directory is consulted. Unknown accounts and
-//! password-only accounts execute the same Argon2id verification cost so timing
-//! and saturation behavior do not separate them. For TOTP-enrolled principals,
-//! the use case checks the second factor before acquiring an Argon2id permit
-//! per ADR 0008 to protect password-verification permits from unauthenticated
-//! stuffing while keeping one uniform [`SigninOutcome::Refused`] response.
-//! The use case consumes no entropy and mutates no session state until the
-//! credential matched.
+//! Move credentials into [`Secret`] after parsing the name and handle.
+//! [`SigninOutcome::Refused`] hides the reason from the browser. The adapter
+//! must keep the audit trail internal.
 
 use crate::audit::{AuditEvent, AuditTrail, Decision, RefusalReason};
 use crate::authorization_details::AuthorizationDetails;
@@ -117,8 +69,8 @@ pub const USERNAME_FIELD: &str = "username";
 
 /// The form field that carries the submitted password.
 ///
-/// The value reaches this crate as received text and moves into a [`Secret`]
-/// before any check runs, so the only place that reads it is the comparison.
+/// After validating the name and handle, [`submit`] moves the password
+/// into a [`Secret`] before checking the attempt limit.
 pub const PASSWORD_FIELD: &str = "password";
 
 /// The optional form field that carries a 6-digit RFC 6238 TOTP code or one
@@ -246,18 +198,20 @@ impl ConsentView {
     }
 }
 
-/// What the sign-in endpoint returns.
+/// The next step for a browser after [`submit`] checks a sign-in form.
 ///
-/// One variant carries the consent view, one carries the refusal, and one
-/// carries the instant at which the attempt window admits an attempt again. The
-/// three are exclusive, so a caller cannot read one outcome as another.
+/// Match the value inside [`crate::Outcome::Granted`]. Only
+/// [`SigninOutcome::Consent`] provides a session and a consent prompt.
+/// [`SigninOutcome::Redirected`] returns an error to the client.
+/// [`SigninOutcome::Refused`] ends the attempt without a reason.
+/// [`SigninOutcome::Limited`] and [`SigninOutcome::Busy`] indicate when
+/// the browser can retry.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The refusal holds no field, so a rendering layer cannot separate a malformed
-/// name from a name that does not exist or from a wrong password. The limited
-/// answer holds the instant and no count, so it cannot tell an attacker how many
-/// guesses remain. Nothing in any variant echoes received text.
+/// A refusal carries no reason, and a retry carries no attempt count.
+/// Keep the audit trail out of the browser response. Use only the validated
+/// destination in an error redirect.
 ///
 /// ```compile_fail,E0308
 /// # use carozo::{ConsentView, SigninOutcome};
@@ -268,37 +222,35 @@ impl ConsentView {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SigninOutcome {
-    /// The credential matched, and the consent page renders this value.
+    /// Set the session and show the consent prompt. The principal must still
+    /// decide whether to grant the requested permissions.
     Consent(ConsentView),
-    /// The credential matched, but the resulting authentication strength did
-    /// not satisfy the RFC 9470 `acr_values` requirement of the parked
-    /// request, so the user agent must be redirected back to the client with
-    /// `error=unmet_authentication_requirements`.
+    /// Redirect to the validated callback with the returned authorization
+    /// error. The credentials matched but did not satisfy the requested
+    /// authentication strength. No session was created.
     Redirected(AuthorizationError),
-    /// The attempt was refused, and the sign-in page renders no reason.
+    /// Show a generic refusal without disclosing which check failed.
     Refused,
-    /// The attempt window refused the attempt until the named instant.
+    /// Ask the browser to retry when the attempt window reopens.
     Limited {
-        /// The instant at which the window admits an attempt again.
+        /// The instant at which the window admits another attempt.
         until: Timestamp,
     },
-    /// The credential capability refused to start the check within its bound,
-    /// so no comparison ran.
+    /// Ask the browser to retry after a delay. The credential checker
+    /// reached its concurrency limit and did not start the comparison.
     Busy {
-        /// The delay after which the capability expects to admit a check.
+        /// The expected delay before the checker can start another check.
         retry_after: Lifetime,
     },
 }
 
 impl SigninOutcome {
-    /// Returns the consent view when the credential matched, and `None` for
-    /// every other case.
+    /// Returns the view for [`SigninOutcome::Consent`] and `None` otherwise.
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// A refusal and a limited answer produce no view, so an adapter that
-    /// renders the result of this method cannot render a refused attempt as the
-    /// page that grants access.
+    /// A credential match alone does not guarantee a view. For example, an
+    /// unmet authentication requirement returns a redirect.
     #[must_use]
     pub fn consent(self) -> Option<ConsentView> {
         match self {
@@ -399,81 +351,102 @@ impl SigninOutcome {
     }
 }
 
-/// Answers the sign-in form with the consent step or with one refusal.
+/// Checks a sign-in form and returns the next [`SigninOutcome`].
 ///
-/// The function reads a parsed sign-in [`Form`], parses the name and handle,
-/// counts the attempt, verifies the credential through `caps.credentials`
-/// (running a configured-cost dummy verification when the principal or verifier
-/// is absent), and atomically transitions the parked handle into an
-/// authenticated session and consent handle through [`crate::Sessions::admit`].
+/// [`crate::Outcome::Granted`] carries every sign-in answer, including a
+/// refusal. Match the inner value to decide how to respond. Sign-in has no
+/// [`crate::Outcome::Denied`] case.
 ///
-/// The module documentation states the check order, the one-refusal rule, and
-/// the treatment of the password.
+/// # Security Invariant
 ///
-/// Every case is a [`SigninOutcome`] on the granted channel of the [`Decision`],
-/// and none is a protocol denial, because no stored specification defines an
-/// OAuth error code for a sign-in form. A denial would need a code from the
-/// protocol error registry, and inventing one would put a protocol error on a
-/// surface that no document governs.
+/// The function counts attempts before resolving the principal. If a
+/// principal or verifier is missing, it runs the password check against a
+/// dummy verifier at the configured cost. Keep the refusal reason internal.
+/// A busy checker returns [`SigninOutcome::Busy`] and the attempt remains counted.
 ///
-/// # Security invariant
+/// [`crate::Sessions::admit`] checks the parked request and authentication
+/// strength atomically. Only a successful admission and any required second
+/// factor consumption produce a consent view and [`AuditEvent::SigninSucceeded`].
+/// Protect the returned session identifier and consent handle.
 ///
-/// The refusal is one value with no field, so the answer does not depend on
-/// whether a name exists, whether a verifier is usable, or whether the password
-/// is merely wrong. The attempt is counted before the directory is consulted,
-/// and missing accounts still run [`crate::CredentialCheck::check`] against a
-/// valid configured-cost dummy verifier, preserving timing and saturation
-/// parity.
-/// The parked request is consumed only after the credential matched, and the
-/// attempt counter is cleared and [`AuditEvent::SigninSucceeded`] is emitted
-/// only after admission commits. The password lives in a [`Secret`] and reaches
-/// no record.
+/// # Error Conditions
 ///
-/// # Faults
+/// Returns [`Fault::Unavailable`] if a required capability fails, or
+/// [`Fault::Invariant`] if a session or request expiry falls outside the
+/// representable range. A failure to clear the attempt counter after a
+/// successful check does not change the answer.
 ///
-/// Returns [`Fault::Unavailable`] with the capability name `attempt_limiter`,
-/// `principal_lookup`, `credential_store`, `totp_store`, `credential_check`,
-/// `sessions`, or `entropy` when the corresponding capability cannot be
-/// reached, and [`Fault::Invariant`] when the session or parked expiry leaves
-/// the representable range. A refusal is an outcome and never a fault. A check
-/// that the credential capability could not start inside its own bound is
-/// [`SigninOutcome::Busy`] and never a fault either, because a saturated
-/// process can serve the next attempt and a broken one cannot.
+/// # Compare a Refusal With a Consent Prompt
 ///
-/// # Examples
-///
-/// A form that names no principal is refused, and the trail names the check.
+/// An unknown principal and a valid sign-in produce different steps inside
+/// `Granted`. The test uses an in-memory log to capture both trails. A
+/// service can send each trail to [`crate::AuditSink::record`] before
+/// rendering the result.
 ///
 /// ```
+/// use carozo::{
+///     AuditEvent, Decision, Fault, Form, Outcome, SigninCaps, SigninOutcome, submit,
+/// };
+///
+/// async fn check_signin(
+///     caps: &SigninCaps<'_>,
+///     unknown: Form<'_>,
+///     valid: Form<'_>,
+/// ) -> Result<(), Fault> {
+///     let mut log = Vec::new();
+///
+///     let Decision { outcome, audit } = submit(caps, unknown).await?;
+///     log.extend_from_slice(audit.events());
+///     assert_eq!(outcome, Outcome::Granted(SigninOutcome::Refused));
+///
+///     let Decision { outcome, audit } = submit(caps, valid).await?;
+///     log.extend_from_slice(audit.events());
+///     let Outcome::Granted(SigninOutcome::Consent(view)) = outcome else {
+///         panic!("expected a consent prompt");
+///     };
+///     assert_eq!(view.subject().as_str(), "p-1");
+///
+///     let kinds: Vec<_> = log.iter().map(AuditEvent::kind).collect();
+///     assert_eq!(kinds, ["signin_refused", "signin_succeeded"]);
+///     Ok(())
+/// }
 /// # use carozo::{
-/// #     AdmissionRequest, AttemptLimiter, Attempts, Creation, CredentialCheck, CredentialStore,
-/// #     CredentialVerifier, Deletion, Entropy, Form, Issuer, Lifetime, ParkedSignInStatus, Policy,
-/// #     PolicyLifetimes, PortFuture, Principal, PrincipalId, PrincipalLookup, PrincipalName,
-/// #     RandomSource, Recognized, RecoveryCodeHash, RecoveryCodeOutcome, Retrieved, Secret, Sessions,
-/// #     SigninCaps, Timestamp, TotpFactor, TotpFactorSummary, TotpStepOutcome, TotpStore,
-/// #     TotpStoreOutcome, Unavailable, Verdict, submit,
+/// #     AdmissionRequest, AttemptLimiter, Attempts, Challenge, ClientIdentifier, ClientType, Creation,
+/// #     CredentialCheck, CredentialStore, CredentialVerifier, Deletion, Entropy, GrantedPermissions,
+/// #     Issuer, Lifetime, ParkedRequest, ParkedSignInStatus, Policy, PolicyLifetimes, PortFuture,
+/// #     Principal, PrincipalId, PrincipalLookup, PrincipalName, RandomSource, Recognized,
+/// #     RecoveryCodeHash, RecoveryCodeOutcome, RegisteredRedirects, Retrieved, Scope, Secret,
+/// #     Sessions, Timestamp, TotpFactor, TotpFactorSummary, TotpStepOutcome, TotpStore,
+/// #     TotpStoreOutcome, Unavailable, Verdict,
 /// # };
-/// # struct NoCheck;
-/// # impl CredentialCheck for NoCheck {
-/// #     fn check(&self, _v: CredentialVerifier, _p: Secret<String>) -> PortFuture<'_, Verdict> {
-/// #         Box::pin(async { Ok(Verdict::Rejected) })
+/// # use carozo_crypto::{PasswordVerdict, hash_password, verify_password};
+/// # use std::sync::atomic::{AtomicU8, Ordering};
+/// # struct Directory(Principal, CredentialVerifier);
+/// # impl CredentialCheck for Directory {
+/// #     fn check(&self, v: CredentialVerifier, p: Secret<String>) -> PortFuture<'_, Verdict> {
+/// #         Box::pin(async move {
+/// #             Ok(match verify_password(v.expose(), p.expose().as_bytes()) {
+/// #                 PasswordVerdict::Matched => Verdict::Matched,
+/// #                 PasswordVerdict::Rejected => Verdict::Rejected,
+/// #                 PasswordVerdict::Unusable => Verdict::Unusable,
+/// #             })
+/// #         })
 /// #     }
 /// # }
-/// # struct NoPrincipals;
-/// # impl PrincipalLookup for NoPrincipals {
-/// #     fn resolve(&self, _name: PrincipalName) -> PortFuture<'_, Option<Principal>> {
-/// #         Box::pin(async { Ok(None) })
+/// # impl PrincipalLookup for Directory {
+/// #     fn resolve(&self, name: PrincipalName) -> PortFuture<'_, Option<Principal>> {
+/// #         Box::pin(async move { Ok((self.0.name() == &name).then(|| self.0.clone())) })
 /// #     }
-/// #     fn find(&self, _id: PrincipalId) -> PortFuture<'_, Option<Principal>> {
-/// #         Box::pin(async { Ok(None) })
-/// #     }
-/// # }
-/// # impl CredentialStore for NoPrincipals {
-/// #     fn verifier(&self, _id: PrincipalId) -> PortFuture<'_, Option<CredentialVerifier>> {
-/// #         Box::pin(async { Ok(None) })
+/// #     fn find(&self, id: PrincipalId) -> PortFuture<'_, Option<Principal>> {
+/// #         Box::pin(async move { Ok((self.0.id() == &id).then(|| self.0.clone())) })
 /// #     }
 /// # }
-/// # impl TotpStore for NoPrincipals {
+/// # impl CredentialStore for Directory {
+/// #     fn verifier(&self, id: PrincipalId) -> PortFuture<'_, Option<CredentialVerifier>> {
+/// #         Box::pin(async move { Ok((self.0.id() == &id).then(|| self.1.clone())) })
+/// #     }
+/// # }
+/// # impl TotpStore for Directory {
 /// #     fn set_totp(
 /// #         &self,
 /// #         _p: PrincipalId,
@@ -508,8 +481,8 @@ impl SigninOutcome {
 /// #         Box::pin(async { Ok(Deletion::Unknown) })
 /// #     }
 /// # }
-/// # struct NoSessions;
-/// # impl Sessions for NoSessions {
+/// # struct OneRequest(std::sync::Mutex<Option<ParkedRequest>>);
+/// # impl Sessions for OneRequest {
 /// #     fn park(
 /// #         &self,
 /// #         _h: carozo::ParkedHandle,
@@ -533,8 +506,12 @@ impl SigninOutcome {
 /// #     }
 /// #     fn lookup(&self, _s: carozo::SessionHash, _n: Timestamp)
 /// #         -> PortFuture<'_, Recognized> { Box::pin(async { Ok(Recognized::Unknown) }) }
-/// #     fn admit(&self, _req: AdmissionRequest) -> PortFuture<'_, Retrieved> {
-/// #         Box::pin(async { Ok(Retrieved::Unknown) })
+/// #     fn admit(&self, request: AdmissionRequest) -> PortFuture<'_, Retrieved> {
+/// #         assert_eq!(request.handle.encode(), "AAAAAAAAAAAAAAAAAAAAAA");
+/// #         let parked = self.0.lock().unwrap().take().unwrap();
+/// #         let auth = carozo::AuthContext::new(request.now, request.auth_strength);
+/// #         let consent = parked.awaiting_consent(request.principal, auth);
+/// #         Box::pin(async move { Ok(Retrieved::Found(consent)) })
 /// #     }
 /// #     fn consume(&self, _h: carozo::ParkedHandle, _n: Timestamp) -> PortFuture<'_, Retrieved> {
 /// #         Box::pin(async { Ok(Retrieved::Unknown) }) }
@@ -554,56 +531,58 @@ impl SigninOutcome {
 /// #     }
 /// #     fn clear(&self, _n: PrincipalName) -> PortFuture<'_, ()> { Box::pin(async { Ok(()) }) }
 /// # }
-/// # struct Fixed;
-/// # impl RandomSource for Fixed {
+/// # struct Sequence(AtomicU8);
+/// # impl RandomSource for Sequence {
 /// #     fn fill(&self, dst: &mut [u8]) -> Result<(), Unavailable> {
-/// #         dst.fill(0);
+/// #         dst.fill(self.0.fetch_add(1, Ordering::Relaxed));
 /// #         Ok(())
 /// #     }
 /// # }
-/// # fn block_on<F: core::future::Future>(future: F) -> F::Output {
-/// #     let mut future = core::pin::pin!(future);
-/// #     let waker = core::task::Waker::noop();
-/// #     let mut context = core::task::Context::from_waker(waker);
-/// #     loop {
-/// #         if let core::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
-/// #             return output;
-/// #         }
-/// #     }
-/// # }
-/// let policy = Policy::new(PolicyLifetimes {
-///     access_token: Lifetime::from_millis(900_000),
-///     refresh_token: Lifetime::from_millis(86_400_000),
-///     authorization_code: Lifetime::from_millis(600_000),
-///     identifier_token: Lifetime::from_millis(300_000),
-///     parked_request: Lifetime::from_millis(450_000),
-///     session: Lifetime::from_millis(3_600_000),
-/// });
-/// let principals = NoPrincipals;
-/// let credentials = NoCheck;
-/// let sessions = NoSessions;
-/// let limiter = Permissive;
-/// let source = Fixed;
-/// let entropy = Entropy::new(&source);
-/// let issuer = Issuer::parse("https://issuer.example").unwrap();
-/// let caps = SigninCaps {
-///     now: Timestamp::from_millis(1_700_000_000_000),
-///     issuer: &issuer,
-///     policy: &policy,
-///     principals: &principals,
-///     credential_store: &principals,
-///     totp: &principals,
-///     credentials: &credentials,
-///     sessions: &sessions,
-///     attempts: &limiter,
-///     entropy,
-/// };
-/// let form = Form::parse("handle=AAAAAAAAAAAAAAAAAAAAAA&username=demo&password=x").unwrap();
-/// let decision = block_on(submit(&caps, form)).expect("the fixture answers");
-/// let outcome = decision.outcome.granted().expect("an answer, not a fault");
-/// assert!(outcome.is_refused());
-/// assert_eq!(decision.audit.len(), 1);
-/// assert_eq!(decision.audit.events()[0].kind(), "signin_refused");
+/// # let callback = "https://client.example/cb";
+/// # let redirects = RegisteredRedirects::new(ClientType::Web, &[callback]).unwrap();
+/// # let parked = ParkedRequest::new(
+/// #     ClientIdentifier::parse_protocol("sample-app").unwrap(),
+/// #     GrantedPermissions::from_scope(Scope::parse("example:read").unwrap()).unwrap(),
+/// #     Challenge::parse("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM").unwrap(),
+/// #     redirects.matches(callback).unwrap(),
+/// #     None,
+/// # );
+/// # let sessions = OneRequest(std::sync::Mutex::new(Some(parked)));
+/// # let principal = Principal::new(
+/// #     PrincipalId::parse("p-1").unwrap(),
+/// #     PrincipalName::parse("demo").unwrap(),
+/// # );
+/// # let phc = hash_password(b"fixture", &[9; 16]).unwrap();
+/// # let directory = Directory(principal, CredentialVerifier::parse(&phc).unwrap());
+/// # let policy = Policy::new(PolicyLifetimes {
+/// #     access_token: Lifetime::from_millis(900_000),
+/// #     refresh_token: Lifetime::from_millis(86_400_000),
+/// #     authorization_code: Lifetime::from_millis(600_000),
+/// #     identifier_token: Lifetime::from_millis(300_000),
+/// #     parked_request: Lifetime::from_millis(450_000),
+/// #     session: Lifetime::from_millis(3_600_000),
+/// # });
+/// # let limiter = Permissive;
+/// # let source = Sequence(AtomicU8::new(1));
+/// # let entropy = Entropy::new(&source);
+/// # let issuer = Issuer::parse("https://issuer.example").unwrap();
+/// # let caps = SigninCaps {
+/// #     now: Timestamp::from_millis(1_700_000_000_000),
+/// #     issuer: &issuer,
+/// #     policy: &policy,
+/// #     principals: &directory,
+/// #     credential_store: &directory,
+/// #     totp: &directory,
+/// #     credentials: &directory,
+/// #     sessions: &sessions,
+/// #     attempts: &limiter,
+/// #     entropy,
+/// # };
+/// # let unknown = Form::parse("handle=AAAAAAAAAAAAAAAAAAAAAA&username=unknown&password=x").unwrap();
+/// # let valid = Form::parse("handle=AAAAAAAAAAAAAAAAAAAAAA&username=demo&password=fixture").unwrap();
+/// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// # let test = check_signin(&caps, unknown, valid);
+/// # assert_eq!(std::pin::pin!(test).poll(&mut cx), std::task::Poll::Ready(Ok(())));
 /// ```
 pub async fn submit(
     caps: &SigninCaps<'_>,

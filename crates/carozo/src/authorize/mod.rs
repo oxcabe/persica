@@ -659,52 +659,52 @@ pub enum AuthorizationPost<'a> {
     Consent(Form<'a>),
 }
 
-/// Begins the authorization code flow for one request.
+/// Starts authorization from encoded request parameters and an optional session.
 ///
-/// The function reads the encoded authorization parameters, resolves
-/// the client, matches the redirect value, validates the state, the response
-/// type, the proof key, and the scope. When the function resumes a session,
-/// it extends the session expiry, parks the request once at
-/// [`crate::ParkedStep::AwaitingConsent`], records
-/// [`AuditEvent::SessionResumed`], and returns [`AuthorizeOutcome::Consent`].
-/// If the principal needs to sign in and the request permits interaction,
-/// the function parks the request at [`crate::ParkedStep::AwaitingSignIn`]
-/// and returns [`AuthorizeOutcome::Form`].
+/// For a request that permits interaction, [`AuthorizeOutcome::Form`] asks
+/// the browser to sign in. [`AuthorizeOutcome::Consent`] resumes a session
+/// at the consent prompt. Use [`begin_parsed`] if you already parsed the
+/// request.
 ///
-/// The module documentation states the check order, the two refusal shapes, the
-/// scope default, and the treatment of an unknown, empty, or repeated parameter.
+/// # Security Invariant
 ///
-/// # Security invariant
+/// For [`crate::Outcome::Denied`], show a local error without redirecting.
+/// [`AuthorizeOutcome::Redirected`] carries an error and a validated
+/// destination. Build the redirect from that value. Never use a destination
+/// taken directly from the request.
 ///
-/// The use case resolves the client before it reads any value that the answer
-/// depends on, and it matches the redirect value before it validates any other
-/// value, so a redirecting refusal is only built for a destination that the
-/// registration admits. Refusals before the redirect check travel on
-/// [`crate::Outcome::Denied`] with no destination, and every refusal after it
-/// carries the matched registered value, the validated state, the configured
-/// issuer, and one closed code. The parked request holds only parsed domain
-/// values, so later steps cannot widen the scope, the redirect, or the
-/// challenge that this decision accepted. No session is touched, no entropy is
-/// consumed, and no request is parked until every check passes.
+/// # Error Conditions
 ///
-/// # Faults
+/// Returns [`Fault::Unavailable`] if a required capability fails. Returns
+/// [`Fault::Invariant`] if a deadline is out of range, a new handle collides,
+/// or a stored pushed request belongs to a different client.
 ///
-/// Returns [`Fault::Unavailable`] with the capability name `client_lookup`,
-/// `sessions`, `par_store`, or `entropy` when the corresponding capability
-/// cannot be reached, and [`Fault::Invariant`] when a deadline leaves the
-/// representable range or a freshly minted handle collides in the store. A
-/// protocol refusal is an outcome and never a fault.
+/// # Reject an Unknown Client
 ///
-/// # Examples
-///
-/// An unknown client is refused with a code and no destination.
+/// The example uses an empty client directory. The supplied callback is
+/// untrusted, so the decision contains a protocol denial with no destination.
 ///
 /// ```
+/// use carozo::{AuditEvent, AuthorizeCaps, Decision, ErrorCode, Fault, begin};
+///
+/// async fn check_unknown_client(caps: &AuthorizeCaps<'_>) -> Result<(), Fault> {
+///     let query = concat!(
+///         "response_type=code&client_id=sample-app",
+///         "&redirect_uri=https%3A%2F%2Fclient.example%2Fcb",
+///         "&scope=example:read&code_challenge_method=S256",
+///         "&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+///     );
+///     let Decision { outcome, audit } = begin(caps, query, None).await?;
+///     assert_eq!(audit.events(), &[AuditEvent::client_refused()]);
+///     let code = outcome.denial().map(|error| error.code());
+///     assert_eq!(code, Some(ErrorCode::InvalidRequest));
+///     Ok(())
+/// }
 /// # use carozo::{
-/// #     AdmissionRequest, AuthorizeCaps, CimdRejectionReason, Client, ClientId, ClientIdentifier,
+/// #     AdmissionRequest, CimdRejectionReason, Client, ClientId, ClientIdentifier,
 /// #     ClientLookup, ClientMetadataResolution, ClientMetadataResolver, ClientMetadataUrl, Creation,
 /// #     Entropy, Issuer, Lifetime, ParStore, ParkedSignInStatus, Policy, PolicyLifetimes, PortFuture,
-/// #     RandomSource, Recognized, Retrieved, Sessions, Timestamp, Unavailable, begin,
+/// #     RandomSource, Recognized, Retrieved, Sessions, Timestamp, Unavailable,
 /// # };
 /// # struct NoClients;
 /// # impl ClientLookup for NoClients {
@@ -784,47 +784,33 @@ pub enum AuthorizationPost<'a> {
 /// #         Ok(())
 /// #     }
 /// # }
-/// # fn block_on<F: core::future::Future>(future: F) -> F::Output {
-/// #     let mut future = core::pin::pin!(future);
-/// #     let waker = core::task::Waker::noop();
-/// #     let mut context = core::task::Context::from_waker(waker);
-/// #     loop {
-/// #         if let core::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
-/// #             return output;
-/// #         }
-/// #     }
-/// # }
-/// let issuer = Issuer::parse("https://issuer.example").unwrap();
-/// let policy = Policy::new(PolicyLifetimes {
-///     access_token: Lifetime::from_millis(900_000),
-///     refresh_token: Lifetime::from_millis(86_400_000),
-///     authorization_code: Lifetime::from_millis(600_000),
-///     identifier_token: Lifetime::from_millis(300_000),
-///     parked_request: Lifetime::from_millis(450_000),
-///     session: Lifetime::from_millis(3_600_000),
-/// });
-/// let clients = NoClients;
-/// let sessions = NoSessions;
-/// let par = NoPar;
-/// let source = NoRandom;
-/// let entropy = Entropy::new(&source);
-/// let caps = AuthorizeCaps {
-///     now: Timestamp::from_millis(1_700_000_000_000),
-///     policy: &policy,
-///     issuer: &issuer,
-///     clients: &clients,
-///     client_metadata: &clients,
-///     sessions: &sessions,
-///     par: &par,
-///     entropy,
-/// };
-/// let query = "response_type=code&client_id=sample-app&redirect_uri=https%3A%2F%2Fclient.example%2Fcb\
-///              &scope=example:read&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
-///              &code_challenge_method=S256";
-/// let decision = block_on(begin(&caps, query, None)).expect("the fixture answers");
-/// assert!(decision.outcome.is_denied());
-/// assert_eq!(decision.outcome.denial().map(|error| error.code().as_str()), Some("invalid_request"));
-/// assert_eq!(decision.audit.len(), 1);
+/// # let issuer = Issuer::parse("https://issuer.example").unwrap();
+/// # let policy = Policy::new(PolicyLifetimes {
+/// #     access_token: Lifetime::from_millis(900_000),
+/// #     refresh_token: Lifetime::from_millis(86_400_000),
+/// #     authorization_code: Lifetime::from_millis(600_000),
+/// #     identifier_token: Lifetime::from_millis(300_000),
+/// #     parked_request: Lifetime::from_millis(450_000),
+/// #     session: Lifetime::from_millis(3_600_000),
+/// # });
+/// # let clients = NoClients;
+/// # let sessions = NoSessions;
+/// # let par = NoPar;
+/// # let source = NoRandom;
+/// # let entropy = Entropy::new(&source);
+/// # let caps = AuthorizeCaps {
+/// #     now: Timestamp::from_millis(1_700_000_000_000),
+/// #     policy: &policy,
+/// #     issuer: &issuer,
+/// #     clients: &clients,
+/// #     client_metadata: &clients,
+/// #     sessions: &sessions,
+/// #     par: &par,
+/// #     entropy,
+/// # };
+/// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// # let test = check_unknown_client(&caps);
+/// # assert_eq!(std::pin::pin!(test).poll(&mut cx), std::task::Poll::Ready(Ok(())));
 /// ```
 pub async fn begin(
     caps: &AuthorizeCaps<'_>,

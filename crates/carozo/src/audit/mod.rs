@@ -137,15 +137,13 @@ impl RefusalReason {
     }
 }
 
-/// The security events that a use case produced, in the order that it produced
-/// them.
+/// The security events for a [`Decision`], in the order they occurred.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The trail is ordered and the core only appends to it, so a reader can rely
-/// on the sequence of events that led to a decision. The core never writes the
-/// trail, and a failure to write it is a server fault that never changes the
-/// protocol outcome.
+/// The core appends events and returns the trail to the caller. Emit every
+/// event in order, even when the operation refuses the request. Report a
+/// failure to record the trail separately from the protocol outcome.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct AuditTrail(Vec<AuditEvent>);
 
@@ -154,9 +152,8 @@ impl AuditTrail {
     ///
     /// # Security invariant
     ///
-    /// An empty trail records that the use case produced no security event. A
-    /// caller must not treat an empty trail as permission to skip the write,
-    /// because the absence of an event is itself a fact that the sink records.
+    /// An empty trail contains no events. [`crate::AuditSink::record`]
+    /// succeeds without writing records for an empty trail.
     #[must_use]
     pub const fn empty() -> AuditTrail {
         AuditTrail(Vec::new())
@@ -176,9 +173,8 @@ impl AuditTrail {
     ///
     /// # Security invariant
     ///
-    /// The slice holds domain values only and keeps the append order, so a sink
-    /// that writes it writes the sequence that the use case established and
-    /// nothing that a request supplied.
+    /// The slice preserves the order of the typed events. Keep the details
+    /// internal, including the reasons for any refusals.
     #[must_use]
     pub fn events(&self) -> &[AuditEvent] {
         &self.0
@@ -221,49 +217,36 @@ impl FromIterator<AuditEvent> for AuditTrail {
     }
 }
 
-/// What a driving port returns: the protocol result and the events that
-/// produced it.
+/// A protocol [`Outcome`] and the ordered [`AuditTrail`] for the same operation.
 ///
-/// A driving port returns a decision or a [`crate::Fault`]. A protocol denial is
-/// an outcome and never a fault, and an unreachable capability is a fault and
-/// never an outcome, so a caller that matches both channels cannot render an
-/// outage as a protocol answer or record a denial as a server failure.
+/// Operations such as [`crate::submit`] return `Result<Decision<T>, Fault>`.
+/// Handle [`crate::Fault`] as an internal failure. On a decision, emit the
+/// trail before responding, then match the outcome.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The outcome and the trail travel together, so a caller cannot render a
-/// result while losing the events that justify it. The core never writes the
-/// trail, so a decision is a value that a test can assert on and an adapter can
-/// persist.
+/// [`Outcome::Granted`] can contain a refusal. Only the operation-specific
+/// value tells you how to respond. Keep audit details internal and handle
+/// the trail for both [`Outcome::Granted`] and [`Outcome::Denied`].
+///
+/// # Record a Denial
+///
+/// This example uses a vector as an in-memory event log. An application can
+/// pass the full trail to [`crate::AuditSink::record`].
 ///
 /// ```
-/// # use carozo::{
-/// #     AuditEvent, AuditTrail, Decision, KeyId, Outcome, PublicKey, PublicKeySet,
-/// # };
-/// const P256_GX: [u8; 32] = [
-///     0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47,
-///     0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
-///     0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
-///     0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-/// ];
-/// const P256_GY: [u8; 32] = [
-///     0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b,
-///     0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
-///     0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
-///     0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-/// ];
-/// let key = PublicKey::es256(
-///     KeyId::parse("2026-11-signing").unwrap(),
-///     P256_GX,
-///     P256_GY,
-/// )
-/// .unwrap();
-/// let keys = PublicKeySet::single(key);
+/// use carozo::{AuditEvent, AuditTrail, Decision, ErrorCode, Outcome, ProtocolError};
+///
 /// let mut audit = AuditTrail::empty();
-/// audit.push(AuditEvent::key_set_published(&keys));
-/// let decision = Decision::granted("published", audit);
-/// assert!(decision.outcome.is_granted());
-/// assert_eq!(decision.audit.len(), 1);
+/// audit.push(AuditEvent::client_refused());
+/// let error = ProtocolError::new(ErrorCode::InvalidRequest);
+/// let decision = Decision::<()>::denied(error, audit);
+///
+/// let Decision { outcome, audit } = decision;
+/// let mut log = Vec::new();
+/// log.extend_from_slice(audit.events());
+/// assert_eq!(log, [AuditEvent::client_refused()]);
+/// assert_eq!(outcome, Outcome::Denied(error));
 /// ```
 #[must_use = "a decision carries the outcome and the audit trail that the server must emit"]
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -297,13 +280,12 @@ impl<T> Decision<T> {
         Decision { outcome, audit }
     }
 
-    /// Creates a granted decision.
+    /// Pairs an operation-specific value with its audit trail.
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The outcome is granted and carries no denial, so a caller that renders
-    /// this decision has no error code to explain and cannot report a refusal
-    /// as a success.
+    /// The caller must inspect the value. For example, [`crate::submit`]
+    /// returns [`crate::SigninOutcome::Refused`] through this constructor.
     pub const fn granted(value: T, audit: AuditTrail) -> Decision<T> {
         Decision {
             outcome: Outcome::Granted(value),

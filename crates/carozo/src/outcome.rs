@@ -1,19 +1,19 @@
-//! Protocol results, including the denials that the specifications define.
-//!
-//! A denial is a normal, expected, well-specified response body. It travels on
-//! this channel, and an infrastructure failure travels as
+//! An operation-specific answer or a protocol error. Internal failures use
 //! [`crate::Fault`].
 
 use core::fmt;
 
-/// The grant state of an outcome, or the reason that a request was denied.
+/// The protocol result inside a [`crate::Decision`].
 ///
-/// # Security invariant
+/// [`Outcome::Granted`] contains a value of type `T`. Inspect the value to
+/// decide how to respond. For example, [`crate::submit`] can return
+/// [`crate::SigninOutcome::Refused`] inside [`Outcome::Granted`].
 ///
-/// The denial variant carries no free text, so a rendering layer cannot put an
-/// internal detail, a stack trace, or a received value into a client response.
-/// A caller that receives a denial must render it, because the type has no path
-/// that silently discards it.
+/// # Security Invariant
+///
+/// [`Outcome::Denied`] contains a [`ProtocolError`] with a closed error code
+/// and no free text. Emit the accompanying [`crate::AuditTrail`] in order for
+/// either variant. Never include the trail in a client response.
 ///
 /// ```
 /// # use carozo::{ErrorCode, Outcome, ProtocolError};
@@ -23,43 +23,50 @@ use core::fmt;
 /// ```
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Outcome<T> {
-    /// The request succeeded, and the value is its result.
+    /// The operation produced a value. Its type determines how to respond.
     Granted(T),
-    /// The request was denied with an error that the specification defines.
+    /// The operation returned a protocol error code.
     Denied(ProtocolError),
 }
 
 impl<T> Outcome<T> {
-    /// Reports whether the request succeeded.
+    /// Returns `true` if the outcome contains a value of type `T`.
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The predicate reads the variant and never a field, so a caller can
-    /// select the rendering path before it consumes the outcome and cannot
-    /// mistake a granted value for a denial.
+    /// This method checks only the outer variant. A sign-in refusal or a
+    /// request to retry can also return `true`. Inspect the value before
+    /// granting access and handle the audit trail in either case.
+    ///
+    /// ```
+    /// use carozo::{Outcome, SigninOutcome};
+    ///
+    /// let result = Outcome::Granted(SigninOutcome::Refused);
+    /// assert!(result.is_granted());
+    /// assert!(!result.is_denied());
+    /// assert_eq!(result.granted(), Some(SigninOutcome::Refused));
+    /// ```
     #[must_use]
     pub const fn is_granted(&self) -> bool {
         matches!(self, Outcome::Granted(_))
     }
 
-    /// Reports whether the request was denied.
+    /// Returns `true` if the outcome contains a [`ProtocolError`].
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The predicate names the denial variant, so a caller that treats a
-    /// denial specially cannot miss it by reading the granted value.
+    /// This check excludes refusals carried inside [`Outcome::Granted`].
     #[must_use]
     pub const fn is_denied(&self) -> bool {
         matches!(self, Outcome::Denied(_))
     }
 
-    /// Returns the denial, and returns `None` when the request succeeded.
+    /// Returns the protocol error, or `None` for [`Outcome::Granted`].
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The returned error is the protocol error alone, so a caller that logs it
-    /// logs a code that the specification defines and nothing that this server
-    /// learned about the request.
+    /// The error contains only the code. A missing code does not establish
+    /// that the operation succeeded.
     #[must_use]
     pub const fn denial(&self) -> Option<ProtocolError> {
         match self {
@@ -68,14 +75,12 @@ impl<T> Outcome<T> {
         }
     }
 
-    /// Returns the granted value, and returns `None` when the request was
-    /// denied.
+    /// Returns the operation-specific value, or `None` for [`Outcome::Denied`].
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// A denial produces no value, so a caller that renders the result of this
-    /// method cannot render a refused request as a success. A caller that must
-    /// explain the refusal reads [`Outcome::denial`] instead.
+    /// This method consumes the outcome and discards any denial code. Match
+    /// the variants directly when you need the code to answer the client.
     #[must_use]
     pub fn granted(self) -> Option<T> {
         match self {
@@ -100,18 +105,13 @@ impl<T> Outcome<T> {
     }
 }
 
-/// A protocol denial, which carries an error code and no other content.
+/// An OAuth or OpenID Connect error with a single [`ErrorCode`].
 ///
-/// RFC 6749 section 5.2 defines the response that a denial produces. The type
-/// exists so that the denial cannot carry free text.
+/// # Security Invariant
 ///
-/// # Security invariant
-///
-/// The value is one closed code, so a denial cannot disclose a received value,
-/// an internal path, or a stack trace. The type is not an
-/// [`std::error::Error`], because a denial is a protocol result and a caller
-/// that put it on the error channel would report an expected outcome as a
-/// server failure.
+/// The error carries no free text or request values. Render the code as
+/// required by the operation. Keep internal failures on the [`crate::Fault`]
+/// channel.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct ProtocolError {
     code: ErrorCode,
@@ -147,23 +147,18 @@ impl fmt::Display for ProtocolError {
     ///
     /// # Security invariant
     ///
-    /// The written text is one of the codes that RFC 6749 defines, so rendering
-    /// a denial cannot disclose anything else.
+    /// The output contains only the code returned by [`ErrorCode::as_str`].
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.code.as_str())
     }
 }
 
-/// The error codes that RFC 6749 defines.
+/// Protocol error codes for OAuth, OpenID Connect, and supported extensions.
 ///
-/// The enum is closed over that specification. It has no variant that carries a
-/// received string, so a denial always names a code that a client can act on.
+/// # Security Invariant
 ///
-/// # Security invariant
-///
-/// The set is the specification set and nothing else. A caller cannot invent a
-/// code, so a client never receives a value outside the registered vocabulary,
-/// and an operator can read every denial from the enum alone.
+/// Each variant has a fixed wire value. The caller cannot attach a string
+/// from the request or an internal diagnostic to the code.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorCode {
     /// The request is missing a required parameter, carries an unsupported
@@ -212,8 +207,8 @@ pub enum ErrorCode {
     /// The presented DPoP proof is missing when required, malformed, replayed,
     /// or fails sender-binding verification (RFC 9449 section 5).
     InvalidDpopProof,
-    /// The authorization server requires a fresh `DPoP-Nonce` claim on the
-    /// DPoP proof (RFC 9449 section 8).
+    /// The client must retry with the server nonce in the `nonce` claim
+    /// of its DPoP proof (RFC 9449 section 8).
     UseDpopNonce,
     /// The requested RFC 8707 `resource` or RFC 8693 `audience` target is
     /// malformed, unknown, or outside the authorized audience set (RFC 8707
@@ -231,13 +226,11 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// Returns the wire value of the code, which is the string that RFC 6749,
-    /// OpenID Connect Core 1.0, RFC 9396, RFC 9449, or RFC 9470 registers.
+    /// Returns the protocol spelling of the code.
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The value is a registered identifier, so a response carries a code that
-    /// a client recognizes and never a string derived from the request.
+    /// The returned identifier is a static string independent of request text.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
