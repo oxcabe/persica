@@ -496,6 +496,56 @@ display_name = \"Alice Cloud Updated\"
 email = \"alice@example.test\"
 email_verified = true
 ";
+    // A name collision must preserve both the old principal and the client
+    // missing from the new desired state, even when creation has a verifier.
+    let replacement = state_v2_text.replace("operator-alice", "replacement-alice");
+    let with_verifier = format!("{replacement}verifier_file = \"{}\"\n", alice_phc.display());
+    for (file, text, expected) in [
+        (
+            "missing-verifier.toml",
+            &replacement,
+            "requires a verifier file",
+        ),
+        ("name-conflict.toml", &with_verifier, "HTTP 409"),
+    ] {
+        let state = work.write_file(file, text.as_bytes(), 0o600)?;
+        let result = run_reconcile(
+            &server_bin,
+            root,
+            &state,
+            &admin_url,
+            &admin_token_file,
+            &ca_cert,
+            true,
+        )
+        .await;
+        match result {
+            Err(message) if message.contains(expected) => {}
+            Err(message) => {
+                return Err(format!(
+                    "unexpected reconciliation failure for {file}: {message}"
+                ));
+            }
+            Ok(_) => return Err(format!("reconciliation accepted {file}")),
+        }
+        for path in ["principals/operator-alice", "clients/cloud-web"] {
+            let response = wire::send_async(
+                &format!("{admin_url}/admin/v1/{path}"),
+                Some(&ca_cert),
+                &bearer_req(Method::GET, &initial_token),
+            )
+            .await
+            .map_err(|e| format!("read {path} after failed reconciliation: {e}"))?;
+            if response.status() != 200 {
+                return Err(format!(
+                    "expected {path} to survive {file}, got HTTP {}",
+                    response.status()
+                ));
+            }
+        }
+    }
+    println!("ok: rejected replacements preserved the original principal and client");
+
     let state_v2 = work.write_file("state-v2.toml", state_v2_text.as_bytes(), 0o600)?;
     let r3 = run_reconcile(
         &server_bin,

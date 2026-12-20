@@ -3,7 +3,9 @@
 //!
 //! # Security Invariant
 //!
-//! Client identifiers are unique primary keys; `register` uses
+//! A single transaction checks the registered client count and scope union
+//! before committing any new or replacement policies. Client identifiers
+//! are unique primary keys. The `register` operation uses
 //! `ON CONFLICT (client_id) DO NOTHING` so existing client policies, secret
 //! verifiers, and registered public JWKS sets are never silently overwritten.
 //! Confidential client secrets are stored strictly as canonical
@@ -19,9 +21,9 @@ use carozo::{
     ClientAuth, ClientCertThumbprintSet, ClientId, ClientIdentifier, ClientLifecycle, ClientLookup,
     ClientPublicKeySet, ClientPutOutcome, ClientSecretHash, ClientSpec, ClientStatus, ClientType,
     Creation, DelegationPolicy, Deletion, ExternalIssuerUrl, FederatedWorkloadBinding, IdJagTarget,
-    JwksUpdateOutcome, Lifetime, MAX_LIST_LIMIT, OwnerContact, PortFuture, RegisteredRedirects,
-    Scope, StatusUpdateOutcome, SubjectMatchRule, SubjectMatchRuleRef, Timestamp,
-    TlsClientAuthSubject, TlsClientAuthSubjectRef, TrustedIssuerId, Unavailable,
+    JwksUpdateOutcome, Lifetime, MAX_DISCOVERY_TOKENS, MAX_LIST_LIMIT, OwnerContact, PortFuture,
+    RegisteredRedirects, Scope, StatusUpdateOutcome, SubjectMatchRule, SubjectMatchRuleRef,
+    Timestamp, TlsClientAuthSubject, TlsClientAuthSubjectRef, TrustedIssuerId, Unavailable,
     WorkloadGovernance,
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ use sqlx::Row as _;
 use zeroize::Zeroizing;
 
 use super::{PostgresStore, StoreError, row_decode_error, sanitize_sqlx_error};
+use crate::discovery::MAX_DISCOVERY_CLIENTS;
 use crate::draft_validation::parse_token_binding_policy;
 
 /// Capability name reported on read-only client lookup database failures.
@@ -586,27 +589,40 @@ fn encode_auth(auth: &ClientAuth) -> Result<EncodedAuth, InsertClientError> {
     Ok(out)
 }
 
-/// Error returned by [`insert_client_if_absent`].
+/// A client write failed before the registry could commit it.
 enum InsertClientError {
     /// The client carried an unsupported authentication method or out-of-range
     /// lifetime value.
     UnsupportedValue(&'static str),
-    /// Executing the `INSERT INTO client` statement failed.
+    /// The resulting registry exceeds a discovery limit.
+    Capacity(String),
+    /// A database operation failed.
     Sqlx(sqlx::Error),
 }
 
-/// PostgreSQL SQLSTATE code for a `unique_violation`.
-const UNIQUE_VIOLATION: &str = "23505";
+impl From<sqlx::Error> for InsertClientError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Sqlx(error)
+    }
+}
 
-/// Maximum retry attempts when a concurrent `put` inserts the same `client_id`
-/// between the row lock probe and the insert statement.
-const MAX_PUT_RETRIES: usize = 8;
+impl From<InsertClientError> for StoreError {
+    fn from(error: InsertClientError) -> Self {
+        let message = match error {
+            InsertClientError::UnsupportedValue(message) => message.to_owned(),
+            InsertClientError::Capacity(message) => message,
+            InsertClientError::Sqlx(error) => sanitize_sqlx_error(&error),
+        };
+        StoreError::Database { message }
+    }
+}
 
-/// Reports whether `error` is a PostgreSQL `unique_violation` (`SQLSTATE 23505`).
-fn is_unique_violation(error: &sqlx::Error) -> bool {
-    match error {
-        sqlx::Error::Database(db) => db.code().as_deref() == Some(UNIQUE_VIOLATION),
-        _ => false,
+impl From<InsertClientError> for Unavailable {
+    fn from(error: InsertClientError) -> Self {
+        if let InsertClientError::Capacity(error) = error {
+            tracing::warn!(%error, "refused client registration");
+        }
+        Unavailable::new(ADMIN_CAPABILITY)
     }
 }
 
@@ -726,86 +742,197 @@ impl EncodedClient {
     }
 }
 
-/// Inserts one validated [`Client`] row using `ON CONFLICT (client_id) DO NOTHING`
-/// and returns the number of inserted rows (`1` if created, `0` if duplicate).
-async fn insert_client_if_absent(
-    pool: &sqlx::PgPool,
-    client: &Client,
-    now_ms: i64,
-) -> Result<u64, InsertClientError> {
-    let encoded = EncodedClient::encode(client)?;
+/// A transaction that serializes changes to the deployment-wide scope union
+/// and checks the resulting registry before making any policy visible.
+struct RegistryWrite(sqlx::Transaction<'static, sqlx::Postgres>);
 
-    sqlx::query(
-        "INSERT INTO client ( \
-             client_id, client_type, redirect_uris, post_logout_redirect_uris, \
-             scopes, audience, access_token_lifetime_ms, auth_method, secret_verifier, \
-             public_jwks, grant_types, issue_refresh_tokens, require_par, \
-             dpop_bound_access_tokens, tls_client_certificate_bound_access_tokens, \
-             introspect_audiences, status, expires_at_ms, owner_contact, \
-             mtls_subject_match_kind, mtls_subject_match_value, mtls_cert_thumbprints, \
-             federated_issuer_id, federated_subject_match_kind, federated_subject_match_value, \
-             max_token_lifetime_ms, tokens_per_minute, delegation_policy_json, \
-             authorization_details_types, created_at \
-         ) VALUES ( \
-             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-             $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::jsonb, $29, $30 \
-         ) \
-         ON CONFLICT (client_id) DO NOTHING",
-    )
-    .bind(&encoded.client_id)
-    .bind(&encoded.client_type)
-    .bind(&encoded.redirect_uris)
-    .bind(&encoded.post_logout_uris)
-    .bind(&encoded.scopes)
-    .bind(&encoded.audience)
-    .bind(encoded.access_lifetime_ms)
-    .bind(encoded.auth.auth_method)
-    .bind(encoded.auth.secret_verifier.as_deref().map(String::as_str))
-    .bind(&encoded.auth.public_jwks)
-    .bind(&encoded.grant_types)
-    .bind(encoded.issue_refresh_tokens)
-    .bind(encoded.require_par)
-    .bind(encoded.dpop_bound_access_tokens)
-    .bind(encoded.tls_client_certificate_bound_access_tokens)
-    .bind(&encoded.introspect_audiences)
-    .bind(encoded.status)
-    .bind(encoded.expires_at_ms)
-    .bind(&encoded.owner_contact)
-    .bind(encoded.auth.mtls_subject_match_kind)
-    .bind(&encoded.auth.mtls_subject_match_value)
-    .bind(&encoded.auth.mtls_cert_thumbprints)
-    .bind(&encoded.auth.federated_issuer_id)
-    .bind(encoded.auth.federated_subject_match_kind)
-    .bind(&encoded.auth.federated_subject_match_value)
-    .bind(encoded.max_token_lifetime_ms)
-    .bind(encoded.tokens_per_minute)
-    .bind(&encoded.delegation_policy_json)
-    .bind(&encoded.authorization_details_types)
-    .bind(now_ms)
-    .execute(pool)
-    .await
-    .map(|result| result.rows_affected())
-    .map_err(InsertClientError::Sqlx)
+impl RegistryWrite {
+    /// Acquires the lock before taking a snapshot. Ordinary client lookups
+    /// continue while writers and row lockers wait, including JWKS rotations
+    /// that acquire a row lock before issuing their update.
+    async fn begin(pool: &sqlx::PgPool) -> Result<Self, InsertClientError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("LOCK TABLE client IN EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        Ok(Self(tx))
+    }
+
+    /// Preserves a runtime-managed policy when a seed or registration repeats its ID.
+    async fn insert_if_absent(
+        &mut self,
+        encoded: &EncodedClient,
+        now_ms: i64,
+    ) -> Result<Creation, InsertClientError> {
+        let result = sqlx::query(
+            "INSERT INTO client ( \
+                 client_id, client_type, redirect_uris, post_logout_redirect_uris, \
+                 scopes, audience, access_token_lifetime_ms, auth_method, secret_verifier, \
+                 public_jwks, grant_types, issue_refresh_tokens, require_par, \
+                 dpop_bound_access_tokens, tls_client_certificate_bound_access_tokens, \
+                 introspect_audiences, status, expires_at_ms, owner_contact, \
+                 mtls_subject_match_kind, mtls_subject_match_value, mtls_cert_thumbprints, \
+                 federated_issuer_id, federated_subject_match_kind, federated_subject_match_value, \
+                 max_token_lifetime_ms, tokens_per_minute, delegation_policy_json, \
+                 authorization_details_types, created_at \
+             ) VALUES ( \
+                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                 $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::jsonb, $29, $30 \
+             ) \
+             ON CONFLICT (client_id) DO NOTHING",
+        )
+        .bind(&encoded.client_id)
+        .bind(&encoded.client_type)
+        .bind(&encoded.redirect_uris)
+        .bind(&encoded.post_logout_uris)
+        .bind(&encoded.scopes)
+        .bind(&encoded.audience)
+        .bind(encoded.access_lifetime_ms)
+        .bind(encoded.auth.auth_method)
+        .bind(encoded.auth.secret_verifier.as_deref().map(String::as_str))
+        .bind(&encoded.auth.public_jwks)
+        .bind(&encoded.grant_types)
+        .bind(encoded.issue_refresh_tokens)
+        .bind(encoded.require_par)
+        .bind(encoded.dpop_bound_access_tokens)
+        .bind(encoded.tls_client_certificate_bound_access_tokens)
+        .bind(&encoded.introspect_audiences)
+        .bind(encoded.status)
+        .bind(encoded.expires_at_ms)
+        .bind(&encoded.owner_contact)
+        .bind(encoded.auth.mtls_subject_match_kind)
+        .bind(&encoded.auth.mtls_subject_match_value)
+        .bind(&encoded.auth.mtls_cert_thumbprints)
+        .bind(&encoded.auth.federated_issuer_id)
+        .bind(encoded.auth.federated_subject_match_kind)
+        .bind(&encoded.auth.federated_subject_match_value)
+        .bind(encoded.max_token_lifetime_ms)
+        .bind(encoded.tokens_per_minute)
+        .bind(&encoded.delegation_policy_json)
+        .bind(&encoded.authorization_details_types)
+        .bind(now_ms)
+        .execute(&mut *self.0)
+        .await?;
+        if result.rows_affected() == 1 {
+            Ok(Creation::Created)
+        } else {
+            Ok(Creation::Duplicate)
+        }
+    }
+
+    /// Replaces only the existing policy and preserves its creation time.
+    async fn replace(&mut self, encoded: &EncodedClient) -> Result<(), InsertClientError> {
+        sqlx::query(
+            "UPDATE client \
+                SET client_type = $2, \
+                    redirect_uris = $3, \
+                    post_logout_redirect_uris = $4, \
+                    scopes = $5, \
+                    audience = $6, \
+                    access_token_lifetime_ms = $7, \
+                    auth_method = $8, \
+                    secret_verifier = $9, \
+                    public_jwks = $10, \
+                    grant_types = $11, \
+                    issue_refresh_tokens = $12, \
+                    require_par = $13, \
+                    dpop_bound_access_tokens = $14, \
+                    tls_client_certificate_bound_access_tokens = $15, \
+                    introspect_audiences = $16, \
+                    status = $17, \
+                    expires_at_ms = $18, \
+                    owner_contact = $19, \
+                    mtls_subject_match_kind = $20, \
+                    mtls_subject_match_value = $21, \
+                    mtls_cert_thumbprints = $22, \
+                    federated_issuer_id = $23, \
+                    federated_subject_match_kind = $24, \
+                    federated_subject_match_value = $25, \
+                    max_token_lifetime_ms = $26, \
+                    tokens_per_minute = $27, \
+                    delegation_policy_json = $28::jsonb, \
+                    authorization_details_types = $29 \
+              WHERE client_id = $1",
+        )
+        .bind(&encoded.client_id)
+        .bind(&encoded.client_type)
+        .bind(&encoded.redirect_uris)
+        .bind(&encoded.post_logout_uris)
+        .bind(&encoded.scopes)
+        .bind(&encoded.audience)
+        .bind(encoded.access_lifetime_ms)
+        .bind(encoded.auth.auth_method)
+        .bind(encoded.auth.secret_verifier.as_deref().map(String::as_str))
+        .bind(&encoded.auth.public_jwks)
+        .bind(&encoded.grant_types)
+        .bind(encoded.issue_refresh_tokens)
+        .bind(encoded.require_par)
+        .bind(encoded.dpop_bound_access_tokens)
+        .bind(encoded.tls_client_certificate_bound_access_tokens)
+        .bind(&encoded.introspect_audiences)
+        .bind(encoded.status)
+        .bind(encoded.expires_at_ms)
+        .bind(&encoded.owner_contact)
+        .bind(encoded.auth.mtls_subject_match_kind)
+        .bind(&encoded.auth.mtls_subject_match_value)
+        .bind(&encoded.auth.mtls_cert_thumbprints)
+        .bind(&encoded.auth.federated_issuer_id)
+        .bind(encoded.auth.federated_subject_match_kind)
+        .bind(&encoded.auth.federated_subject_match_value)
+        .bind(encoded.max_token_lifetime_ms)
+        .bind(encoded.tokens_per_minute)
+        .bind(&encoded.delegation_policy_json)
+        .bind(&encoded.authorization_details_types)
+        .execute(&mut *self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// Counts the final policies once per transaction, including an entire seed
+    /// batch. Only the two counts leave the database. The query bounds the
+    /// input even if an older deployment already exceeds the client limit.
+    async fn commit(mut self) -> Result<(), InsertClientError> {
+        // New writes use Scope's canonical text. Match Scope::parse's ASCII
+        // case fold for legacy rows independently of the database locale.
+        let (clients, scopes): (i64, i64) = sqlx::query_as(
+            r#"WITH registered AS (SELECT scopes FROM client LIMIT $1)
+               SELECT (SELECT count(*) FROM registered),
+                      (SELECT count(DISTINCT lower(token COLLATE "C"))
+                         FROM registered
+                         CROSS JOIN LATERAL string_to_table(scopes, ' ') AS tokens(token))"#,
+        )
+        .bind(MAX_DISCOVERY_CLIENTS as i64 + 1)
+        .fetch_one(&mut *self.0)
+        .await?;
+        if clients > MAX_DISCOVERY_CLIENTS as i64 {
+            return Err(InsertClientError::Capacity(format!(
+                "the registry exceeds the limit of {MAX_DISCOVERY_CLIENTS} clients"
+            )));
+        }
+        if scopes > MAX_DISCOVERY_TOKENS as i64 {
+            return Err(InsertClientError::Capacity(format!(
+                "the registry exceeds the limit of {MAX_DISCOVERY_TOKENS} distinct scope tokens"
+            )));
+        }
+        self.0.commit().await?;
+        Ok(())
+    }
 }
 
 impl PostgresStore {
-    /// Seeds startup-configured TOML clients into PostgreSQL using
-    /// `ON CONFLICT (client_id) DO NOTHING`, preserving any runtime-managed
-    /// clients across restarts.
+    /// Seeds all startup clients in one transaction.
+    ///
+    /// # Security invariant
+    ///
+    /// Existing policies take precedence. If the combined registry exceeds
+    /// either discovery limit, the entire batch rolls back.
     pub async fn seed_clients(&self, clients: &[Client], now: Timestamp) -> Result<(), StoreError> {
-        let now_ms = now.as_millis();
+        let mut write = RegistryWrite::begin(&self.pool).await?;
         for client in clients {
-            insert_client_if_absent(&self.pool, client, now_ms)
-                .await
-                .map_err(|error| match error {
-                    InsertClientError::UnsupportedValue(message) => StoreError::Database {
-                        message: String::from(message),
-                    },
-                    InsertClientError::Sqlx(error) => StoreError::Database {
-                        message: sanitize_sqlx_error(&error),
-                    },
-                })?;
+            let encoded = EncodedClient::encode(client)?;
+            write.insert_if_absent(&encoded, now.as_millis()).await?;
         }
+        write.commit().await?;
         Ok(())
     }
 }
@@ -830,179 +957,30 @@ impl ClientLookup for PostgresStore {
 
 impl ClientAdmin for PostgresStore {
     fn register(&self, client: Client, now: Timestamp) -> PortFuture<'_, Creation> {
-        let pool = self.pool.clone();
         Box::pin(async move {
-            let affected = insert_client_if_absent(&pool, &client, now.as_millis())
-                .await
-                .map_err(|_| Unavailable::new(ADMIN_CAPABILITY))?;
-
-            if affected == 1 {
-                Ok(Creation::Created)
-            } else {
-                Ok(Creation::Duplicate)
+            let encoded = EncodedClient::encode(&client)?;
+            let mut write = RegistryWrite::begin(&self.pool).await?;
+            let result = write.insert_if_absent(&encoded, now.as_millis()).await?;
+            if result == Creation::Created {
+                write.commit().await?;
             }
+            Ok(result)
         })
     }
 
     fn put(&self, client: Client, now: Timestamp) -> PortFuture<'_, ClientPutOutcome> {
-        let pool = self.pool.clone();
         Box::pin(async move {
-            let encoded =
-                EncodedClient::encode(&client).map_err(|_| Unavailable::new(ADMIN_CAPABILITY))?;
-            let now_ms = now.as_millis();
-
-            for _ in 0..MAX_PUT_RETRIES {
-                let mut tx = pool
-                    .begin()
-                    .await
-                    .map_err(|_| Unavailable::new(ADMIN_CAPABILITY))?;
-
-                let existing: Option<(i32,)> =
-                    sqlx::query_as("SELECT 1 FROM client WHERE client_id = $1 FOR UPDATE")
-                        .bind(&encoded.client_id)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(|_| Unavailable::new(ADMIN_CAPABILITY))?;
-
-                if existing.is_some() {
-                    sqlx::query(
-                        "UPDATE client \
-                            SET client_type = $2, \
-                                redirect_uris = $3, \
-                                post_logout_redirect_uris = $4, \
-                                scopes = $5, \
-                                audience = $6, \
-                                access_token_lifetime_ms = $7, \
-                                auth_method = $8, \
-                                secret_verifier = $9, \
-                                public_jwks = $10, \
-                                grant_types = $11, \
-                                issue_refresh_tokens = $12, \
-                                require_par = $13, \
-                                dpop_bound_access_tokens = $14, \
-                                tls_client_certificate_bound_access_tokens = $15, \
-                                introspect_audiences = $16, \
-                                status = $17, \
-                                expires_at_ms = $18, \
-                                owner_contact = $19, \
-                                mtls_subject_match_kind = $20, \
-                                mtls_subject_match_value = $21, \
-                                mtls_cert_thumbprints = $22, \
-                                federated_issuer_id = $23, \
-                                federated_subject_match_kind = $24, \
-                                federated_subject_match_value = $25, \
-                                max_token_lifetime_ms = $26, \
-                                tokens_per_minute = $27, \
-                                delegation_policy_json = $28::jsonb, \
-                                authorization_details_types = $29 \
-                          WHERE client_id = $1",
-                    )
-                    .bind(&encoded.client_id)
-                    .bind(&encoded.client_type)
-                    .bind(&encoded.redirect_uris)
-                    .bind(&encoded.post_logout_uris)
-                    .bind(&encoded.scopes)
-                    .bind(&encoded.audience)
-                    .bind(encoded.access_lifetime_ms)
-                    .bind(encoded.auth.auth_method)
-                    .bind(encoded.auth.secret_verifier.as_deref().map(String::as_str))
-                    .bind(&encoded.auth.public_jwks)
-                    .bind(&encoded.grant_types)
-                    .bind(encoded.issue_refresh_tokens)
-                    .bind(encoded.require_par)
-                    .bind(encoded.dpop_bound_access_tokens)
-                    .bind(encoded.tls_client_certificate_bound_access_tokens)
-                    .bind(&encoded.introspect_audiences)
-                    .bind(encoded.status)
-                    .bind(encoded.expires_at_ms)
-                    .bind(&encoded.owner_contact)
-                    .bind(encoded.auth.mtls_subject_match_kind)
-                    .bind(&encoded.auth.mtls_subject_match_value)
-                    .bind(&encoded.auth.mtls_cert_thumbprints)
-                    .bind(&encoded.auth.federated_issuer_id)
-                    .bind(encoded.auth.federated_subject_match_kind)
-                    .bind(&encoded.auth.federated_subject_match_value)
-                    .bind(encoded.max_token_lifetime_ms)
-                    .bind(encoded.tokens_per_minute)
-                    .bind(&encoded.delegation_policy_json)
-                    .bind(&encoded.authorization_details_types)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|_| Unavailable::new(ADMIN_CAPABILITY))?;
-
-                    tx.commit()
-                        .await
-                        .map_err(|_| Unavailable::new(ADMIN_CAPABILITY))?;
-                    return Ok(ClientPutOutcome::Updated);
-                }
-
-                let insert_result = sqlx::query(
-                    "INSERT INTO client ( \
-                         client_id, client_type, redirect_uris, post_logout_redirect_uris, \
-                         scopes, audience, access_token_lifetime_ms, auth_method, secret_verifier, \
-                         public_jwks, grant_types, issue_refresh_tokens, require_par, \
-                         dpop_bound_access_tokens, tls_client_certificate_bound_access_tokens, \
-                         introspect_audiences, status, expires_at_ms, owner_contact, \
-                         mtls_subject_match_kind, mtls_subject_match_value, mtls_cert_thumbprints, \
-                         federated_issuer_id, federated_subject_match_kind, \
-                         federated_subject_match_value, max_token_lifetime_ms, tokens_per_minute, \
-                         delegation_policy_json, authorization_details_types, created_at \
-                     ) VALUES ( \
-                         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                         $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::jsonb, $29, $30 \
-                     )",
-                )
-                .bind(&encoded.client_id)
-                .bind(&encoded.client_type)
-                .bind(&encoded.redirect_uris)
-                .bind(&encoded.post_logout_uris)
-                .bind(&encoded.scopes)
-                .bind(&encoded.audience)
-                .bind(encoded.access_lifetime_ms)
-                .bind(encoded.auth.auth_method)
-                .bind(encoded.auth.secret_verifier.as_deref().map(String::as_str))
-                .bind(&encoded.auth.public_jwks)
-                .bind(&encoded.grant_types)
-                .bind(encoded.issue_refresh_tokens)
-                .bind(encoded.require_par)
-                .bind(encoded.dpop_bound_access_tokens)
-                .bind(encoded.tls_client_certificate_bound_access_tokens)
-                .bind(&encoded.introspect_audiences)
-                .bind(encoded.status)
-                .bind(encoded.expires_at_ms)
-                .bind(&encoded.owner_contact)
-                .bind(encoded.auth.mtls_subject_match_kind)
-                .bind(&encoded.auth.mtls_subject_match_value)
-                .bind(&encoded.auth.mtls_cert_thumbprints)
-                .bind(&encoded.auth.federated_issuer_id)
-                .bind(encoded.auth.federated_subject_match_kind)
-                .bind(&encoded.auth.federated_subject_match_value)
-                .bind(encoded.max_token_lifetime_ms)
-                .bind(encoded.tokens_per_minute)
-                .bind(&encoded.delegation_policy_json)
-                .bind(&encoded.authorization_details_types)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await;
-
-                match insert_result {
-                    Ok(_) => {
-                        tx.commit()
-                            .await
-                            .map_err(|_| Unavailable::new(ADMIN_CAPABILITY))?;
-                        return Ok(ClientPutOutcome::Created);
-                    }
-                    Err(ref error) if is_unique_violation(error) => {
-                        // A concurrent caller inserted the same `client_id`
-                        // between the row lock check and insert; retry to
-                        // acquire the row lock and perform the update.
-                        drop(tx);
-                    }
-                    Err(_) => return Err(Unavailable::new(ADMIN_CAPABILITY)),
-                }
-            }
-
-            Err(Unavailable::new(ADMIN_CAPABILITY))
+            let encoded = EncodedClient::encode(&client)?;
+            let mut write = RegistryWrite::begin(&self.pool).await?;
+            let inserted = write.insert_if_absent(&encoded, now.as_millis()).await?;
+            let outcome = if inserted == Creation::Created {
+                ClientPutOutcome::Created
+            } else {
+                write.replace(&encoded).await?;
+                ClientPutOutcome::Updated
+            };
+            write.commit().await?;
+            Ok(outcome)
         })
     }
 

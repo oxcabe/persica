@@ -44,7 +44,9 @@ cargo run -p persica-server --locked -- migrate --config config/postgres.example
 
 This command applies all embedded schema migrations, binds the single-row `instance` table to `server.issuer`, prints one structured JSON `"migrated"` record reporting the current `schema_version`, and exits with status `0`.
 
-The embedded schema stores runtime authorization state, refresh-token families, signing-key metadata, dynamic client and principal registrations, MFA factors, Pushed Authorization Requests, single-use replay entries, encrypted ACME accounts, certificates, and validation challenges, and append-only audit events. For feature-specific configuration and schema rollback commands, see [Configuring WebAuthn Passkeys and TOTP Multi-Factor Authentication](configure-passkeys-and-totp.md), [Configuring Service Accounts, Pushed Authorization Requests, and DPoP](configure-services-par-and-dpop.md), and [Managing Signing Keys, Automatic HTTPS, and Credentials](manage-keys-and-tls.md).
+The embedded schema stores runtime authorization state, refresh-token families, signing-key metadata, dynamic client and principal registrations, MFA factors, Pushed Authorization Requests, single-use replay entries, encrypted ACME accounts, certificates, and validation challenges, and append-only audit events. For feature configuration and recovery, see [Configuring WebAuthn Passkeys and TOTP Multi-Factor Authentication](configure-passkeys-and-totp.md), [Configuring Service Accounts, Pushed Authorization Requests, and DPoP](configure-services-par-and-dpop.md), and [Managing Signing Keys, Automatic HTTPS, and Credentials](manage-keys-and-tls.md).
+
+The migrator checks that recorded migrations form a successful prefix of the embedded history with matching checksums and a matching issuer and version. It commits pending migrations and the issuer binding together. A failed migration rolls back the transaction.
 
 Running `persica migrate` again against an already migrated database for the same issuer is idempotent and logs `"newly_applied":0`. If the database is bound to a different `server.issuer`, then both `migrate` and `serve` exit with status `1` without modifying the schema. Starting `serve` against an unmigrated database also exits with status `1` and directs you to run `persica migrate`.
 
@@ -57,29 +59,29 @@ cargo run -p persica-server --locked -- serve --config config/postgres.example.t
 ```
 
 1. Confirm that the JSON `"listening"` record reports `"store":"postgres"`.
-2. Probe `/readyz` to verify both cached signing readiness and live PostgreSQL reachability:
+2. Probe `/readyz` to verify both cached signing readiness and the PostgreSQL transaction mode:
 
 ```sh
 curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
   https://127.0.0.1:8080/readyz
 ```
 
-When PostgreSQL answers the live `SELECT 1` probe within its 2-second timeout, `/readyz` returns HTTP `200` with the following body:
+When the probe finds a read-write transaction on a server outside recovery within 2 seconds, `/readyz` returns HTTP `200`. The process shares this result for 500 ms.
 
 ```json
 {"status":"ready","checks":{"signing":"ok","store":"ok"}}
 ```
 
-If PostgreSQL becomes unreachable or exceeds the 2-second probe timeout, then `/readyz` returns HTTP `503` with `{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`. The `/healthz` route remains `200` so that orchestrators stop routing traffic without restarting a healthy process during a database outage.
+If PostgreSQL enters recovery, reports a read-only transaction, becomes unreachable, or exceeds the timeout, `/readyz` returns HTTP `503` with `{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`. The `/healthz` route remains `200` so that orchestrators stop routing traffic without restarting a healthy process during a database outage.
 
 ## Ephemeral Row Pruning Behavior
 
 While running in PostgreSQL mode, `persica` runs one background pruning task every 60 seconds. Each pass deletes expired rows from `parked_request`, `par_request`, `session`, `attempt_window`, `auth_challenge`, `replay_jti`, `acme_challenge`, and expired access-token records in `grant_token`.
 
-Ephemeral pruning never deletes rows from `grant` or `grant_code`, which preserves single-use authorization-code replay detection across restarts. On `SIGINT` or `SIGTERM`, the server stops accepting connections, drains in-flight requests within 5 seconds, stops the pruning task, and closes the database pool cleanly.
+Pruning removes noninteractive grants with no remaining tokens. It preserves authorization code grants and `grant_code` records for replay detection across restarts. On `SIGINT` or `SIGTERM`, the server stops accepting connections, drains in-flight requests within 5 seconds, stops the pruning task, and closes the database pool cleanly.
 
 ## Reversing a PostgreSQL Store Change
 
 To revert from PostgreSQL to in-memory storage, restore your previous configuration file that omits `[store]` and restart `persica`. Confirm that the startup log reports `"store":"memory"` and that `/readyz` returns `{"status":"ready","checks":{"signing":"ok"}}`.
 
-Switching back to in-memory storage starts with empty state, so active sessions, parked requests, and unredeemed codes stored in PostgreSQL do not carry over. To stay on PostgreSQL and recover prior database state, follow [Backing Up and Restoring PostgreSQL State](backup-and-restore.md).
+Switching back to in-memory storage rebuilds the configured registrations. Existing sessions, parked requests, and unredeemed codes stored in PostgreSQL do not carry over. To stay on PostgreSQL and recover prior database state, follow [Backing Up and Restoring PostgreSQL State](backup-and-restore.md).

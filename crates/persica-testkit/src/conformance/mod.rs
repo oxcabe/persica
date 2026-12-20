@@ -47,7 +47,7 @@ pub use attempt_limiter::{attempt_limiter, attempt_limiter_with_policy};
 pub use audit::audit_sink;
 pub use challenges::challenge_store;
 pub use client_metadata::client_metadata_resolver;
-pub use clients::clients;
+pub use clients::{client_scope_capacity, clients};
 pub use credentials::credential_check;
 pub use external_keys::external_key_directory;
 pub use grants::grants;

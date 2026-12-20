@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -216,14 +216,16 @@ pub async fn run(root: &Path) -> Result<(), String> {
         &pg.socket_dir().to_string_lossy(),
         "--no-owner",
         "--no-privileges",
+        "--file",
+        &backup_sql.to_string_lossy(),
         "iam_backup_live",
     ]);
-    let sql_text = run_checked_async(&mut dump_cmd, "pg_dump iam_backup_live").await?;
-    fs::write(&backup_sql, sql_text.as_bytes())
-        .map_err(|err| format!("failed to write backup.sql: {err}"))?;
+    run_checked_async(&mut dump_cmd, "pg_dump iam_backup_live").await?;
 
     let mut restore_cmd = Command::new("psql");
     restore_cmd.args([
+        "-X",
+        "--single-transaction",
         "-h",
         &pg.socket_dir().to_string_lossy(),
         "-v",
@@ -263,31 +265,82 @@ pub async fn run(root: &Path) -> Result<(), String> {
         "ok: restored TOTP/recovery-code sign-in emitted acr=urn:carozo:acr:2 and amr=[\"pwd\",\"mfa\"] and service account served cleanly"
     );
 
-    // 3. Stop PostgreSQL while persica is live and assert /readyz returns HTTP 503.
+    // Exercise a live pool across a read-only transition, recovery, and loss.
+    verify_writable_failover(pg.socket_dir(), &public_url, &cert_path).await?;
     pg.stop_now()?;
-    let unready = wire::send_async(
-        &format!("{public_url}/readyz"),
-        Some(&cert_path),
-        &Request::get(),
-    )
-    .await
-    .map_err(|err| format!("verify-postgres: /readyz after PG stop failed: {err}"))?;
-    let unready_body = String::from_utf8_lossy(unready.body());
-    if unready.status() != 503
-        || unready_body != r#"{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}"#
-    {
-        return Err(format!(
-            "verify-postgres: expected 503 store=unavailable after PG stop, got {} ({unready_body})",
-            unready.status()
-        ));
-    }
-    println!("ok: /readyz returned HTTP 503 with store=unavailable after PostgreSQL stopped");
+    wait_for_store(&public_url, &cert_path, false).await?;
+    println!("ok: /readyz reported store=unavailable after PostgreSQL stopped");
 
     restored_server.stop();
     println!(
         "verify-postgres: ok: all PostgreSQL suites, backup/restore, and readiness checks passed"
     );
     Ok(())
+}
+
+/// Change defaults only on the disposable restore database. Recycle the
+/// server connections because ALTER DATABASE affects new sessions.
+async fn verify_writable_failover(socket: &Path, origin: &str, cert: &Path) -> Result<(), String> {
+    for (setting, writable) in [
+        (
+            "ALTER DATABASE iam_backup_restored SET default_transaction_read_only TO on",
+            false,
+        ),
+        (
+            "ALTER DATABASE iam_backup_restored RESET default_transaction_read_only",
+            true,
+        ),
+    ] {
+        psql_scalar(socket, "postgres", setting)?;
+        psql_scalar(
+            socket,
+            "postgres",
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity \
+             WHERE datname = 'iam_backup_restored' AND backend_type = 'client backend'",
+        )?;
+        let read_only = psql_scalar(socket, "iam_backup_restored", "SHOW transaction_read_only")?;
+        if read_only != if writable { "off" } else { "on" } {
+            return Err("unexpected transaction mode on the restored database".to_owned());
+        }
+        wait_for_store(origin, cert, writable).await?;
+        let health = wire::send_async(&format!("{origin}/healthz"), Some(cert), &Request::get())
+            .await
+            .map_err(|e| format!("probe liveness during store transition: {e}"))?;
+        if health.status() != 200 {
+            return Err("store transition affected process liveness".to_owned());
+        }
+    }
+    println!("ok: /readyz refused a read-only database and recovered without a server restart");
+    Ok(())
+}
+
+/// Require two fresh checks so a stale cache entry or a closed connection
+/// cannot stand in for the steady-state result.
+async fn wait_for_store(origin: &str, cert: &Path, writable: bool) -> Result<(), String> {
+    let (status, body) = if writable {
+        (
+            200,
+            r#"{"status":"ready","checks":{"signing":"ok","store":"ok"}}"#,
+        )
+    } else {
+        (
+            503,
+            r#"{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}"#,
+        )
+    };
+    let mut matched = false;
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let response = wire::send_async(&format!("{origin}/readyz"), Some(cert), &Request::get())
+            .await
+            .map_err(|e| format!("probe store readiness: {e}"))?;
+        let ok = response.status() == status && response.body() == body.as_bytes();
+        if matched && ok {
+            return Ok(());
+        }
+        matched = ok;
+    }
+    Err(format!("store readiness did not settle on HTTP {status}"))
 }
 
 fn write_pg_config(
@@ -767,7 +820,17 @@ async fn seed_service_account_and_par(
 
 fn psql_scalar(socket_dir: &Path, db: &str, sql: &str) -> Result<String, String> {
     let mut cmd = Command::new("psql");
-    cmd.args(["-h", &socket_dir.to_string_lossy(), "-d", db, "-tAc", sql]);
+    cmd.args([
+        "-X",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-h",
+        &socket_dir.to_string_lossy(),
+        "-d",
+        db,
+        "-tAc",
+        sql,
+    ]);
     let out = run_checked(&mut cmd, "psql query")?;
     Ok(out.trim().to_owned())
 }

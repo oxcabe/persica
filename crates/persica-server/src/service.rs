@@ -1615,14 +1615,19 @@ impl Routes {
 }
 
 /// Collects the deduplicated union of scopes and RFC 9396
-/// `authorization_details` types registered across active clients and `[cimd]`
+/// `authorization_details` types registered across all clients and `[cimd]`
 /// in bounded keyset pages.
 async fn collect_registered_metadata(
     clients: &dyn ClientAdmin,
     cimd_types: &[AuthorizationDetailType],
 ) -> Result<(DiscoveryScopes, Vec<AuthorizationDetailType>), Fault> {
-    const MAX_PAGES: usize = 64;
-    collect_registered_metadata_bounded(clients, cimd_types, MAX_PAGES, MAX_LIST_LIMIT).await
+    collect_registered_metadata_bounded(
+        clients,
+        cimd_types,
+        discovery::MAX_CLIENT_PAGES,
+        MAX_LIST_LIMIT,
+    )
+    .await
 }
 
 /// Collects the deduplicated union of scopes and `authorization_details` types

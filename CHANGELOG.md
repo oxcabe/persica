@@ -17,8 +17,8 @@ All notable changes to Persica and Carozo are documented in this file. The forma
 - Dedicated RFC 8705 mutual TLS listener with SPIFFE trust-domain isolation, certificate-bound tokens (`cnf.x5t#S256`), and live trust-bundle reload.
 - Secretless workload federation with RFC 7523 `jwt-bearer`, delegation-only RFC 8693 `token-exchange`, RFC 8707 `resource` indicators, and per-client quotas.
 - MCP and enterprise agent authorization with opt-in CIMD, RFC 9396 `authorization_details`, RFC 9470 step-up authentication, and two-leg ID-JAG federation.
-- Isolated headless administrative REST and optional unary gRPC endpoints, offline CLI provisioning, and declarative `persica reconcile`.
-- Stateless PostgreSQL 18 persistence with embedded migrations, append-only audit logs, Prometheus metrics, and zero-SDK OpenTelemetry OTLP trace export.
+- Isolated headless administrative REST and optional unary gRPC endpoints, offline CLI provisioning, and declarative `persica reconcile` with opt-in pruning for explicitly managed collections.
+- PostgreSQL 18 persistence with atomic migrations, ordered audit appends, writable database checks, Prometheus metrics, and zero-SDK OpenTelemetry OTLP trace export.
 - Shared `persica-testkit` async conformance suites, regression cases, randomized property tests, pure-Rust `cargo xtask` gates, Kubernetes manifests, and Nix packaging.
 
 ### Security

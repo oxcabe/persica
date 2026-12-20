@@ -1,17 +1,19 @@
 # Operational Failure Analysis: Store Loss, Key Loss, and Clock Skew
 
-This reference specifies runtime behavior, detection signals, and recovery steps for three critical infrastructure failure modes: **store loss**, **key loss**, and **clock skew**. Executable fault-injection tests in [crates/persica-server/tests/failure_modes.rs](../../crates/persica-server/tests/failure_modes.rs) and live PostgreSQL checks in `cargo xtask verify-postgres` verify every guarantee below.
+This reference specifies runtime behavior, detection signals, and recovery steps for three critical infrastructure failure modes: **store loss**, **key loss**, and **clock skew**. Executable fault-injection tests in [crates/persica-server/tests/failure_modes.rs](../../crates/persica-server/tests/failure_modes.rs) and live PostgreSQL checks in `cargo xtask verify-postgres` exercise the failure modes described here.
 
 ## Failure Mode 1: Store Loss
 
 Store loss covers PostgreSQL unavailability, connection pool exhaustion (`acquire_timeout_seconds`), statement timeouts (`statement_timeout_seconds`), read-only failover states, and network partition between `persica` and the database.
 
-### Blast Radius by Endpoint
+### Behavior by Endpoint
+
+The table describes a complete outage. During a read-only transition, reads can still succeed. The readiness check reports the transaction mode of a pooled connection. If you change the default mode for new connections, recycle existing connections before verifying the change.
 
 | Surface | Behavior during store loss | Security and availability rationale |
 | --- | --- | --- |
 | `GET /healthz` | Returns HTTP `200` (`{"status":"ok"}`) | Process liveness stays decoupled from downstream database health so orchestrators do not crash-loop healthy instances. |
-| `GET /readyz` | Returns HTTP `503` (`{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`) within 2 seconds | Live `SELECT 1` probe drops the instance from load-balancer rotation immediately. |
+| `GET /readyz` | Returns HTTP `503` (`{"status":"unready","checks":{"signing":"ok","store":"unavailable"}}`) after the next failed probe | The probe checks transaction mode and recovery state. It has a 2-second timeout and shares cached results for 500 ms. |
 | `GET /.well-known/*` and `GET /oauth2/jwks` | Returns HTTP `200` from atomic in-memory `PublishedMetadata` | Resource servers and relying parties continue verifying already-issued JWTs offline without interruption. |
 | `POST /oauth2/par`, `GET` and `POST /oauth2/authorize`, `POST /oauth2/token`, `POST /oauth2/revoke`, `POST /oauth2/introspect`, `GET` and `POST /oauth2/userinfo`, `GET` and `POST /oauth2/session/end`, `/oauth2/totp/*`, and `/oauth2/webauthn/*` | Returns HTTP `503` with an empty body | Every storage failure returns `Fault::Unavailable` in `carozo`. No `Fault` ever degrades to `200`, `400`, or `{"active":false}`, preventing fail-open acceptance or silent bypass of revocation and lockout checks. |
 | Isolated `[admin]` entity, lockout, and audit routes | Returns HTTP `503` with an empty body | Mutating and audit query routes fail closed until PostgreSQL recovers. |

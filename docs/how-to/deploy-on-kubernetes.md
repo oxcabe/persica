@@ -90,7 +90,7 @@ The `persica-reconcile` Job runs the same distroless `persica` image under the `
 
 - **Validated and audited mutations:** Every change passes through `carozo` domain validation and writes `admin_client_registered`, `admin_client_updated`, `admin_principal_registered`, or `admin_principal_updated` to the immutable audit trail.
 - **Non-destructive principal updates:** Updating an existing principal preserves enrolled TOTP factors, recovery codes, and WebAuthn passkeys. Omitting `verifier_file` on an existing principal also preserves its Argon2id password verifier.
-- **Opt-in pruning:** Add `--prune` to the `args` list in your overlay only when you want to delete clients and principals absent from `reconcile-state.toml`. Inspect the JSON summary (`clients_created`, `clients_updated`, `clients_deleted`, `principals_created`, `principals_updated`, and `principals_deleted`) before enabling `--prune` in production.
+- **Opt-in pruning**. Review the [collection rules](../reference/configuration.md#declarative-reconciliation) before adding `--prune` to the Job. Omitted collections stay unchanged. An explicit empty list requests deletion of every entry in that collection. Run only one Job at a time.
 
 ## Rotating TLS Certificates and Administrative Tokens Live
 
@@ -144,6 +144,6 @@ kubectl -n persica-system rollout status deployment/persica --timeout=180s
 
 Forward-only database migrations remain backward-compatible with the previous `persica` release.
 
-2. **Declarative client or principal rollback:** Revert `reconcile-state.toml` in Git to the prior revision, re-run `job/persica-reconcile` (adding `--prune` only if newly created objects must be removed), and verify the resulting audit entries via `GET /admin/v1/audit`.
+2. **Declarative client or principal rollback:** Restore the previous desired state and run one `persica-reconcile` Job. Review `GET /admin/v1/audit` before explicitly removing surplus registrations. A configuration rollback cannot restore deleted factors.
 3. **Administrative token verifier rollback:** Restore the previous `persica-admin-token-verifier` Secret, wait for kubelet projection, send `SIGHUP` to each replica, and verify authentication against `GET /admin/v1/keys`.
 4. **Database disaster recovery:** When database state itself requires restoration, scale `deployment/persica` to `0` replicas and follow [Backing Up and Restoring PostgreSQL State](backup-and-restore.md) before scaling back up.

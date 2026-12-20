@@ -145,7 +145,7 @@ curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
 
 After a reset completes, verify out of band that the principal re-enrolls a replacement passkey or TOTP authenticator on their next sign-in.
 
-## Rolling Back Multi-Factor Configuration and Migration 0005
+## Rolling Back Multi-Factor Configuration
 
 Choose the narrowest rollback scope that restores service safely.
 
@@ -159,47 +159,6 @@ To disable passkey ceremonies without modifying stored factors:
 
 To return an individual principal to password-only sign-in while keeping MFA active for other accounts, delete that principal's factors with `DELETE /admin/v1/principals/{id}/passkeys/{credential_id}` and `DELETE /admin/v1/principals/{id}/totp`.
 
-### Optional Advanced Recovery: Rolling Back PostgreSQL Migration 0005
+### Restoring Factor Data
 
-Most operators disable `[webauthn]` in configuration or restore a pre-upgrade backup and skip this section. Use this optional advanced recovery procedure only if you must reverse migration `0005` in place before downgrading to an earlier `persica` release without multi-factor authentication.
-
-Rolling back migration `0005` permanently removes all enrolled passkeys, TOTP secrets, hashed recovery codes, pending WebAuthn challenges, and persisted `acr` and `amr` columns. Always restore from a pre-upgrade backup when available, following [Backing Up and Restoring PostgreSQL State](backup-and-restore.md). To reverse migration `0005` in place, complete these steps:
-
-1. Stop `persica` cleanly with `SIGINT` or `SIGTERM` so that no active transactions touch MFA tables.
-2. Create a mode-`0600` logical backup before running any DDL statement:
-
-```sh
-pg_dump --no-owner --no-privileges --file persica-pre-rollback-0005.sql "$PERSICA_DATABASE_URL"
-chmod 600 persica-pre-rollback-0005.sql
-```
-
-3. Inspect the applied migration `0005` schema objects in `psql` (`\dt`, `\d session`, `\d parked_request`, and `\d "grant"`), then execute the reversal inside one explicit transaction:
-
-```sql
-BEGIN;
-
-DROP TABLE IF EXISTS auth_challenge;
-DROP TABLE IF EXISTS principal_recovery_code;
-DROP TABLE IF EXISTS principal_totp;
-DROP TABLE IF EXISTS principal_passkey;
-
-ALTER TABLE "grant"
-    DROP COLUMN IF EXISTS amr,
-    DROP COLUMN IF EXISTS acr;
-
-ALTER TABLE session
-    DROP COLUMN IF EXISTS amr,
-    DROP COLUMN IF EXISTS acr;
-
-ALTER TABLE parked_request
-    DROP COLUMN IF EXISTS amr,
-    DROP COLUMN IF EXISTS acr;
-
-DELETE FROM _sqlx_migrations WHERE version = 5;
-UPDATE instance SET schema_version = 4 WHERE id = 1;
-
-COMMIT;
-```
-
-4. Restore your prior configuration file (removing `[webauthn]`) and start the earlier `persica` binary.
-5. Probe `/readyz` over TLS 1.3 and confirm that the server returns HTTP `200` with `{"status":"ready","checks":{"signing":"ok","store":"ok"}}`.
+Use a [complete PostgreSQL backup](backup-and-restore.md) and a compatible server binary to recover lost factor records. Keep the restored database isolated until you account for changes since the backup, including removed factors and spent recovery codes. Do not remove individual tables or migration records.

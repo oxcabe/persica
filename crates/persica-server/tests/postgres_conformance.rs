@@ -14,15 +14,18 @@
 //! cargo test -p persica-server --test postgres_conformance --locked -- --ignored --test-threads=1
 //! ```
 
+mod support;
+
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use carozo::{
-    Challenge, ClientId, Creation, Issuer, KeyDirectory, ParHandleHash, ParLookup, ParStore,
-    PrincipalName, PushedAuthorization, Redirect, ReplayJtiHash, ReplayJtiKind, ReplayOutcome,
-    ReplayStore, Scope, Signer, Timestamp,
+    AuditEvent, AuditQuery, AuditSink, AuditTrail, Challenge, ClientId, Creation, Issuer,
+    KeyDirectory, ParHandleHash, ParLookup, ParStore, PrincipalName, PushedAuthorization, Redirect,
+    ReplayJtiHash, ReplayJtiKind, ReplayOutcome, ReplayStore, Scope, Signer, Timestamp,
 };
 use http::header::{CONTENT_TYPE, COOKIE, LOCATION, SET_COOKIE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -49,6 +52,11 @@ const DATABASE_ENV: &str = "PERSICA_TEST_DATABASE_URL";
 
 /// Builds a [`Config`] pointing `[store]` at [`DATABASE_ENV`] with `issuer`.
 fn postgres_config(issuer: &str) -> Config {
+    postgres_config_with_source(issuer, &format!("url_env = \"{DATABASE_ENV}\""))
+}
+
+/// Configures a connection source without changing the environment of other tests.
+fn postgres_config_with_source(issuer: &str, source: &str) -> Config {
     let doc = format!(
         r#"
 [server]
@@ -62,7 +70,7 @@ authorization_code_lifetime_seconds = 60
 id_token_lifetime_seconds = 300
 
 [store]
-url_env = "{DATABASE_ENV}"
+{source}
 max_connections = 16
 acquire_timeout_seconds = 5
 idle_timeout_seconds = 300
@@ -172,6 +180,121 @@ fn embedded_migrations_include_0007_through_0012() {
             && sql_11.contains("'id_jag'"),
         "migration 0011 must define RAR columns, scope-or-RAR checks, and id_jag grant"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL instance in PERSICA_TEST_DATABASE_URL"]
+async fn readiness_rejects_read_only_transactions_and_recovers_on_writable_reconnect() {
+    require_database_env();
+    let issuer = "https://127.0.0.1:8080";
+    let config = postgres_config(issuer);
+    let writable = config.store().unwrap();
+    PostgresStore::migrate(writable, config.issuer())
+        .await
+        .unwrap();
+
+    // Restrict only this pool. Other tests share the same database and role.
+    let url = carozo::Secret::new(env::var(DATABASE_ENV).unwrap());
+    let base = url.expose().trim();
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let read_only = carozo::Secret::new(format!(
+        "{base}{separator}options[default_transaction_read_only]=on"
+    ));
+    let dir = support::TempDir::new("postgres-read-only");
+    let path = dir.write("store.url", read_only.expose(), 0o600);
+    let restricted =
+        postgres_config_with_source(issuer, &format!("url_file = \"{}\"", path.display()));
+    let store = PostgresStore::connect(restricted.store().unwrap(), config.issuer())
+        .await
+        .expect("read-only connections can verify the schema and issuer");
+    assert_eq!(store.ping().await.unwrap_err().capability, "store");
+    store.close().await;
+
+    let store = PostgresStore::connect(writable, config.issuer())
+        .await
+        .unwrap();
+    store.ping().await.expect("writable connection is ready");
+    store.close().await;
+}
+
+/// Appends a fixture event and leaves the transaction open to test cursor visibility.
+async fn insert_audit_event(conn: &mut sqlx::PgConnection, now: Timestamp) -> u64 {
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO audit_event (recorded_at, event_kind, fields) \
+         VALUES ($1, 'client_refused', '{}') RETURNING seq",
+    )
+    .bind(now.as_millis())
+    .fetch_one(conn)
+    .await
+    .unwrap();
+    u64::try_from(seq).unwrap()
+}
+
+/// Waits for PostgreSQL to confirm contention on this writer's lock.
+async fn wait_for_audit_writer(conn: &mut sqlx::PgConnection) {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+          AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL instance in PERSICA_TEST_DATABASE_URL"]
+async fn audit_cursor_cannot_advance_past_an_uncommitted_trail() {
+    require_database_env();
+    let config = postgres_config("https://127.0.0.1:8080");
+    let cfg = config.store().unwrap();
+    PostgresStore::migrate(cfg, config.issuer()).await.unwrap();
+    let store = PostgresStore::connect(cfg, config.issuer()).await.unwrap();
+
+    // Keep the first trail open while the store tries to append a second one.
+    let pool = sqlx::PgPool::connect(&env::var(DATABASE_ENV).unwrap())
+        .await
+        .unwrap();
+    let mut first = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('persica.audit'), 'audit_event'::regclass::int)",
+    )
+    .execute(&mut *first)
+    .await
+    .unwrap();
+    let now = Timestamp::from_millis(1_700_000_100_000);
+    let first_seq = insert_audit_event(&mut first, now).await;
+    let page = AuditQuery::new(Some(first_seq - 1), None, None, None, 2).unwrap();
+    let mut trail = AuditTrail::empty();
+    trail.push(AuditEvent::admin_auth_failed());
+    let mut second = store.record(now, trail);
+
+    tokio::select! {
+        result = &mut second => panic!("second writer returned {result:?} before the first commit"),
+        () = tokio::time::sleep(Duration::from_secs(3)) => panic!("no writer requested the lock"),
+        () = wait_for_audit_writer(&mut first) => {}
+    }
+    assert!(store.query(page).await.unwrap().records.is_empty());
+
+    // The waiting writer must not reserve a sequence number between these events.
+    let last_seq = insert_audit_event(&mut first, now).await;
+    first.commit().await.unwrap();
+    second.await.unwrap();
+
+    let older = store.query(page).await.unwrap();
+    assert_eq!(older.records.len(), 2);
+    assert_eq!(older.records[0].seq, first_seq);
+    assert_eq!(older.records[1].seq, last_seq);
+    assert_eq!(older.next_cursor, Some(last_seq));
+    let next = AuditQuery::new(older.next_cursor, None, None, None, 2).unwrap();
+    let newer = store.query(next).await.unwrap();
+    assert_eq!(newer.records.len(), 1);
+    assert_eq!(newer.records[0].event, "admin_auth_failed");
+    assert_eq!(newer.next_cursor, None);
+    store.close().await;
+    pool.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

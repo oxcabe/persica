@@ -7,8 +7,9 @@ use carozo::{
     ClientCertThumbprintSet, ClientGrant, ClientId, ClientLifecycle, ClientLookup,
     ClientPublicKeySet, ClientPutOutcome, ClientSecretHash, ClientSpec, ClientStatus, ClientType,
     Creation, DelegationPolicy, Deletion, FederatedWorkloadBinding, JwksUpdateOutcome, Lifetime,
-    OwnerContact, RegisteredRedirects, Scope, StatusUpdateOutcome, SubjectMatchRule, Timestamp,
-    TlsClientAuthSubject, TokenBindingPolicy, TrustedIssuerId, WorkloadGovernance,
+    MAX_DISCOVERY_TOKENS, OwnerContact, RegisteredRedirects, Scope, StatusUpdateOutcome,
+    SubjectMatchRule, Timestamp, TlsClientAuthSubject, TokenBindingPolicy, TrustedIssuerId,
+    Unavailable, WorkloadGovernance,
 };
 use tokio::runtime::Handle;
 
@@ -19,6 +20,106 @@ use super::lazy::client_admin_lazy_future;
 
 /// Candidate identifiers for clients that no registry holds.
 const ABSENT_CLIENTS: [&str; 2] = ["conformance-absent", "conformance-missing"];
+
+/// Exercises the discovery scope limit on an empty registry.
+///
+/// Run the suite on a multi-thread Tokio runtime so that it can drive I/O
+/// while scoped threads race the two writes. The suite leaves the registry at
+/// the limit with `scope:0` and `scope:1` available for other registrations.
+///
+/// # Security invariant
+///
+/// Concurrent writers cannot claim the last scope twice. A failed replacement
+/// preserves the registered policy, including scopes that other clients share.
+///
+/// # Panics
+///
+/// Panics if the runtime uses a single thread, the registry rejects an
+/// admissible policy, or the registry exceeds the limit.
+pub async fn client_scope_capacity(
+    lookup: &dyn ClientLookup,
+    admin: &dyn ClientAdmin,
+    now: Timestamp,
+) {
+    fn client(id: &str, scopes: &str) -> Client {
+        Client::new(
+            ClientId::parse(id).expect("client identifier"),
+            RegisteredRedirects::new(ClientType::Web, &["https://example.test/cb"])
+                .expect("redirect"),
+            Scope::parse(scopes).expect("registered scopes"),
+            Audience::parse_single(AUDIENCE).expect("audience"),
+        )
+    }
+
+    let runtime = Handle::current();
+    assert_eq!(
+        runtime.runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread,
+        "concurrent client writes require a multi-thread runtime"
+    );
+    let tokens: Vec<_> = (0..MAX_DISCOVERY_TOKENS - 1)
+        .map(|index| format!("scope:{index}"))
+        .collect();
+    for (index, chunk) in tokens.chunks(32).enumerate() {
+        let policy = client(&format!("base-{index}"), &chunk.join(" "));
+        assert_eq!(admin.register(policy, now).await, Ok(Creation::Created));
+    }
+
+    let barrier = Barrier::new(2);
+    let (created, put) = std::thread::scope(|scope| {
+        let register = scope.spawn(|| {
+            barrier.wait();
+            runtime.block_on(admin.register(client("register", "extra:a"), now))
+        });
+        let put = scope.spawn(|| {
+            barrier.wait();
+            runtime.block_on(admin.put(client("put", "extra:b"), now))
+        });
+        (register.join().expect("register"), put.join().expect("put"))
+    });
+    let full = Unavailable::new("client_admin");
+    let (winner, loser) = match (created, put) {
+        (Ok(Creation::Created), Err(error)) if error == full => ("register", "put"),
+        (Err(error), Ok(ClientPutOutcome::Created)) if error == full => ("put", "register"),
+        other => panic!("exactly one writer must claim the last scope: {other:?}"),
+    };
+    assert_eq!(lookup.find(ClientId::parse(loser).unwrap()).await, Ok(None));
+    assert_eq!(
+        admin.register(client(winner, "extra:c"), now).await,
+        Ok(Creation::Duplicate)
+    );
+    assert_eq!(
+        admin.put(client(winner, "extra:c"), now).await,
+        Ok(ClientPutOutcome::Updated)
+    );
+    assert_eq!(
+        admin.put(client(winner, "extra:c extra:d"), now).await,
+        Err(full)
+    );
+
+    let shared = client("shared", "scope:0");
+    let shared_id = ClientId::parse("shared").unwrap();
+    assert_eq!(
+        admin.register(shared.clone(), now).await,
+        Ok(Creation::Created)
+    );
+    assert_eq!(admin.put(client("shared", "extra:d"), now).await, Err(full));
+    assert_eq!(lookup.find(shared_id.clone()).await, Ok(Some(shared)));
+    assert_eq!(admin.delete(shared_id).await, Ok(Deletion::Deleted));
+    assert_eq!(
+        admin.register(client("retry", "extra:d"), now).await,
+        Err(full)
+    );
+
+    assert_eq!(
+        admin.delete(ClientId::parse(winner).unwrap()).await,
+        Ok(Deletion::Deleted)
+    );
+    assert_eq!(
+        admin.put(client("retry", "extra:d"), now).await,
+        Ok(ClientPutOutcome::Created)
+    );
+}
 
 /// Asserts the contract of [`ClientLookup`] and [`ClientAdmin`] against
 /// `expected`.

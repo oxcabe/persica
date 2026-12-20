@@ -8,12 +8,11 @@
 //! refuses both unmigrated schemas and databases belonging to another issuer.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 use carozo::Issuer;
 use sqlx::SqlSafeStr as _;
 use sqlx::migrate::{Migration, MigrationType, Migrator};
-use sqlx::postgres::PgPool;
+use sqlx::postgres::{PgConnection, PgPool};
 
 use super::{StoreError, sanitize_sqlx_error};
 
@@ -132,141 +131,135 @@ pub struct MigrationReport {
     pub schema_version: i32,
 }
 
-/// Applies all embedded migrations idempotently and binds `instance.issuer`.
+/// Serialize the issuer check, embedded DDL, and binding as one change.
+/// The transaction lock also covers the first migration, before an
+/// `instance` row exists to lock.
 pub(crate) async fn run(pool: &PgPool, issuer: &Issuer) -> Result<MigrationReport, StoreError> {
-    // Refuse cross-issuer migrations before applying any DDL so a mismatched
-    // deployment cannot alter another trust domain's schema.
-    if let Some(stored_issuer) = existing_issuer(pool).await?
-        && stored_issuer != issuer.as_str()
-    {
-        return Err(StoreError::IssuerMismatch {
-            expected: issuer.as_str().to_owned(),
-            found: stored_issuer,
-        });
-    }
+    let mut tx = pool.begin().await.map_err(database_error)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('persica.migrate'), 0)")
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
 
     let embedded = migrator();
-    let before = applied_versions(pool).await?;
+    let applied = check_history(&mut tx, &embedded, issuer).await?;
     let total_migrations = embedded.migrations.len();
-    let expected_versions: HashSet<i64> = embedded.iter().map(|m| m.version).collect();
-    let newly_applied = expected_versions.difference(&before).count();
 
     embedded
-        .run(pool)
+        .run(&mut *tx)
         .await
         .map_err(|error| StoreError::Migrate {
             message: sanitize_migrate_error(&error),
         })?;
 
-    let schema_version = i32::try_from(total_migrations).unwrap_or(i32::MAX);
-    let mut tx = pool.begin().await.map_err(|error| StoreError::Migrate {
-        message: sanitize_sqlx_error(&error),
-    })?;
-
     sqlx::query(
-        "INSERT INTO instance (id, issuer, schema_version) \
-         VALUES (1, $1, $2) \
-         ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO instance (id, issuer, schema_version) VALUES (1, $1, $2) \
+         ON CONFLICT (id) DO UPDATE SET schema_version = EXCLUDED.schema_version \
+         WHERE instance.issuer = EXCLUDED.issuer AND instance.schema_version <> EXCLUDED.schema_version",
     )
     .bind(issuer.as_str())
-    .bind(schema_version)
+    .bind(EXPECTED_SCHEMA_VERSION)
     .execute(&mut *tx)
     .await
-    .map_err(|error| StoreError::Migrate {
-        message: sanitize_sqlx_error(&error),
-    })?;
+    .map_err(database_error)?;
 
-    let (stored_issuer, stored_version): (String, i32) =
-        sqlx::query_as("SELECT issuer, schema_version FROM instance WHERE id = 1 FOR UPDATE")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|error| StoreError::Migrate {
-                message: sanitize_sqlx_error(&error),
-            })?;
-
-    if stored_issuer != issuer.as_str() {
-        return Err(StoreError::IssuerMismatch {
-            expected: issuer.as_str().to_owned(),
-            found: stored_issuer,
-        });
-    }
-
-    let final_version = stored_version.max(schema_version);
-    if final_version > stored_version {
-        sqlx::query("UPDATE instance SET schema_version = $1 WHERE id = 1")
-            .bind(final_version)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| StoreError::Migrate {
-                message: sanitize_sqlx_error(&error),
-            })?;
-    }
-
-    tx.commit().await.map_err(|error| StoreError::Migrate {
-        message: sanitize_sqlx_error(&error),
-    })?;
-
+    verify_schema(&mut tx, &embedded, issuer).await?;
+    tx.commit().await.map_err(database_error)?;
     Ok(MigrationReport {
         total_migrations,
-        newly_applied,
-        issuer: stored_issuer,
-        schema_version: final_version,
+        newly_applied: total_migrations - applied,
+        issuer: issuer.as_str().to_owned(),
+        schema_version: EXPECTED_SCHEMA_VERSION,
     })
 }
 
-/// Verifies that all embedded migrations are applied and `instance.issuer`
-/// matches `issuer`.
+/// Startup only reads the migration ledger and issuer binding.
 pub(crate) async fn verify_ready(pool: &PgPool, issuer: &Issuer) -> Result<(), StoreError> {
-    let embedded = migrator();
-    let applied = applied_versions(pool).await?;
-    let pending = embedded
-        .iter()
-        .filter(|migration| !applied.contains(&migration.version))
-        .count();
+    let mut connection = pool.acquire().await.map_err(database_error)?;
+    verify_schema(&mut connection, &migrator(), issuer).await
+}
+
+async fn verify_schema(
+    connection: &mut PgConnection,
+    embedded: &Migrator,
+    issuer: &Issuer,
+) -> Result<(), StoreError> {
+    let applied = check_history(connection, embedded, issuer).await?;
+    let pending = embedded.migrations.len() - applied;
     if pending > 0 {
         return Err(StoreError::PendingMigrations { pending });
     }
-
-    let row: Option<(String,)> = sqlx::query_as("SELECT issuer FROM instance WHERE id = 1")
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| StoreError::Database {
-            message: sanitize_sqlx_error(&error),
-        })?;
-
-    let Some((stored_issuer,)) = row else {
-        return Err(StoreError::PendingMigrations { pending: 1 });
-    };
-
-    if stored_issuer != issuer.as_str() {
-        return Err(StoreError::IssuerMismatch {
-            expected: issuer.as_str().to_owned(),
-            found: stored_issuer,
-        });
-    }
-
     Ok(())
 }
 
-/// Returns the bound issuer from `instance` when the table and row already
-/// exist, or `None` for an empty or uninitialized database.
-async fn existing_issuer(pool: &PgPool) -> Result<Option<String>, StoreError> {
-    let exists: bool = sqlx::query_scalar("SELECT to_regclass('instance') IS NOT NULL")
-        .fetch_one(pool)
-        .await
-        .map_err(|error| StoreError::Database {
-            message: sanitize_sqlx_error(&error),
-        })?;
-    if !exists {
-        return Ok(None);
+/// Only a contiguous, successful prefix with matching checksums can be
+/// upgraded. Never infer ownership for a populated database that lost its
+/// issuer binding during a partial restore.
+async fn check_history(
+    connection: &mut PgConnection,
+    embedded: &Migrator,
+    issuer: &Issuer,
+) -> Result<usize, StoreError> {
+    let (has_ledger, has_instance): (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('_sqlx_migrations') IS NOT NULL, \
+                to_regclass('instance') IS NOT NULL",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(database_error)?;
+    if !has_ledger && !has_instance {
+        return Ok(0);
     }
-    let row: Option<(String,)> = sqlx::query_as("SELECT issuer FROM instance WHERE id = 1")
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| StoreError::Database {
-            message: sanitize_sqlx_error(&error),
-        })?;
-    Ok(row.map(|(issuer,)| issuer))
+    if !has_ledger || !has_instance {
+        return Err(inconsistent_history());
+    }
+    let binding: Option<(String, i32)> =
+        sqlx::query_as("SELECT issuer, schema_version FROM instance WHERE id = 1")
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(database_error)?;
+    let (found, schema_version) = binding.ok_or_else(inconsistent_history)?;
+    if found != issuer.as_str() {
+        return Err(StoreError::IssuerMismatch {
+            expected: issuer.as_str().to_owned(),
+            found,
+        });
+    }
+
+    // One extra row distinguishes a future schema from an exact match.
+    let rows: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version LIMIT $1",
+    )
+    .bind(i64::from(EXPECTED_SCHEMA_VERSION) + 1)
+    .fetch_all(connection)
+    .await
+    .map_err(database_error)?;
+    if rows.len() > embedded.migrations.len()
+        || rows.last().map(|row| row.0) != Some(i64::from(schema_version))
+    {
+        return Err(inconsistent_history());
+    }
+    for ((version, success, checksum), expected) in rows.iter().zip(embedded.iter()) {
+        if !success
+            || *version != expected.version
+            || checksum.as_slice() != expected.checksum.as_ref()
+        {
+            return Err(inconsistent_history());
+        }
+    }
+    Ok(rows.len())
+}
+
+fn inconsistent_history() -> StoreError {
+    StoreError::Database {
+        message: "inconsistent migration history or instance binding. Verify the database backup and binary version".to_owned(),
+    }
+}
+
+fn database_error(error: sqlx::Error) -> StoreError {
+    StoreError::Database {
+        message: sanitize_sqlx_error(&error),
+    }
 }
 
 /// Sanitizes a `sqlx::migrate::MigrateError` without echoing connection URIs.
@@ -281,29 +274,4 @@ fn sanitize_migrate_error(error: &sqlx::migrate::MigrateError) -> String {
         }
         other => other.to_string(),
     }
-}
-
-/// Returns the set of successfully applied `_sqlx_migrations` versions, or an
-/// empty set when `_sqlx_migrations` does not yet exist.
-async fn applied_versions(pool: &PgPool) -> Result<HashSet<i64>, StoreError> {
-    let exists: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
-        .fetch_one(pool)
-        .await
-        .map_err(|error| StoreError::Database {
-            message: sanitize_sqlx_error(&error),
-        })?;
-
-    if !exists {
-        return Ok(HashSet::new());
-    }
-
-    let versions: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = TRUE")
-            .fetch_all(pool)
-            .await
-            .map_err(|error| StoreError::Database {
-                message: sanitize_sqlx_error(&error),
-            })?;
-
-    Ok(versions.into_iter().collect())
 }

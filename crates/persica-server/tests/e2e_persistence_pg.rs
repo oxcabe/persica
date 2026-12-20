@@ -181,6 +181,101 @@ fn admin_get(url: &str, cert: &Path) -> Response {
     wire::send(url, Some(cert), &req).expect("admin GET succeeds")
 }
 
+/// Concurrent migrations bind the database exactly once. Both startup and
+/// migration must refuse an inconsistent restore without attempting repairs.
+#[test]
+#[ignore = "requires PERSICA_TEST_DATABASE_URL"]
+fn postgres_checks_the_issuer_and_migration_history_together() {
+    use persica_server::config::Config;
+    use persica_server::postgres::{EXPECTED_SCHEMA_VERSION, PostgresStore, StoreError};
+
+    let db = DatabaseResetGuard::acquire();
+    let config_text =
+        render_postgres_example_config(8080, 8443).replace("PERSICA_DATABASE_URL", DATABASE_ENV);
+    let config = Config::parse(Path::new("postgres.toml"), &config_text).unwrap();
+    let store = config.store().unwrap();
+    let issuer = config.issuer();
+    with_pg_pool(db.url(), |pool| async move {
+        // A failure in a later migration must roll back earlier DDL and
+        // the ledger so a retry starts from an unbound database.
+        sqlx::query("CREATE TABLE principal_totp (placeholder int)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            PostgresStore::migrate(store, issuer).await,
+            Err(StoreError::Migrate { .. })
+        ));
+        let rolled_back: bool = sqlx::query_scalar(
+            "SELECT to_regclass('instance') IS NULL AND to_regclass('_sqlx_migrations') IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(rolled_back);
+        sqlx::query("DROP TABLE principal_totp")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (one, two) = tokio::join!(
+            PostgresStore::migrate(store, issuer),
+            PostgresStore::migrate(store, issuer)
+        );
+        let mut counts = [one.unwrap().newly_applied, two.unwrap().newly_applied];
+        counts.sort();
+        assert_eq!(counts, [0, EXPECTED_SCHEMA_VERSION as usize]);
+
+        // Each fixture alters the isolated test database and then restores
+        // the exact ledger or binding before the next case.
+        sqlx::query("CREATE TABLE saved_migrations AS TABLE _sqlx_migrations")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE saved_instance AS TABLE instance")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for change in [
+            "UPDATE instance SET schema_version = schema_version + 1",
+            "UPDATE instance SET schema_version = schema_version - 1",
+            "UPDATE _sqlx_migrations SET success = false WHERE version = 3",
+            "UPDATE _sqlx_migrations SET checksum = 'changed' WHERE version = 1",
+            "DELETE FROM _sqlx_migrations WHERE version = 5",
+            "UPDATE _sqlx_migrations SET version = 999 WHERE version = 12",
+            "DELETE FROM instance",
+        ] {
+            sqlx::query(change).execute(&pool).await.unwrap();
+            let connect = PostgresStore::connect(store, issuer).await;
+            assert!(
+                matches!(connect, Err(StoreError::Database { .. })),
+                "connect accepted {change}"
+            );
+            let migrate = PostgresStore::migrate(store, issuer).await;
+            assert!(
+                matches!(migrate, Err(StoreError::Database { .. })),
+                "migrate accepted {change}"
+            );
+
+            sqlx::raw_sql(
+                "DELETE FROM instance;
+                 INSERT INTO instance TABLE saved_instance;
+                 DELETE FROM _sqlx_migrations;
+                 INSERT INTO _sqlx_migrations TABLE saved_migrations;",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        PostgresStore::connect(store, issuer)
+            .await
+            .unwrap()
+            .close()
+            .await;
+    });
+}
+
 #[test]
 #[ignore = "requires PERSICA_TEST_DATABASE_URL"]
 fn postgres_startup_refusals_and_idempotent_migrate() {
@@ -332,6 +427,146 @@ fn postgres_startup_refusals_and_idempotent_migrate() {
         !url_file_out.contains("secret-redaction-check"),
         "url_file refusal must never disclose credentials:\n{url_file_out}"
     );
+}
+
+#[test]
+#[ignore = "requires PERSICA_TEST_DATABASE_URL"]
+fn postgres_client_capacity_preserves_discovery_at_restart() {
+    use carozo::{
+        Audience, Client, ClientAdmin, ClientId, ClientLookup, ClientPutOutcome, ClientType,
+        Creation, MAX_DISCOVERY_TOKENS, RegisteredRedirects, Scope, Timestamp, Unavailable,
+    };
+    use persica_server::{
+        config::Config, discovery::MAX_DISCOVERY_CLIENTS, postgres::PostgresStore,
+    };
+
+    fn client(id: &str, scope: &str) -> Client {
+        Client::new(
+            ClientId::parse(id).unwrap(),
+            RegisteredRedirects::new(ClientType::Native, &[SAMPLE_REDIRECT]).unwrap(),
+            Scope::parse(scope).unwrap(),
+            Audience::parse_single("https://api.example.test").unwrap(),
+        )
+    }
+
+    let db = DatabaseResetGuard::acquire();
+    let dir = TempDir::new("e2e-pg-client-capacity");
+    let ports = probe_ports(2);
+    let config_text = render_postgres_example_config(ports[0], ports[1])
+        .replace("PERSICA_DATABASE_URL", DATABASE_ENV);
+    let config_path = dir.write("postgres.toml", &config_text, 0o600);
+    let config = Config::parse(&config_path, &config_text).unwrap();
+    let store_cfg = config.store().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        PostgresStore::migrate(store_cfg, config.issuer()).await.unwrap();
+        let store = PostgresStore::connect(store_cfg, config.issuer()).await.unwrap();
+        let now = Timestamp::from_millis(1_700_000_000_000);
+        persica_testkit::conformance::client_scope_capacity(&store, &store, now).await;
+
+        // The first policy fits alone. The extra scope in the second policy
+        // must roll back both additions.
+        let seed = [client("seed-one", "scope:0"), client("seed-two", "overflow")];
+        let error = store.seed_clients(&seed, now).await.expect_err("scope overflow");
+        assert!(error.to_string().contains("distinct scope tokens"));
+        for policy in seed {
+            assert_eq!(store.find(policy.registered_id().unwrap().clone()).await, Ok(None));
+        }
+
+        // Existing runtime policies override both configured policies. Their
+        // configured scopes would otherwise exceed the discovery limit.
+        store.seed_clients(&[
+            client("sample-app", "scope:0"),
+            client("sample-confidential", "scope:0"),
+        ], now).await.unwrap();
+
+        let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO client (client_id, client_type, redirect_uris, scopes, audience, created_at)
+             SELECT 'bulk-' || i, client_type, redirect_uris, scopes, audience, created_at
+             FROM client CROSS JOIN generate_series(1, $1 - (SELECT count(*) FROM client)) AS i
+             WHERE client_id = 'sample-app'",
+        )
+        .bind(MAX_DISCOVERY_CLIENTS as i64 - 1)
+        .execute(&pool)
+        .await
+        .expect("fill all but one registration slot");
+        let (first, second) = tokio::join!(
+            store.register(client("race-a", "scope:0"), now),
+            store.put(client("race-b", "scope:0"), now)
+        );
+        let full = Unavailable::new("client_admin");
+        assert!(
+            (first == Ok(Creation::Created) && second == Err(full)) ||
+            (first == Err(full) && second == Ok(ClientPutOutcome::Created))
+        );
+        assert_eq!(
+            store.put(client("sample-app", "scope:1"), now).await,
+            Ok(ClientPutOutcome::Updated)
+        );
+        assert_eq!(
+            store.register(client("sample-app", "overflow"), now).await,
+            Ok(Creation::Duplicate)
+        );
+        let error = store.seed_clients(&[client("overflow", "scope:0")], now)
+            .await.expect_err("client overflow");
+        assert!(error.to_string().contains(&MAX_DISCOVERY_CLIENTS.to_string()));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM client")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, MAX_DISCOVERY_CLIENTS as i64);
+        pool.close().await;
+        store.close().await;
+    });
+
+    let server = TestServer::builder()
+        .binary(persica_binary())
+        .config(&config_path)
+        .env(DATABASE_ENV, db.url())
+        .spawn();
+    let cert = fixture_certificate();
+    let client_url = format!("https://127.0.0.1:{}/admin/v1/clients/sample-app", ports[1]);
+    let request = Request::new(Method::PUT)
+        .with_header(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {ADMIN_TOKEN}")).unwrap(),
+        )
+        .with_header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .with_body(
+            serde_json::json!({
+                "client_type": "native",
+                "redirect_uris": [SAMPLE_REDIRECT],
+                "scopes": ["overflow"],
+                "audience": ["https://api.example.test"]
+            })
+            .to_string()
+            .into_bytes(),
+        );
+    let refused = wire::send(&client_url, Some(&cert), &request).unwrap();
+    assert_eq!(refused.status(), 503);
+    let stored: Value = serde_json::from_slice(admin_get(&client_url, &cert).body()).unwrap();
+    assert_eq!(stored["scopes"], serde_json::json!(["scope:1"]));
+
+    let response = wire::get(
+        &format!(
+            "https://127.0.0.1:{}/.well-known/openid-configuration",
+            ports[0]
+        ),
+        Some(&cert),
+    )
+    .expect("discovery at both limits");
+    assert_eq!(response.status(), 200);
+    let metadata: Value = serde_json::from_slice(response.body()).unwrap();
+    assert_eq!(
+        metadata["scopes_supported"].as_array().unwrap().len(),
+        MAX_DISCOVERY_TOKENS
+    );
+    let _ = server.shutdown_graceful(Duration::from_secs(5));
 }
 
 #[test]

@@ -436,7 +436,7 @@ curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
 
 The `/healthz` route always returns HTTP `200` with `content-type: application/json` and `{"status":"ok"}` while the process accepts connections. It never checks storage or signing so that orchestrators do not restart healthy processes during downstream outages.
 
-The `/readyz` route caches its startup signing probe verdict (avoiding per-request signing work) and, when `[store]` is configured, probes PostgreSQL live with a 2-second timeout:
+The `/readyz` route caches the startup signing verdict. With `[store]`, a PostgreSQL probe checks that the current transaction permits writes and that the server is outside recovery. Concurrent probes share the result for 500 ms. The query times out after 2 seconds.
 
 | Store mode | HTTP status | Response JSON body |
 | --- | --- | --- |
@@ -460,6 +460,7 @@ Every network-reachable surface and in-memory adapter enforces explicit concurre
 | Request body read deadline (`POST`) | 15 seconds | Returns `408` with no body and closes the connection. |
 | HTTP/2 connection parameters | 100 concurrent streams, 32 KiB max header list, 16 KiB max frame size | Fixed per-connection HTTP/2 limits (32 KiB header list accommodates `ML-DSA-87` DPoP headers) with 30-second keep-alive probe interval and 10-second keep-alive timeout. |
 | Argon2id credential pool | 4 permits, 100 ms permit wait | Runs on a blocking pool; returns `429` with `Retry-After: 1` when wait expires. Bounds peak Argon2 memory to 76.56 MiB at the 19.14 MiB floor (256 MiB at the 64 MiB ceiling) and 0 bytes while idle. |
+| Client registrations | 4,096 in memory or 12,800 in PostgreSQL, with at most 1,024 distinct scopes across all clients | The server rejects a registration or replacement that exceeds a limit with HTTP `503` and preserves the previous policies. Startup rejects an oversized registry. |
 | `MemoryAttemptLimiter` | 4,096 principal names | Sweeps expired windows periodically and under pressure; when full, evicts oldest non-exhausted window first (falling back to oldest window) so unknown-name floods never lock out valid principals. |
 | `MemorySessions` | 16,384 parked requests, 16,384 sessions | Sweep-then-refuse policy using explicit `now`; sweeps expired entries when full and returns `Unavailable` if live entries fill every slot, never evicting active flows or live sessions. |
 | `MemoryChallengeStore` and `MemoryParStore` | 16,384 pending ceremony challenges, 16,384 pushed authorization requests | Independent bounded stores with sweep-then-refuse via explicit `now`; never evict live ceremony challenges or live PAR handles. |

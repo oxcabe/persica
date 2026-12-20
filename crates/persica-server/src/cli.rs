@@ -116,11 +116,17 @@ impl Invocation {
                     "  hash-password    read a password from stdin and emit an Argon2id PHC verifier"
                 );
                 println!(
-                    "  reconcile        reconcile declarative clients and principals via /admin/v1/*"
+                    "  reconcile        apply desired issuers, clients, and principals via /admin/v1/*"
                 );
                 println!("Options:");
                 println!(
                     "  --config <path>  read the configuration file at <path> (serve, migrate)"
+                );
+                println!(
+                    "  --prune          delete unlisted entries in declared collections after all updates succeed (reconcile)"
+                );
+                println!(
+                    "                   omitted collections stay unchanged, empty lists clear a collection"
                 );
                 println!("  --help           write this message and exit");
                 println!("  --version        write the version and exit");

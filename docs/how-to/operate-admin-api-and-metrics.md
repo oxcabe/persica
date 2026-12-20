@@ -68,7 +68,7 @@ curl -fsS --http2 --cacert <ca-cert> -X DELETE \
 
 ## Query the Security Audit Trail
 
-Every protocol decision and administrative mutation persists to the append-only audit log alongside standard output JSON logging. Query bounded pages (`limit` 1 to 200) through `GET /admin/v1/audit`:
+Query the append-only audit log in pages of 1 to 200 records. For each page, reuse the same filters and pass the returned cursor as `after_seq`. Sequence numbers can have gaps. An empty page ends the current scan. Monitor [audit sink failures](../reference/failure-analysis.md#detection-signals) separately.
 
 ```sh
 curl -fsS --http2 --cacert <ca-cert> \

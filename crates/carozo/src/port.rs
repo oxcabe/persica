@@ -241,7 +241,9 @@ pub trait ClientMetadataResolver: Send + Sync {
 ///
 /// Separated from [`ClientLookup`] so protocol flows never hold administrative
 /// mutation or enumeration authority. Every write is atomic and every list
-/// call is strictly bounded.
+/// call is strictly bounded. If a write would exceed the registry client limit
+/// or [`crate::MAX_DISCOVERY_TOKENS`] distinct scope tokens across all clients,
+/// it returns [`Unavailable`] without changing any registration.
 pub trait ClientAdmin: Send + Sync {
     /// Atomically registers a new client at `now` if its identifier is not
     /// already taken.
@@ -265,9 +267,9 @@ pub trait ClientAdmin: Send + Sync {
     /// # Security invariant
     ///
     /// Replaces only the single client matching `client.id()` and never alters
-    /// any other client registration. Updating an existing entry succeeds even
-    /// when a bounded store is at capacity. Explicit `now` keeps durable
-    /// metadata free of ambient host clocks.
+    /// any other client registration. Replacing a client at the client count
+    /// limit succeeds if the resulting scope union fits. Explicit `now` keeps
+    /// durable metadata free of ambient host clocks.
     fn put(&self, client: Client, now: Timestamp) -> PortFuture<'_, ClientPutOutcome>;
 
     /// Atomically replaces the registered public verification key set for a

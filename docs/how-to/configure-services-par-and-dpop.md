@@ -513,78 +513,14 @@ Watch the following key series:
 
 Consult [HTTP Endpoints Reference](../reference/http-endpoints.md) for complete wire contracts and status codes.
 
-## Reversing Configuration and Rolling Back Migration 0006
+## Restoring Client Configuration
 
-Choose the narrowest reversal step that restores service safely.
+If a backend service fails to authenticate after a key rotation, restore the previous public JWK Set through `PUT /admin/v1/clients/{client_id}/jwks`. Verify that the service can authenticate before removing a retiring key.
 
-### Reverting a Rotated Client JWK Set
+To restore PAR, DPoP binding, or nonce settings, follow these steps.
 
-If a backend service fails to authenticate after removing a retiring key in step 3 of rotation, then immediately restore both keys through `PUT /admin/v1/clients/{client_id}/jwks` with the previous public JWK Set JSON. The update takes effect immediately across all PostgreSQL-backed replicas without restarting `persica`.
+1. Restore the previous values of `policy.require_pushed_authorization_requests` and `dpop.require_nonce` in the TOML configuration.
+2. In memory mode, restore each affected client registration in TOML. With PostgreSQL, use the [administrative API](operate-admin-api-and-metrics.md) to update the persisted client policy. Restarting with an older configuration preserves existing database registrations.
+3. Restart the server after changing TOML. Check `GET /readyz` and exercise the affected client flow.
 
-### Disabling PAR, DPoP Binding, or Nonce Enforcement Without Schema Changes
-
-To relax policy enforcement while keeping database state intact:
-
-1. Edit your TOML configuration file to set `policy.require_pushed_authorization_requests = false`, set per-client `require_pushed_authorization_requests = false` or `dpop_bound_access_tokens = false`, or set `dpop.require_nonce = false`.
-2. Restart `persica serve --config <path>`.
-3. Probe `GET /readyz` over TLS 1.3 and verify that the server returns HTTP `200` with `{"status":"ready","checks":{"signing":"ok","store":"ok"}}`.
-
-### Optional Advanced Rollback: Reversing PostgreSQL Migration 0006
-
-Most operators relax policy flags in configuration or restore a pre-migration backup and skip this section. Use this optional advanced rollback procedure only if you must reverse migration `0006` in place before downgrading to an earlier `persica` release without service accounts, PAR, and DPoP.
-
-Rolling back migration `0006` permanently removes all `private_key_jwt` client registrations, `client_credentials` grants, pending `par_request` handles, `replay_jti` entries, and `dpop_jkt` bindings. Always restore from a pre-migration `pg_dump` backup when available, following [Backing Up and Restoring PostgreSQL State](backup-and-restore.md). To reverse migration `0006` in place, complete these steps:
-
-1. Stop every `persica` replica cleanly with `SIGINT` or `SIGTERM` so that no active transactions access migration `0006` tables or columns.
-2. Create a mode-`0600` logical backup before running any DDL statement:
-
-```sh
-pg_dump --no-owner --no-privileges --file persica-pre-rollback-0006.sql "$PERSICA_DATABASE_URL"
-chmod 600 persica-pre-rollback-0006.sql
-```
-
-3. Inspect the applied migration `0006` schema objects in `psql` (`\dt`, `\d client`, `\d "grant"`, `\d parked_request`, `\d grant_code`, and `\d grant_token`), then execute the reversal inside one explicit transaction:
-
-```sql
-BEGIN;
-
-DROP TABLE IF EXISTS replay_jti;
-DROP TABLE IF EXISTS par_request;
-
-DELETE FROM "grant" WHERE grant_kind = 'client_credentials';
-
-ALTER TABLE grant_token
-    DROP COLUMN IF EXISTS dpop_jkt;
-
-ALTER TABLE grant_code
-    DROP COLUMN IF EXISTS dpop_jkt;
-
-ALTER TABLE parked_request
-    DROP COLUMN IF EXISTS dpop_jkt;
-
-ALTER TABLE "grant"
-    DROP COLUMN IF EXISTS dpop_jkt,
-    DROP COLUMN IF EXISTS grant_kind;
-
-DELETE FROM client
- WHERE auth_method = 'private_key_jwt'
-    OR cardinality(redirect_uris) = 0;
-
-ALTER TABLE client
-    DROP CONSTRAINT IF EXISTS client_redirects_for_auth_code_check,
-    DROP CONSTRAINT IF EXISTS client_auth_method_material_check,
-    DROP COLUMN IF EXISTS dpop_bound_access_tokens,
-    DROP COLUMN IF EXISTS require_par,
-    DROP COLUMN IF EXISTS grant_types,
-    DROP COLUMN IF EXISTS public_jwks,
-    DROP COLUMN IF EXISTS auth_method,
-    ADD CONSTRAINT client_redirect_uris_check CHECK (cardinality(redirect_uris) >= 1);
-
-DELETE FROM _sqlx_migrations WHERE version = 6;
-UPDATE instance SET schema_version = 5 WHERE id = 1;
-
-COMMIT;
-```
-
-4. Restore your prior configuration file (removing `[dpop]`, `policy.par_request_lifetime_seconds`, `policy.require_pushed_authorization_requests`, `clients[].jwks_file`, `clients[].grant_types`, `clients[].require_pushed_authorization_requests`, and `clients[].dpop_bound_access_tokens`) and start the earlier `persica` binary.
-5. Probe `/readyz` over TLS 1.3 and confirm that the server returns HTTP `200` with `{"status":"ready","checks":{"signing":"ok","store":"ok"}}`.
+For a database rollback, [restore a complete backup](backup-and-restore.md) with a compatible binary. Removing an intermediate migration breaks the migration history and can discard grants and client registrations.
