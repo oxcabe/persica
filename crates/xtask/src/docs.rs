@@ -4,8 +4,8 @@
 //! This module parses CommonMark structure once per file using bounded linear
 //! scanners with zero regular-expression dependencies and enforces five rule
 //! sets:
-//! 1. Internal relative Markdown links (with lexical normalization and symlink
-//!    escape detection), GFM heading anchors, and ADR audience isolation.
+//! 1. Relative links, GitHub links into this repository on `main`, GFM
+//!    heading anchors, and ADR audience isolation.
 //! 2. Architecture Decision Record sequential numbering, index bijection,
 //!    `Supersedes` integrity, and four-section template conformance across all
 //!    records.
@@ -164,7 +164,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     let (living_count, adr_count, diagnostics) = verify_repository(root)?;
     if diagnostics.is_empty() {
         println!(
-            "check-docs: ok: verified {living_count} living markdown files and {adr_count} architecture decision records"
+            "check-docs: ok: verified {living_count} Markdown files, including {adr_count} architecture decision records"
         );
         return Ok(());
     }
@@ -282,8 +282,8 @@ fn discover_files(root: &Path) -> Result<DiscoveredFiles, String> {
         }
     }
 
-    // Subtrees docs/ and examples/.
-    for subtree in ["docs", "examples"] {
+    // Include the pages readers enter through a crate or a deployment.
+    for subtree in ["crates", "deploy", "docs", "examples"] {
         let base = root.join(subtree);
         let mut found = Vec::new();
         walk_files(&base, root, &mut found)?;
@@ -895,6 +895,18 @@ fn is_adr_link_allowed(relpath: &str) -> bool {
         || relpath.starts_with("docs/adr/")
 }
 
+/// Resolve package README links to `main` against the current checkout.
+/// Leave other revisions and external sites out of the offline check.
+fn local_target(target: &str) -> Option<&str> {
+    if !has_url_scheme(target) {
+        return Some(target);
+    }
+    let path = target.strip_prefix(env!("CARGO_PKG_REPOSITORY"))?;
+    path.strip_prefix("/blob/main")
+        .or_else(|| path.strip_prefix("/tree/main"))
+        .filter(|path| path.starts_with('/'))
+}
+
 fn check_links(
     root: &Path,
     living_docs: &[ParsedDocument],
@@ -911,8 +923,10 @@ fn check_links(
                 continue;
             }
             for link in iter_inline_links(&pline.raw) {
-                let target = link.target.trim();
-                if target.is_empty() || has_url_scheme(target) {
+                let Some(target) = local_target(link.target.trim()) else {
+                    continue;
+                };
+                if target.is_empty() {
                     continue;
                 }
                 let (raw_path, has_hash, raw_fragment) = match target.split_once('#') {
@@ -1560,6 +1574,20 @@ fn find_contractions(prose: &str) -> Vec<String> {
     found
 }
 
+/// Only the initial README title can consist of the product or crate name.
+fn is_name_title(doc: &ParsedDocument, heading: &Heading) -> bool {
+    if heading.level != 1 || doc.headings.first().is_none_or(|h| h.line != heading.line) {
+        return false;
+    }
+    if doc.relpath == "README.md" {
+        return heading.raw_text == "Persica";
+    }
+    doc.relpath
+        .strip_prefix("crates/")
+        .and_then(|path| path.strip_suffix("/README.md"))
+        .is_some_and(|name| !name.contains('/') && name == heading.raw_text)
+}
+
 fn check_prose(living_docs: &[ParsedDocument]) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     for doc in living_docs {
@@ -1583,7 +1611,10 @@ fn check_prose(living_docs: &[ParsedDocument]) -> Vec<Diagnostic> {
                             ),
                         });
                     }
-                    if !pline.ignored && heading_word_count(&heading.raw_text) < 2 {
+                    if !pline.ignored
+                        && heading_word_count(&heading.raw_text) < 2
+                        && !is_name_title(doc, heading)
+                    {
                         diags.push(Diagnostic {
                             relpath: doc.relpath.clone(),
                             line: pline.line,
@@ -1886,6 +1917,55 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         panic!("expected '{needle}' in {relpath}; got:\n{found}");
+    }
+
+    #[test]
+    fn package_and_deployment_readmes_have_checked_links() {
+        let work = TempWorkDir::new("docs-entry-points").expect("temp dir");
+        let root = work.path();
+        let repo = env!("CARGO_PKG_REPOSITORY");
+        write_fixture(root, "README.md", "# Persica\n\nText.\n\n## First Steps\n");
+        write_fixture(
+            root,
+            "crates/sample/README.md",
+            &format!(
+                "# sample\n\n[Project]({repo}/blob/main/README.md#first-steps)\n\
+                 [Source]({repo}/tree/main/crates/sample)\n\
+                 [Release]({repo}/blob/v1/old.md)\n\
+                 [Removed section]({repo}/blob/main/README.md#removed)\n\
+                 [Missing directory]({repo}/tree/main/crates/missing)\n"
+            ),
+        );
+        write_fixture(
+            root,
+            "deploy/compose/README.md",
+            "# Compose Guide\n\n[Missing page](missing.md)\n",
+        );
+        let (count, _, diags) = verify_repository(root).expect("verify");
+        assert_eq!(count, 3);
+        assert_has(
+            &diags,
+            "crates/sample/README.md",
+            "broken heading anchor '#removed'",
+        );
+        assert_has(&diags, "crates/sample/README.md", "crates/missing");
+        assert_has(&diags, "deploy/compose/README.md", "missing.md");
+        assert_eq!(diags.len(), 3, "{diags:#?}");
+    }
+
+    #[test]
+    fn single_word_titles_are_limited_to_product_and_crate_names() {
+        let docs = [
+            scan_markdown("README.md", "# Persica\n\nText.\n\n## Persica\n"),
+            scan_markdown("crates/sample/README.md", "# sample\n"),
+            scan_markdown("crates/second/README.md", "# sample\n"),
+            scan_markdown("docs/README.md", "# Persica\n"),
+        ];
+        let diags = check_prose(&docs);
+        assert_eq!(diags.len(), 3, "{diags:#?}");
+        assert_eq!(diags[0].line, 5);
+        assert_has(&diags, "crates/second/README.md", "single-word heading");
+        assert_has(&diags, "docs/README.md", "single-word heading");
     }
 
     #[test]
