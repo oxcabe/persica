@@ -13,27 +13,38 @@ Choose the credential that the workload can present. Each route requests access 
 
 Use an isolated evaluation deployment. Replace the example names and paths with your own. For multiple replicas or replay protection across restarts, use [PostgreSQL](deploy-with-postgresql.md). An in-memory server loses runtime registrations, grants, and replay records on restart.
 
-**On the operator host**, set `admin` to the private administrative origin, `admin_ca` to its CA certificate, and `token_file` to the owner-only file containing the raw administrative token. Save the selected registration in `workload.toml`, separate from `persica.toml`. Before replacing an existing entry, save its full desired state and referenced files.
+### On the Operator Host
 
-Apply each registration with this command. Expect the JSON summary to count one created or updated client and, for a new federation, one issuer. Check for partial writes if [reconciliation](../reference/configuration.md#declarative-reconciliation) fails.
+Prepare the [administrative token, CA certificate, and curl settings](operate-admin-api-and-metrics.md#connect-to-the-administrative-listener) in a private directory. The examples use `https://admin.persica.example.test:8443` for the private listener.
+
+Choose a registration below and save it as `workload.toml`, separate from `persica.toml`. Before replacing an existing entry, save its full desired state and referenced files. Apply the registration from this directory.
 
 ```sh
-persica reconcile --file workload.toml --admin-url "$admin" \
-  --admin-token-file "$token_file" --ca-bundle "$admin_ca"
+persica reconcile --file workload.toml \
+  --admin-url https://admin.persica.example.test:8443 \
+  --admin-token-file admin.token --ca-bundle ca-cert.pem
 ```
 
-**On the workload host**, use `jq` and curl 8.3 or later with HTTP/2 and TLS 1.3. Keep the administrative token off this host. Prepare a private directory for short-lived credentials. The examples use [curl variables](https://curl.se/docs/manpage.html#--variable) to keep token values out of command arguments.
+Expect the JSON summary to count one created or updated client and, for a new federation, one issuer. Check for [partial writes](../reference/configuration.md#declarative-reconciliation) if reconciliation fails.
+
+### On the Workload Host
+
+Use `jq` and curl 8.3 or later with HTTP/2 and TLS 1.3. Keep the administrative token off this host. Work in a new private directory for this exercise. Choose another name if the directory already exists.
 
 ```sh
 umask 077
-run=$(mktemp -d)
-issuer=https://persica.example.test
-ca=/etc/persica/ca.pem
-curl -fsS --http2 --cacert "$ca" "$issuer/.well-known/oauth-authorization-server" \
-  | jq '{issuer, token_endpoint, mtls_endpoint_aliases}'
+mkdir -m 700 ~/persica-workload && cd ~/persica-workload
 ```
 
-Confirm the exact issuer and advertised endpoints before sending a credential. Stop on any command failure. A previous token file can remain after a failed request.
+Check the public issuer and its advertised endpoints. The examples use `/etc/persica/ca.pem` for the CA certificate that the workload trusts.
+
+```sh
+curl -q -fsS --http2 --cacert /etc/persica/ca.pem \
+  https://persica.example.test/.well-known/oauth-authorization-server |
+  jq '{issuer, token_endpoint, mtls_endpoint_aliases}'
+```
+
+Confirm the exact issuer and endpoints before sending a credential. The [curl variables](https://curl.se/docs/manpage.html#--variable) read credentials from files to keep them out of command arguments. Stop on any command failure. A previous token file can remain after a failed request.
 
 ## Exchange an External JWT
 
@@ -81,7 +92,7 @@ tokens_per_minute = 30
 
 For CI, substitute the provider URL, approved algorithms, and public keys. In both rules, use the exact subject that identifies the intended project and ref. Give the issuer a distinct `id` and reference it in `federated_issuer_id`. Register a separate client for each workload.
 
-Choose a replay policy before [applying the registration](#prepare-the-operator-and-workload-environments). The example consumes each compact JWT once, even without `jti`. To require a unique `jti`, select `require_unique_jti`. The default `enforce_if_jti_present` permits reuse when the provider omits `jti`.
+Choose a replay policy before [applying the registration](#on-the-operator-host). The example consumes each compact JWT once, even without `jti`. To require a unique `jti`, select `require_unique_jti`. The default `enforce_if_jti_present` permits reuse when the provider omits `jti`.
 
 ### Choose How to Refresh Signing Keys
 
@@ -90,24 +101,26 @@ Choose a replay policy before [applying the registration](#prepare-the-operator-
 
 ### Request a Token as the Workload
 
-For an isolated Kubernetes trial, use an identity authorized to [request a token](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_token/) for this ServiceAccount. For CI, request a token from the runner for the same audience and save the compact JWT in `$run/input.jwt`.
+For an isolated Kubernetes trial, use an identity authorized to [request a token](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_create/kubectl_create_token/) for this ServiceAccount. For CI, request a token from the runner for the same audience and save the compact JWT in `input.jwt`.
 
 ```sh
-kubectl -n ledger create token reader --audience="$issuer" --duration=10m \
-  > "$run/input.jwt"
+kubectl -n ledger create token reader \
+  --audience=https://persica.example.test --duration=10m > input.jwt
 ```
 
 Check the lifetime that the provider granted. With `iat` present, both the age and `exp - iat` must fit the 600-second limit. Without `iat`, the remaining lifetime must fit. Any nonempty input `scope` claim must include `ledger:read`.
 
 ```sh
-curl -fsS --http2 --cacert "$ca" "$issuer/oauth2/token" \
+curl -q -fsS --http2 --cacert /etc/persica/ca.pem \
+  https://persica.example.test/oauth2/token \
   --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
   --data-urlencode 'client_id=ledger-reader' \
-  --variable "input@$run/input.jwt" --expand-data-urlencode 'assertion={{input:trim}}' \
+  --variable 'input@input.jwt' \
+  --expand-data-urlencode 'assertion={{input:trim}}' \
   --data-urlencode 'scope=ledger:read' \
   --data-urlencode 'resource=https://ledger.example.test' \
-  --output "$run/token.json"
-jq '{token_type, expires_in, scope}' "$run/token.json"
+  --output token.json
+jq '{token_type, expires_in, scope}' token.json
 ```
 
 Expect HTTP `200` and a bearer token valid for at most 180 seconds. Confirm that the ledger accepts it for read access. Ask for a distinct assertion for the next exchange. A projected token can remain unchanged across reads.
@@ -146,38 +159,38 @@ openssl x509 -in workload-leaf.pem -outform DER \
   | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='
 ```
 
-Restart each replica to enable the listener. Confirm that discovery advertises `mtls_endpoint_aliases.token_endpoint`, then [apply the selected registration](#prepare-the-operator-and-workload-environments). On the workload, set `mtls` to the advertised mutual TLS origin and set `cert` and `key` to the certificate chain and private key paths.
-
-```sh
-mtls=https://mtls.persica.example.test
-cert=/run/identity/chain.pem
-key=/run/identity/key.pem
-client=ledger-mtls
-```
+Restart each replica to enable the listener. Confirm that discovery advertises `mtls_endpoint_aliases.token_endpoint`, then [apply the selected registration](#on-the-operator-host). Use the advertised mutual TLS endpoints for both calls below.
 
 ### Verify Certificate Binding
 
-Request a token and [introspect it](revoke-and-introspect-tokens.md#introspect-a-token) as the same client. Keep the same leaf certificate for both calls.
+On the workload host, replace `/run/identity/chain.pem` and `/run/identity/key.pem` with your certificate chain and private key. Request a token as the registered client.
 
 ```sh
-curl -fsS --http2 --cacert "$ca" --cert "$cert" --key "$key" \
-  "$mtls/oauth2/token" --data-urlencode 'grant_type=client_credentials' \
-  --data-urlencode "client_id=$client" --data-urlencode 'scope=ledger:read' \
+curl -q -fsS --http2 --cacert /etc/persica/ca.pem \
+  --cert /run/identity/chain.pem --key /run/identity/key.pem \
+  https://mtls.persica.example.test/oauth2/token \
+  --data grant_type=client_credentials --data client_id=ledger-mtls \
+  --data-urlencode 'scope=ledger:read' \
   --data-urlencode 'resource=https://ledger.example.test' \
-  --output "$run/token.json"
-jq -ej '.access_token' "$run/token.json" > "$run/access.token"
-
-curl -fsS --http2 --cacert "$ca" --cert "$cert" --key "$key" \
-  "$mtls/oauth2/introspect" --data-urlencode "client_id=$client" \
-  --data-urlencode "token@$run/access.token" \
-  | jq '{active, aud, scope, cnf}'
+  --output token.json
 ```
 
-Expect `"active":true` and the ledger audience. Compare `cnf["x5t#S256"]` with the leaf thumbprint from the [OpenSSL command](#authenticate-with-mutual-tls). The API must check this value against the certificate presented on the API connection. After a leaf rotation, obtain a token bound to the new certificate.
+After the request succeeds, [introspect the token](revoke-and-introspect-tokens.md#introspect-a-token) with the same client and leaf certificate.
+
+```sh
+jq -erj .access_token token.json |
+  curl -q -fsS --http2 --cacert /etc/persica/ca.pem \
+    --cert /run/identity/chain.pem --key /run/identity/key.pem \
+    https://mtls.persica.example.test/oauth2/introspect \
+    --data client_id=ledger-mtls --data-urlencode token@- |
+  jq '{active, aud, scope, cnf}'
+```
+
+Expect `"active":true` and the ledger audience. Compare `cnf["x5t#S256"]` with the leaf thumbprint. Use the [OpenSSL command](#authenticate-with-mutual-tls) with your client certificate in place of `workload-leaf.pem`. The API must check this value against the certificate presented on the API connection. After a leaf rotation, obtain a token bound to the new certificate.
 
 ## Delegate a Request Through a Gateway
 
-Use this route when a gateway acts for a caller. The gateway authenticates with its own `private_key_jwt` assertion and supplies a separate subject token. Keep the private key on the gateway. [Register the public JWK Set](#prepare-the-operator-and-workload-environments) with this policy.
+Use this route when a gateway acts for a caller. The gateway authenticates with its own `private_key_jwt` assertion and supplies a separate subject token. Keep the private key on the gateway. [Register the public JWK Set](#on-the-operator-host) with this policy.
 
 ```toml
 [[clients]]
@@ -195,26 +208,27 @@ max_token_lifetime_seconds = 180
 allowed_target_audiences = ["https://ledger.example.test"]
 ```
 
-On the gateway, save a live Persica access token authorized for `ledger:read` in `$run/subject.jwt`. Its client ID must match the gateway or its audience must overlap the gateway audience. This example assumes an unbound token. Bound inputs also require the matching proof or client certificate.
+On the gateway, save a live Persica access token authorized for `ledger:read` in `subject.jwt`. Its client ID must match the gateway or its audience must overlap the gateway audience. This example assumes an unbound token. Bound inputs also require the matching proof or client certificate.
 
-[Sign a fresh client assertion](configure-services-par-and-dpop.md#sign-the-request) with `iss` and `sub` set to `ledger-gateway` and `aud` set to the Persica issuer alone. Save the compact JWT in `$run/client.jwt`. This registration does not require DPoP.
+[Sign a fresh client assertion](configure-services-par-and-dpop.md#sign-the-request) with `iss` and `sub` set to `ledger-gateway` and `aud` set to the Persica issuer alone. Save the compact JWT in `client.jwt`. This registration does not require DPoP.
 
-```sh
-subject_type=urn:ietf:params:oauth:token-type:access_token
-```
+For an external subject, add `token_exchange` to `allowed_grants` on the [trusted issuer](#register-the-issuer-and-workload). Set `allow_local_subject_tokens = false` and add `allowed_subject_issuers = ["cluster"]` with the actual issuer ID to the gateway policy. Reconcile both entries. Save a fresh external assertion for the Persica audience in `subject.jwt`.
 
-For an external subject, add `token_exchange` to `allowed_grants` on the [trusted issuer](#register-the-issuer-and-workload). Set `allow_local_subject_tokens = false` and add `allowed_subject_issuers = ["cluster"]` with the actual issuer ID to the gateway policy. Reconcile both entries. Save a fresh external assertion for the Persica audience in `$run/subject.jwt` and set `subject_type=urn:ietf:params:oauth:token-type:jwt`.
+Exchange the two credentials. For an external JWT, change `subject_token_type` in this request to `urn:ietf:params:oauth:token-type:jwt`.
 
 ```sh
-curl -fsS --http2 --cacert "$ca" "$issuer/oauth2/token" \
+curl -q -fsS --http2 --cacert /etc/persica/ca.pem \
+  https://persica.example.test/oauth2/token \
   --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
   --data-urlencode 'client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer' \
-  --variable "auth@$run/client.jwt" --expand-data-urlencode 'client_assertion={{auth:trim}}' \
-  --variable "subject@$run/subject.jwt" --expand-data-urlencode 'subject_token={{subject:trim}}' \
-  --data-urlencode "subject_token_type=$subject_type" \
+  --variable 'auth@client.jwt' \
+  --expand-data-urlencode 'client_assertion={{auth:trim}}' \
+  --variable 'subject@subject.jwt' \
+  --expand-data-urlencode 'subject_token={{subject:trim}}' \
+  --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:access_token' \
   --data-urlencode 'resource=https://ledger.example.test' \
-  --data-urlencode 'scope=ledger:read' --output "$run/exchange.json"
-jq '{issued_token_type, expires_in, scope}' "$run/exchange.json"
+  --data-urlencode 'scope=ledger:read' --output exchange.json
+jq '{issued_token_type, expires_in, scope}' exchange.json
 ```
 
 Expect `issued_token_type` to be `urn:ietf:params:oauth:token-type:access_token`. Check the validated claims at the API. The subject stays the same and `act` identifies the gateway. The token must expire within 180 seconds and no later than its input.
@@ -231,10 +245,9 @@ Check [audit records](../reference/admin-api.md#audit-records) for `jwt_bearer_i
 To stop issuance, pause conflicting reconciliation and [suspend the client](../reference/admin-api.md#client-key-and-status-updates) from the operator host. Replace the ID for other clients.
 
 ```sh
-curl -fsS --http2 --cacert "$admin_ca" --variable "token@$token_file" \
-  --expand-header 'Authorization: Bearer {{token:trim}}' \
-  --request PUT --json '{"status":"suspended"}' \
-  "$admin/admin/v1/clients/ledger-reader/status"
+curl -q --config admin.curl --request PUT \
+  --json '{"status":"suspended"}' \
+  https://admin.persica.example.test:8443/admin/v1/clients/ledger-reader/status
 ```
 
 Confirm `status` and `revoked_grants`. An API that validates tokens offline can accept them until expiry. To stop a provider, suspend affected clients and reconcile the complete issuer with `enabled = false`. Keep `status = "suspended"` in any client replacements.
@@ -243,7 +256,7 @@ Restore a known-good registration and valid credentials before setting the statu
 
 To remove the mutual TLS listener, first move or suspend dependent clients. Remove `[mtls]` and restart each replica. Check `/readyz` and confirm that discovery omits `mtls_endpoint_aliases`. See [state and reloads](../reference/state-and-reloads.md) before [rolling back a deployment](roll-back-a-deployment.md).
 
-Remove the temporary credentials and test files in `$run` when finished.
+Remove the temporary credentials and test files in the private workload directory when finished.
 
 ## Run the Local Checks
 
