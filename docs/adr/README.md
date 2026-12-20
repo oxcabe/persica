@@ -58,13 +58,13 @@ State what becomes easier, what becomes harder, and which options remain closed.
 
 The `cargo xtask docs` gate verifies sequential numbering, exact index bijection, valid `Supersedes` targets, Red Hat style rules, and strict four-section template conformance across every record in this directory. System-wide design context lives in [System Architecture](../architecture/architecture.md), [Ports and Adapters](../architecture/ports-and-adapters.md), and [Dependencies Reference](../reference/dependencies.md).
 
-The following table indexes every architecture decision record from `0001` through `0015` in numerical order:
+The following table indexes every architecture decision record in numerical order.
 
 | ID | Decision | Status | Scope |
 | --- | --- | --- | --- |
 | [0001](0001-enforce-pure-protocol-core-and-dependency-budget.md) | Enforce pure protocol core and dependency budget | Accepted | `carozo`, `carozo-crypto`, `xtask` |
 | [0002](0002-split-driven-ports-for-least-authority-and-atomic-transitions.md) | Split driven ports for least authority and atomic transitions | Accepted | `carozo`, `persica-server`, `persica-testkit` |
-| [0003](0003-persist-state-in-postgresql-with-explicit-migrations-and-loopback-guard.md) | Persist state in PostgreSQL with explicit migrations and loopback guard | Accepted | `persica-server` |
+| [0003](0003-persist-state-in-postgresql-with-explicit-migrations-and-loopback-guard.md) | Persist state in PostgreSQL with explicit migrations and loopback guard | Accepted (partially superseded by 0016) | `persica-server` |
 | [0004](0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md) | Implement pure-Rust TLS 1.3 hybrid PQC and HTTP/2 transport | Accepted | `persica-tls`, `persica-server` |
 | [0005](0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md) | Support closed TLS modes, live reload, and pure-Rust ACME | Accepted | `persica-server`, `persica-tls` |
 | [0006](0006-sign-tokens-with-ecdsa-ed25519-and-ml-dsa-using-atomic-key-rotation.md) | Sign tokens with ECDSA, Ed25519, and ML-DSA using atomic key rotation | Accepted | `carozo`, `carozo-crypto`, `persica-server` |
@@ -77,3 +77,4 @@ The following table indexes every architecture decision record from `0001` throu
 | [0013](0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md) | Provide headless admin surface, bounded Proto3 gRPC, and reconciler | Accepted | `persica-server` |
 | [0014](0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md) | Export bounded zero-SDK telemetry and run offline verification gates | Accepted | `persica-server`, `persica-testkit`, `xtask` |
 | [0015](0015-serve-static-ui-assets-conditional-passkeys-and-anti-phishing-consent.md) | Serve static UI assets, conditional passkeys, and anti-phishing consent | Accepted | `carozo`, `persica-server` |
+| [0016](0016-require-writable-postgresql-and-ordered-audit-commits.md) | Require writable PostgreSQL and ordered audit commits | Accepted | `persica-server`, `xtask` |

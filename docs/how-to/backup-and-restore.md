@@ -8,18 +8,19 @@ Before you back up or restore a database, verify that the following prerequisite
 
 - PostgreSQL client utilities (`pg_dump`, `createdb`, `dropdb`, and `psql`) are available on `PATH`.
 - You have the PostgreSQL connection URI from `PERSICA_DATABASE_URL` or your mode-`0600` `store.url_file`.
-- You have the `persica` TOML configuration file whose `server.issuer` matches the backed-up deployment.
+- You have a compatible binary, the configuration with the original `server.issuer`, and the matching external signing keys, TLS material, and any ACME storage key. The database backup does not include these files.
+- For a planned cutover, stop writes from all replicas before the final backup. Keep traffic off the restored deployment until you verify it.
 
 ## Creating a Logical Backup
 
-Create a consistent logical SQL backup without embedding role ownership or environment-specific privileges:
+Create the dump in a private directory on encrypted storage. Use a fresh path for each backup. The dump contains credentials, authentication factors, grants, and audit records. The following example uses a local PostgreSQL connection configured for the database role. Use the same connection settings as your deployment.
 
 ```sh
-pg_dump --no-owner --no-privileges --file persica-backup.sql "$PERSICA_DATABASE_URL"
-chmod 600 persica-backup.sql
+umask 077
+pg_dump --no-owner --no-privileges --file persica-backup.sql persica
 ```
 
-This backup captures `_sqlx_migrations` and all runtime tables from one consistent database snapshot. Because the dump contains hashed session identifiers, parked authorization state, and hashed authorization codes, restrict local file permissions to mode `0600`. Store off-host copies in encrypted backup storage.
+Record the binary version and backup time with the dump. Protect off-host copies and periodically test a restore. A snapshot omits later changes, including consumed codes, revocations, password changes, and factor resets. Before a disaster recovery cutover, reconcile those changes or invalidate affected state according to your incident recovery policy.
 
 ## Restoring into a Clean Database
 
@@ -29,21 +30,21 @@ Always restore into a fresh empty database so that the existing production datab
 
 ```sh
 createdb persica_restored
-psql -v ON_ERROR_STOP=1 -d persica_restored -f persica-backup.sql
+psql -X --single-transaction -v ON_ERROR_STOP=1 -d persica_restored -f persica-backup.sql
 ```
 
 2. Verify that the `instance` table inside the restored database matches `server.issuer` in your configuration file:
 
 ```sh
-psql -d persica_restored -c "SELECT id, issuer, schema_version FROM instance;"
+psql -X -d persica_restored -c "SELECT id, issuer, schema_version FROM instance;"
 ```
 
-Confirm that this query returns one row with `id = 1` and the exact `issuer` string configured in `[server]`. If `server.issuer` differs from `instance.issuer`, then `persica` refuses startup to protect the one-store-per-trust-domain invariant.
+Verify that the query returns one row with `id = 1`, the configured issuer, and the schema version for your binary. This release expects version `12`. Startup checks the complete migration history, including each checksum. If verification fails, check the backup and binary version. Do not edit `instance` or `_sqlx_migrations`.
 
 3. Point `PERSICA_DATABASE_URL` or your mode-`0600` `store.url_file` to the restored database and start `persica`:
 
 ```sh
-export PERSICA_DATABASE_URL="postgres://persica:password@127.0.0.1:5432/persica_restored"
+export PERSICA_DATABASE_URL="postgres:///persica_restored?host=/var/run/postgresql"
 cargo run -p persica-server --locked -- serve --config config/postgres.example.toml
 ```
 
@@ -61,7 +62,7 @@ curl -fsS --http2 --cacert fixtures/tls/dev-certificate.pem \
 
 3. Verify that the server returns HTTP `200` with `{"status":"ready","checks":{"signing":"ok","store":"ok"}}`.
 
-Active sessions, parked requests, lockout windows, and unredeemed authorization codes present during `pg_dump` continue working until their expiration timestamps elapse. Consumed authorization codes remain recorded in `grant_code`, which preserves single-use replay detection. To exercise this backup-and-restore path locally, run `cargo xtask verify-postgres` as documented in [Verifying Builds, Running Gates, and Rolling Back](verify-and-rollback.md).
+Only state committed before the snapshot can survive recovery. Check that the restored server recognizes a representative client and verify factor enrollment and grant continuity in an isolated environment. The `cargo xtask verify-postgres` suite exercises the [restore procedure](verify-and-rollback.md) on a disposable database.
 
 ## Reversing a Failed Restore
 
