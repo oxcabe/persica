@@ -266,11 +266,22 @@
           mbxShellHook = ''
             export PATH="${mbxPackage}/libexec/mbx:$PATH"
           '';
-        in
-        {
           default = pkgs.mkShell {
             packages = [ rustToolchain ] ++ commonTools pkgs;
             shellHook = mbxShellHook;
+          };
+        in
+        {
+          inherit default;
+
+          browser = pkgs.mkShell {
+            inputsFrom = [ default ];
+            packages = [ pkgs.nss.tools ];
+            PERSICA_FIREFOX =
+              if pkgs.stdenv.hostPlatform.isDarwin then
+                "${pkgs.firefox}/Applications/Firefox.app/Contents/MacOS/firefox"
+              else
+                "${pkgs.firefox}/bin/firefox";
           };
 
           ide = pkgs.mkShell {

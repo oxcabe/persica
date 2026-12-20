@@ -3,23 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src https://localhost:8080 https://127.0.0.1:8080; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src https://localhost:8080; form-action 'none'; base-uri 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Sample OIDC and Passkey Client</title>
 </head>
 <body>
 <main>
 <h1>Sample OIDC and Passkey Client</h1>
-<p>This sample page runs an OpenID Connect authorization code flow with PKCE <code>S256</code> and a fresh <code>nonce</code>. Serve this page from <code>http://127.0.0.1:5173</code> and read <code>README.md</code> beside this file before the first run.</p>
-
-<section aria-labelledby="instructions-heading">
-<h2 id="instructions-heading">How to Sign In and Enroll a Passkey</h2>
-<ul>
-<li>Start the flow below to open the server sign-in page at the configured issuer.</li>
-<li>On the server sign-in page, select <strong>Sign in with a passkey</strong> to complete a WebAuthn passkey login, or sign in with a password and a TOTP code.</li>
-<li>After you sign in and hold an active server session, select <strong>Enroll a passkey</strong> to open <code>/oauth2/webauthn/enroll</code> and register a WebAuthn passkey for future logins.</li>
-</ul>
-</section>
+<p>Keep the default settings and select <strong>Start the flow</strong>. Sign in to Persica as <code>demo</code> with the password <code>demo-password-for-development</code>. After you approve access, check the verified ID token claims on this page.</p>
+<p>To try a passkey, select <strong>Enroll a passkey</strong> after you sign in. Return here and start the flow again.</p>
 
 <section aria-labelledby="request-heading">
 <h2 id="request-heading">Authorization Request Settings</h2>

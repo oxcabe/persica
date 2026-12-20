@@ -474,7 +474,7 @@
       return (
         "The page could not reach " +
         issuer +
-        ". The browser refuses the development certificate until you trust it, or the server is not running. See README.md beside this file."
+        ". Check that the launcher is running and use the Firefox window that it opened."
       );
     }
     return errorText(error);
@@ -617,6 +617,8 @@
 
       const query = new URLSearchParams({
         response_type: "code",
+        // Ask for fresh authentication so the next run can use a passkey.
+        prompt: "login",
         client_id: clientId,
         redirect_uri: REDIRECT_URI,
         scope,

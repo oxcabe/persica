@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod browser;
 mod cargo_meta;
 mod cloud_scale;
 mod docs;
@@ -41,6 +42,7 @@ Usage:
   cargo xtask <command> [options]
 
 Commands:
+  browser             Open the local sign-in example in a temporary Firefox profile
   gate                Run fmt, Clippy, rustdoc, tests, offline cargo-deny, gate-deps, and docs
   gate-deps           Verify the core allowlist, purity, ports, HTTP/2 isolation, publishability, and release dependencies [--root <path>]
   docs                Verify living Markdown links, GFM anchors, ADRs, Red Hat style, and undercover hygiene [--root <path>]
@@ -92,6 +94,10 @@ async fn dispatch(command: &str, args: &[String]) -> Result<(), String> {
     }
     let root = workspace_root();
     match command {
+        "browser" => {
+            reject_extra_args("browser", args)?;
+            browser::run(&root).await
+        }
         "gate" => {
             reject_extra_args("gate", args)?;
             gate::run(&root).await
