@@ -1,67 +1,96 @@
 # Deploy Replicas on Kubernetes
 
-Rehearse a deployment of two Persica replicas against one PostgreSQL 18 primary. Use an isolated evaluation cluster and test credentials. Run migration, start the replicas, and then reconcile registrations. **Applying the entire Kustomization at once starts these workloads concurrently.**
+Run two Persica replicas against one writable PostgreSQL 18 primary. First migrate the database and grant access to the runtime role. Then check each replica before you register clients and principals. **Applying the entire Kustomization at once starts these workloads concurrently.**
+
+Use test credentials and an isolated cluster with [native sidecars](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/) and a network plugin that enforces ingress and egress policies. Leave capacity for a third server pod so that Kubernetes can replace one replica at a time during updates.
 
 ## Prepare the Images and Manifests
 
-Use a cluster with [native sidecars](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/), a network plugin that enforces ingress and egress policies, and capacity for a third pod during updates. Reserve the `persica-system` namespace for this deployment. Its labels enforce the restricted Pod Security Standard.
+Check `kubectl config get-contexts` and replace `persica-eval` in the commands with your evaluation context. Confirm that the `persica-system` namespace is available. The manifests create it with labels that enforce the restricted Pod Security Standard.
 
 From the repository root, build the [server](../../Containerfile) and the [PostgreSQL sidecar](../../deploy/kubernetes/Containerfile) for your Linux nodes.
 
 ```sh
 docker build -f Containerfile -t localhost/persica:0.1.0 .
-docker build -f deploy/kubernetes/Containerfile -t localhost/persica-pg:0.1.0 .
+docker build -f deploy/kubernetes/Containerfile \
+  -t localhost/persica-pg:0.1.0 .
 ```
 
-Load both images into each local node or publish them to a registry that the nodes can reach. For registry images, replace both names using the Kustomize `images` field and pin the digests.
+Load both images into each local node or publish them to a registry that the nodes can reach. For registry images, replace both names in the Kustomize `images` field and pin the digests.
 
-Copy the manifest tree to a private directory. Use `base` for built-in resources.
+Copy the [manifest tree](../../deploy/kubernetes/README.md) to a new private directory outside the checkout. Choose a different path if `~/persica-k8s` already exists.
 
 ```sh
-umask 077
-work=$(mktemp -d)
-cp -R deploy/kubernetes "$work/"
-manifest="$work/kubernetes/base"
+mkdir -m 700 ~/persica-k8s && cp -R deploy/kubernetes ~/persica-k8s/
+cd ~/persica-k8s/kubernetes
 ```
 
-For the managed overlay, set `manifest="$work/kubernetes/managed"`. This variant requires cert-manager, a working `ClusterIssuer`, and Prometheus Operator.
+Run the remaining `kubectl` commands from this directory. The examples use `base` for built-in resources. If you have cert-manager, a working `ClusterIssuer`, and Prometheus Operator, you can substitute `managed` for `base` in the `kustomize` and `apply -k` commands.
 
 ## Configure Connections and Trust
 
-Edit [the ConfigMaps](../../deploy/kubernetes/base/configmap.yaml) and [network policies](../../deploy/kubernetes/base/networkpolicy.yaml) in the private copy of `base`. Both variants use these files.
+Edit [base/configmap.yaml](../../deploy/kubernetes/base/configmap.yaml) and [base/networkpolicy.yaml](../../deploy/kubernetes/base/networkpolicy.yaml) in the private copy. Both variants use these files.
 
-1. Set `server.issuer` to your public HTTPS origin before migration. Route public traffic to Service `persica` on port `443`. If a proxy terminates TLS, verify the upstream certificate and negotiate HTTP/2 over TLS 1.3. Keep `persica-admin` on port `8443` private.
-2. Check the [namespace selectors](https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors). The public ingress rule admits all pods from namespaces labeled `iam.example.com/public-ingress=true`. The labels `iam.example.com/admin-client=true` and `iam.example.com/metrics-scraper=true` grant network access to the entire administrative listener. Restrict who can assign these labels and who can run pods in these namespaces.
-3. Set `connect` and `checkHost` in `stunnel.conf` to the PostgreSQL hostname. Include the port only in `connect`. Set `pg-ca.crt` to the database CA bundle. Adapt the database egress rules for migration and serving. Check DNS egress for both Jobs and the Deployment.
-4. Set `admin-ca.crt` to the CA bundle for Persica. Probes and reconciliation use it. Configure the collector endpoint, `telemetry-ca.crt`, and collector egress. To omit tracing, remove `[telemetry]`, the projected `telemetry-ca.crt` item in the Deployment, and the collector egress rule.
-5. Replace the registrations in `reconcile-state.toml` with your test clients and principals. Match verifier paths to the projected Secret items and `stage-credentials` arguments in the [reconciliation Job](../../deploy/kubernetes/base/job-reconcile.yaml).
+### Set the Public Address
 
-For `managed`, update the [Certificate](../../deploy/kubernetes/managed/certificate.yaml) and [ServiceMonitor](../../deploy/kubernetes/managed/servicemonitor.yaml). The scrape token grants administrative API access. Remove the monitor from the overlay if the scraper cannot protect this token.
+Set `server.issuer` in the embedded `persica.toml` file to the HTTPS origin that clients use. Migration binds the database to this issuer. The examples use `https://iam.example.test`. Substitute your own hostname in the configuration, certificate, and checks.
+
+Route public traffic to the `persica` Service on port `443`. If a proxy terminates TLS, verify the upstream certificate and negotiate HTTP/2 over TLS 1.3. Keep the `persica-admin` Service on port `8443` private.
+
+Review the [namespace selectors](https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors) before assigning labels. The following ingress rules admit **every pod in a matching namespace**. Restrict who can assign the labels and who can run pods in those namespaces.
+
+- `iam.example.com/public-ingress=true` grants network access to the public listener.
+- `iam.example.com/admin-client=true` and `iam.example.com/metrics-scraper=true` each grant access to the entire administrative listener, including endpoints beyond `/metrics`.
+
+### Connect to PostgreSQL
+
+Create a dedicated database named `persica` with owner `persica_migrator` and a separate login named `persica_app`. Give neither role superuser privileges. Configure PostgreSQL to authenticate each role with its own client certificate.
+
+Both database URLs point to `127.0.0.1:5432` inside the pod. Only the sidecar connects to the primary. It verifies the upstream hostname and uses mutual TLS 1.3. In `stunnel.conf`, set both upstream fields to the hostname on the database certificate. Include the port only in `connect`.
+
+```ini
+connect = postgres.database.svc.cluster.local:5432
+checkHost = postgres.database.svc.cluster.local
+```
+
+Set `pg-ca.crt` in `persica-trust-bundles` to the database certificate authority (CA) bundle. Match the database egress rules for **both** the migration Job and the Deployment to your primary. Check DNS egress for both Jobs and the Deployment.
+
+### Configure Probes and Monitoring
+
+Set `admin-ca.crt` to the CA bundle for Persica. Both the probes and the reconciliation Job use this bundle. Keep a trusted local copy as `admin-ca.crt` for checking individual replicas.
+
+For tracing, configure the collector endpoint, `telemetry-ca.crt`, and collector egress. To omit tracing, remove the `[telemetry]` table, the `telemetry-ca.crt` entry and its projection in the Deployment, and the collector egress rule.
+
+For `managed`, update the [Certificate](../../deploy/kubernetes/managed/certificate.yaml) and [ServiceMonitor](../../deploy/kubernetes/managed/servicemonitor.yaml) to match your issuer, cluster domain, and CA. **The scrape token grants administrative API access.** Remove the monitor from the overlay if the scraper cannot protect this token.
 
 ## Review and Apply the Shared Resources
 
-Render locally with `kubectl kustomize "$manifest"`. Check the images, issuer, trust bundles, and workload labels. The output must contain no Secret objects. Confirm the target context and substitute its name for `persica-eval`.
+In `base/configmap.yaml`, replace the example registrations in `reconcile-state.toml` with your test clients and principals. Match each verifier path to a projected Secret item and a `stage-credentials` argument in the [reconciliation Job](../../deploy/kubernetes/base/job-reconcile.yaml).
+
+Run `kubectl kustomize base` locally. Check the images, issuer, trust bundles, and workload labels. The output must contain no Secret objects.
+
+Apply the shared resources first. The selector excludes both Jobs and the Deployment.
 
 ```sh
-kubectl config get-contexts
-context=persica-eval
-kubectl --context "$context" apply -k "$manifest" -l '!persica.io/phase'
+kubectl --context persica-eval apply -k base -l '!persica.io/phase'
+kubectl --context persica-eval -n persica-system \
+  get configmaps,networkpolicies,services,serviceaccounts
 ```
 
-This selector excludes both Jobs and the Deployment. Check that the namespace, policies, ConfigMaps, service accounts, and Services exist before continuing.
+Check that the namespace contains the expected policies, ConfigMaps, service accounts, and Services before provisioning credentials.
 
 ## Provision Credentials
 
-Create a dedicated database named `persica` with owner `persica_migrator` and a separate runtime login `persica_app`. Give neither role superuser privileges. Provision the names and keys in the [Secret templates](../../deploy/kubernetes/base/secrets.example.yaml) through your secret manager. Never apply the placeholder file.
+Use your secret manager to create the [Secrets](https://kubernetes.io/docs/concepts/configuration/secret/) in `persica-system`. Follow the names and keys in the [Secret templates](../../deploy/kubernetes/base/secrets.example.yaml). Never apply the placeholder file. Restrict access to Secrets and permission to create pods in this namespace.
 
-- **Database connections** use separate client certificates for migration and runtime. Configure PostgreSQL to authenticate the matching role. Both database URLs target `127.0.0.1:5432`. The pod-local sidecar verifies the upstream hostname and uses mutual TLS 1.3.
-- **Server credentials** include a [signing key, DPoP nonce secret, and administrative token verifier](manage-keys-and-tls.md) shared by both replicas. Match the signing key filename to `keys.active` and the projected filename. Keep the raw token separate. Only reconciliation and the optional monitor need it.
-- **Server TLS** uses `persica-tls` in `files` mode. Supply the certificate chain and PKCS#8 private key. The certificate must cover the public hostname, `persica.persica-system.svc.cluster.local`, and `persica-admin.persica-system.svc.cluster.local`. If you change the cluster domain, update the certificate, probes, reconciliation URL, and monitor together.
+- **Database credentials.** Pair `persica-migration-url` with the certificate for `persica_migrator` and `persica-store-url` with the certificate for `persica_app`. Keep both URLs on pod loopback.
+- **Server credentials.** Share the [signing key, DPoP nonce secret, and administrative token verifier](manage-keys-and-tls.md) across replicas. Match the signing key filename to `keys.active` and the projected filename. Keep the raw token separate. Only reconciliation and the optional monitor need it.
+- **Server TLS.** The server reads a certificate chain and PKCS#8 private key from `persica-tls` in `files` mode. Cover the public hostname, `persica.persica-system.svc.cluster.local`, and `persica-admin.persica-system.svc.cluster.local`. If you change the cluster domain, update the certificate, probes, reconciliation URL, and monitor together.
 
 For `managed`, let cert-manager create `persica-tls` and wait for issuance.
 
 ```sh
-kubectl --context "$context" -n persica-system wait \
+kubectl --context persica-eval -n persica-system wait \
   --for=condition=Ready certificate/persica-tls --timeout=300s
 ```
 
@@ -70,54 +99,68 @@ kubectl --context "$context" -n persica-system wait \
 Start one [migration Job](../../deploy/kubernetes/base/job-migrate.yaml). Wait for completion and confirm that the `migrated` log entry names your issuer.
 
 ```sh
-kubectl --context "$context" apply -k "$manifest" -l persica.io/phase=migrate
-kubectl --context "$context" -n persica-system wait \
+kubectl --context persica-eval apply -k base -l persica.io/phase=migrate
+kubectl --context persica-eval -n persica-system wait \
   --for=condition=complete job/persica-migrate --timeout=300s
-kubectl --context "$context" -n persica-system logs job/persica-migrate -c persica-migrate
+kubectl --context persica-eval -n persica-system \
+  logs job/persica-migrate -c persica-migrate
 ```
 
-If migration fails, inspect the logs for `persica-migrate` and `pg-tls-sidecar`. Resolve the cause before retrying. After success, connect to the migrated database as `persica_migrator` and [grant runtime access](deploy-with-postgresql.md#grant-runtime-access) to `persica_app`.
+If migration fails, inspect the logs for `persica-migrate` and `pg-tls-sidecar`. Resolve the cause before retrying.
+
+After success, connect to the migrated database as `persica_migrator`. Run [grant-runtime.sql](../../deploy/postgres/grant-runtime.sql) with `runtime_role=persica_app` and `ON_ERROR_STOP=1` as shown in [Grant Runtime Access](deploy-with-postgresql.md#grant-runtime-access). Wait for `COMMIT` before starting the server.
 
 ## Start and Check Both Replicas
 
-Apply the [Deployment](../../deploy/kubernetes/base/deployment.yaml) only after granting access.
+Apply the [Deployment](../../deploy/kubernetes/base/deployment.yaml) and wait for the rollout.
 
 ```sh
-kubectl --context "$context" apply -k "$manifest" -l persica.io/phase=serve
-kubectl --context "$context" -n persica-system rollout status deployment/persica --timeout=300s
-kubectl --context "$context" -n persica-system get pods -l app.kubernetes.io/component=server
-kubectl --context "$context" -n persica-system get endpointslices -o yaml
+kubectl --context persica-eval apply -k base -l persica.io/phase=serve
+kubectl --context persica-eval -n persica-system \
+  rollout status deployment/persica --timeout=300s
+kubectl --context persica-eval -n persica-system \
+  get pods -l app.kubernetes.io/component=server
+kubectl --context persica-eval -n persica-system \
+  get endpointslices -o yaml
 ```
 
-Expect two ready server pods. In the [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions), check that each Service has an endpoint with `conditions.ready: true` for each pod. A terminating pod can still appear during a rollout.
+Expect two running pods, each with `2/2` containers ready. In the [EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions) for each Service, find both pods by `targetRef.name` and check for `conditions.ready: true`. A terminating pod can still appear during a rollout.
 
-Each pod runs `persica probe` against loopback with the public Service DNS name for certificate verification. Startup and liveness check `/healthz`. Readiness checks signing and database access at `/readyz`.
+If a pod runs but stays unready, check the signing key, database connection, and CA bundle. Each probe connects to loopback and verifies the certificate against the public Service DNS name. Startup and liveness check `/healthz`. Readiness also checks signing and database access at `/readyz`.
 
-To check one replica directly, set `pod` to its name and forward the public listener from a terminal with port-forward permission.
+### Compare the Published Keys
+
+Two requests through the Service can reach the same pod. To check each replica separately, forward its public port. Replace the example pod name with one from the preceding output. You need permission to forward ports.
 
 ```sh
-kubectl --context "$context" -n persica-system port-forward "pod/$pod" 18080:8080
+kubectl --context persica-eval -n persica-system \
+  port-forward pod/persica-778697fbfb-94wmx 18080:8080
 ```
 
-In a second terminal, set `ca` to the path of a trusted local copy of `admin-ca.crt`. Use `curl` with TLS 1.3 and HTTP/2 support.
+In a second terminal, open the directory that contains your trusted `admin-ca.crt`. Use `curl` with TLS 1.3 and HTTP/2 support. The `--connect-to` option sends requests to the forwarded port while preserving the issuer hostname for TLS.
 
 ```sh
-host=persica.persica-system.svc.cluster.local
-curl -fsS --noproxy '*' --http2 --cacert "$ca" --resolve "$host:18080:127.0.0.1" \
-  --write-out '\n' "https://$host:18080/readyz" "https://$host:18080/oauth2/jwks"
+curl -fsS --noproxy '*' --http2 --cacert admin-ca.crt \
+  --connect-to iam.example.test:443:127.0.0.1:18080 \
+  --write-out '\n' https://iam.example.test/readyz \
+  https://iam.example.test/oauth2/jwks
 ```
 
-Check for `"status":"ready"` and the expected signing key IDs. Stop forwarding with `Ctrl+C` and repeat for the other pod. Separately check that `/.well-known/openid-configuration` at the public origin returns the exact configured issuer.
+Expect `"status":"ready"` and the signing key IDs you provisioned. Stop forwarding with `Ctrl+C` and repeat for the other pod. Compare the public keys as well as the IDs.
+
+Finally, request `/.well-known/openid-configuration` through the public origin without port forwarding. Verify that `issuer` exactly matches `server.issuer`.
 
 ## Reconcile Registrations
 
 Run one reconciliation at a time after both replicas pass the checks. The Job calls the administrative Service without database credentials.
 
 ```sh
-kubectl --context "$context" apply -k "$manifest" -l persica.io/phase=reconcile
-kubectl --context "$context" -n persica-system wait \
+kubectl --context persica-eval apply -k base \
+  -l persica.io/phase=reconcile
+kubectl --context persica-eval -n persica-system wait \
   --for=condition=complete job/persica-reconcile --timeout=300s
-kubectl --context "$context" -n persica-system logs job/persica-reconcile -c persica-reconcile
+kubectl --context persica-eval -n persica-system \
+  logs job/persica-reconcile -c persica-reconcile
 ```
 
 Compare the JSON counts with the intended changes. Earlier writes persist if a later request fails. Review the [collection rules](../reference/configuration.md#declarative-reconciliation) before enabling pruning.
@@ -126,14 +169,17 @@ To repeat either Job, confirm that it has finished, save its logs, and delete th
 
 ## Refresh Pod Credentials
 
-The init containers copy selected Secret files into separate memory-backed volumes at mode `0400` for UID `65532`. These copies remain fixed for the life of each pod. Updating a Secret or sending `SIGHUP` leaves the copies unchanged. Kubernetes can refresh [mounted ConfigMaps](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically) separately.
+The init containers copy selected Secret files into separate memory-backed volumes at mode `0400` for UID `65532`. Updating a Secret or sending `SIGHUP` leaves those copies unchanged. Kubernetes can refresh [mounted ConfigMaps](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically) separately.
 
 1. Update the source Secrets. Before [staging a signing key](rotate-signing-keys.md), add its file to `persica-signing-keys`, the projected items, and the `stage-credentials` arguments in the Deployment. Retain the current files.
-2. Apply any changed ConfigMaps with the shared resource selector. Apply any edited Deployment with the `serve` selector. A changed pod template starts a rollout. For changes to Secrets or configuration alone, restart the Deployment explicitly. Include this restart after cert-manager renewals and before the old certificate expires.
+2. Apply changed ConfigMaps with the shared resource selector. Apply an edited Deployment with the `serve` selector. A changed pod template starts a rollout.
+3. For changes to server Secrets or configuration alone, restart the Deployment explicitly. Include this restart after cert-manager renewals and before the old certificate expires.
 
 ```sh
-kubectl --context "$context" -n persica-system rollout restart deployment/persica
-kubectl --context "$context" -n persica-system rollout status deployment/persica --timeout=300s
+kubectl --context persica-eval -n persica-system \
+  rollout restart deployment/persica
+kubectl --context persica-eval -n persica-system \
+  rollout status deployment/persica --timeout=300s
 ```
 
 Repeat the [per-replica checks](#start-and-check-both-replicas) before changing the shared signing state. After TLS rotation, verify the active certificate fingerprint through `GET /admin/v1/tls` on each replica. During a token rotation, pause reconciliation until both replicas accept the replacement token. Update the scrape credential as well if you use the monitor.
