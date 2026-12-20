@@ -1,27 +1,15 @@
 //! The credential check, bounded and off the thread that serves requests.
 //!
-//! One Argon2id verification at the parameter floor costs 11.557 ms at the
-//! fiftieth percentile and 19.14 MiB of resident memory (ADR 0008). A verifier at the parameter ceiling (`64 MiB`) can claim up to
-//! 64 MiB per verification. A check that ran inside the request task would
-//! hold a runtime worker for the whole verification and let every admitted
-//! connection start one at once, so a thousand connections could ask for
-//! 18.7 GiB at the floor or 64 GiB at the ceiling. This adapter owns both
-//! bounds. It takes one of [`MAX_CONCURRENT_VERIFICATIONS`] permits before it
-//! starts a check, and it runs the check on the blocking pool, so the worker
-//! that awaits the answer serves other requests.
+//! The server acquires a permit before it sends password verification to the
+//! blocking pool. Other requests can use the async runtime while the verifier
+//! runs. See ADR 0008 for the concurrency policy.
 //!
 //! # Security invariant
 //!
-//! At most [`MAX_CONCURRENT_VERIFICATIONS`] checks hold a verifier at one time,
-//! so the peak resident memory that a sign-in burst can claim is bounded at
-//! 76.56 MiB at the parameter floor (`4 * 19.14 MiB`) and 256 MiB at the
-//! parameter ceiling (`4 * 64 MiB`). A request that cannot obtain a permit
-//! within [`VERIFICATION_PERMIT_TIMEOUT`] receives [`Verdict::Busy`] and no
-//! comparison runs, so the wait is bounded and the answer states a delay. The
-//! permit is released by the closure that performed the check, so a panic in
-//! that closure releases the permit through the unwinding of the blocking task
-//! and never leaks it. The password moves in a [`Secret`] that erases itself,
-//! and the verdict carries no part of it.
+//! Each admitted check holds a permit until the blocking closure finishes or
+//! unwinds. Dropping the waiting request cannot free a running check's permit.
+//! A timeout returns [`Verdict::Busy`] without starting the comparison. The
+//! password moves in a [`Secret`] that erases itself on drop.
 
 use core::time::Duration;
 use std::sync::Arc;
@@ -33,20 +21,15 @@ use tokio::sync::Semaphore;
 
 /// The number of credential checks that this process runs at one time.
 ///
-/// This constant fixes the concurrency bound from the measured memory cost of
-/// one verification. Four permits reserve 76.56 MiB at the Argon2id floor
-/// (`4 * 19.14 MiB`) and up to 256 MiB at the Argon2id parameter ceiling
-/// (`4 * 64 MiB`). Raising this constant multiplies both budgets accordingly.
+/// Four checks can request up to 256 MiB of Argon2 memory at the 64 MiB
+/// parameter ceiling. The process also needs memory for the runtime, stacks,
+/// and other request state.
 pub const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
 /// How long a request waits for a verification permit before it is refused.
 ///
-/// One verification costs 11.557 ms at the fiftieth percentile, so four permits
-/// admit one check every 2.9 ms and the deadline admits a queue of roughly
-/// thirty-four requests behind the running ones. A deeper queue would hold a
-/// request for longer than a person reads a page, and the answer that a request
-/// receives instead states a delay, so the bound trades a wait that a client
-/// cannot see for an answer that it can act on.
+/// The deadline bounds the wait for admission. Once admitted, the check
+/// holds its permit for the duration of the comparison.
 pub const VERIFICATION_PERMIT_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The delay that a refused request is told to wait, rounded up to a second.
@@ -85,8 +68,7 @@ impl BlockingCredentialCheck {
     /// # Security invariant
     ///
     /// The pool holds [`MAX_CONCURRENT_VERIFICATIONS`] permits and the deadline
-    /// is [`VERIFICATION_PERMIT_TIMEOUT`], so a deployment cannot start with a
-    /// wider bound than the measured Argon2id floor (ADR 0008).
+    /// is [`VERIFICATION_PERMIT_TIMEOUT`] across all requests.
     #[must_use]
     pub fn new() -> BlockingCredentialCheck {
         BlockingCredentialCheck {
