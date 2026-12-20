@@ -78,7 +78,7 @@ pub use trusted_issuers::{MAX_TRUSTED_ISSUERS, MemoryTrustedIssuerRegistry};
 ///
 /// # Security Invariant
 ///
-/// The value names the identifier that collided and no other content, so a
+/// The value names only the identifier that collided or the limit, so a
 /// diagnostic that renders it discloses no credential and no policy. A
 /// registry that receives a duplicate identifier refuses the whole
 /// registration, so a later registration can never shadow a client or a
@@ -87,6 +87,10 @@ pub use trusted_issuers::{MAX_TRUSTED_ISSUERS, MemoryTrustedIssuerRegistry};
 pub enum RegistrationError {
     /// Two clients carried one identifier.
     DuplicateClient(ClientId),
+    /// The registry exceeds the maximum number of registered clients.
+    TooManyClients,
+    /// The registered clients require more scope tokens than discovery supports.
+    TooManyClientScopes,
     /// Two principals carried one identifier, or two principals carried one
     /// name.
     DuplicatePrincipal(PrincipalId),
@@ -97,17 +101,27 @@ pub enum RegistrationError {
 }
 
 impl fmt::Display for RegistrationError {
-    /// Writes the collision that the registry refused.
+    /// Writes the reason for the registration failure.
     ///
     /// # Security Invariant
     ///
-    /// The written text carries the identifier alone, so a log line built from
-    /// the error discloses no registry content.
+    /// The message discloses no credentials or registered policies.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RegistrationError::DuplicateClient(id) => {
                 write!(formatter, "the client identifier {id} is registered twice")
             }
+            RegistrationError::TooManyClients => {
+                write!(
+                    formatter,
+                    "the registry exceeds the limit of {MAX_CLIENTS} clients"
+                )
+            }
+            RegistrationError::TooManyClientScopes => write!(
+                formatter,
+                "the registry exceeds the limit of {} distinct scope tokens",
+                carozo::MAX_DISCOVERY_TOKENS
+            ),
             RegistrationError::DuplicatePrincipal(id) => {
                 write!(
                     formatter,

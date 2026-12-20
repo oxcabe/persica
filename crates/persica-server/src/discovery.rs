@@ -20,6 +20,16 @@ use carozo::{DiscoveryDocument, Fault, MetadataCaps, Outcome, ProtocolError, dis
 
 use crate::diagnostics;
 
+/// Maximum number of full client pages that discovery can publish.
+pub(crate) const MAX_CLIENT_PAGES: usize = 64;
+
+/// Maximum number of registered clients that fit in a discovery scan.
+///
+/// # Security invariant
+///
+/// A registry that accepts more clients can prevent discovery at startup.
+pub const MAX_DISCOVERY_CLIENTS: usize = MAX_CLIENT_PAGES * carozo::MAX_LIST_LIMIT as usize;
+
 /// The discovery document, rendered once at startup.
 ///
 /// # Security invariant
