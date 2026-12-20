@@ -476,19 +476,16 @@ fn verify_id_token_strength(
         Some(&tokens.access_token),
     )
     .map_err(|err| format!("ID token failed verification: {err}"))?;
-    let actual_acr = verified
-        .acr()
-        .ok_or_else(|| String::from("ID token omits acr claim"))?;
-    let actual_amr = verified
-        .amr()
-        .ok_or_else(|| String::from("ID token omits amr claim"))?;
-    if actual_acr != expected.acr() || actual_amr != expected.amr() {
+    let actual = verified
+        .auth_strength()
+        .ok_or_else(|| String::from("The ID token omits both acr and amr."))?;
+    if actual != expected {
         return Err(format!(
             "expected acr={} amr={:?}, got acr={} amr={:?}",
             expected.acr(),
             expected.amr().as_strs(),
-            actual_acr,
-            actual_amr.as_strs(),
+            actual.acr(),
+            actual.amr().as_strs(),
         ));
     }
     Ok(())
@@ -937,7 +934,7 @@ fn run_checks(report: &mut Report, cfg: &MfaConfig<'_>) -> Result<(), String> {
         &format!("{level1_second_attempt:?}"),
     )?;
 
-    // ES256 UV login -> acr=urn:carozo:acr:2, amr=["hwk", "user", "mfa"].
+    // Sign in with the ES256 passkey and user verification.
     let es_uv_nonce = "mfa-passkey-es256-uv";
     let es_uv_tokens = complete_passkey_login(
         &ctx,
@@ -954,7 +951,7 @@ fn run_checks(report: &mut Report, cfg: &MfaConfig<'_>) -> Result<(), String> {
         AuthStrength::passkey_user_verified(),
     );
     report.assert_ok(
-        "ES256 UV passkey login mints verified ID token with acr=urn:carozo:acr:2 and amr=[\"hwk\",\"user\",\"mfa\"]",
+        "ES256 UV passkey login mints verified ID token with acr=urn:carozo:acr:2 and amr=[\"pop\",\"user\",\"mfa\"]",
         es_uv_ver.is_ok(),
         &format!("{es_uv_ver:?}"),
     )?;
@@ -992,7 +989,7 @@ fn run_checks(report: &mut Report, cfg: &MfaConfig<'_>) -> Result<(), String> {
         .map_err(|err| format!("failed to write {}: {err}", dump_path.display()))?;
     }
 
-    // Ed25519 UV login -> acr=urn:carozo:acr:2, amr=["hwk", "user", "mfa"].
+    // Sign in with the Ed25519 passkey and user verification.
     let ed_uv_nonce = "mfa-passkey-ed25519-uv";
     let ed_uv_tokens = complete_passkey_login(
         &ctx,
@@ -1009,12 +1006,12 @@ fn run_checks(report: &mut Report, cfg: &MfaConfig<'_>) -> Result<(), String> {
         AuthStrength::passkey_user_verified(),
     );
     report.assert_ok(
-        "Ed25519 UV passkey login mints verified ID token with acr=urn:carozo:acr:2 and amr=[\"hwk\",\"user\",\"mfa\"]",
+        "Ed25519 UV passkey login mints verified ID token with acr=urn:carozo:acr:2 and amr=[\"pop\",\"user\",\"mfa\"]",
         ed_uv_ver.is_ok(),
         &format!("{ed_uv_ver:?}"),
     )?;
 
-    // Ed25519 presence-only (UP without UV) login -> acr=urn:carozo:acr:1, amr=["hwk"].
+    // Sign in with the same Ed25519 passkey and user presence only.
     let ed_up_nonce = "mfa-passkey-ed25519-up";
     let ed_up_tokens =
         complete_passkey_login(&ctx, ed_up_nonce, &ed25519_cred_id, FLAG_UP, 3, |msg| {
@@ -1027,7 +1024,7 @@ fn run_checks(report: &mut Report, cfg: &MfaConfig<'_>) -> Result<(), String> {
         AuthStrength::passkey_presence_only(),
     );
     report.assert_ok(
-        "presence-only passkey login mints verified ID token with acr=urn:carozo:acr:1 and amr=[\"hwk\"]",
+        "presence-only passkey login mints verified ID token with acr=urn:carozo:acr:1 and amr=[\"pop\",\"user\"]",
         ed_up_ver.is_ok(),
         &format!("{ed_up_ver:?}"),
     )?;

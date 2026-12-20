@@ -52,7 +52,7 @@ These foundational concepts define the single-tenant issuer boundary, interactiv
 | Parked request | `ParkedRequest`, `ParkedHandle`, `ParkedStep` | Short-lived authorization request awaiting sign-in or consent, carrying granted permissions and optional step-up assurance requirements. | A durable grant or an authenticated session. |
 | Consent | `Consent`, `GrantedPermissions` | Approved binding of principal, `ClientIdentifier`, and non-empty `GrantedPermissions` (scopes, authorization details, or both) that creates a grant. | Raw browser form input. |
 | Grant | `Grant`, `GrantId`, `CodeBinding` | Single authorization from a principal to a client, encompassing its PKCE-bound code, permissions, and rotating single-use refresh token family. | A session or an isolated token row. |
-| Scope | `Scope` | Parsed, case-folded set of RFC 6749 permissions with one canonical serialization; can be empty when paired with non-empty `AuthorizationDetails`. | A raw space-delimited string. |
+| Scope | `Scope` | Case-sensitive set of RFC 6749 permissions in byte order. The set can be empty with nonempty `AuthorizationDetails`. | A raw space-delimited string. |
 | Audience | `Audience` | Parsed, normalized non-empty set of target resource URIs carried in token `aud` claims. | An unvalidated list of strings. |
 | Redirect | `Redirect`, `RegisteredRedirects` | Validated redirect URI matched byte for byte against registered values, ignoring port only on native loopback redirects. | A prefix-matched URL string. |
 | Audit event | `AuditEvent`, `AuditTrail`, `AuditRecord` | Closed security fact carrying domain identifiers and zero attacker strings, returned in `Decision<T>` and persisted in append-only keyset-queried records. | A free-text log line or diagnostic message. |
@@ -91,8 +91,12 @@ Per [ADR 0008](../adr/0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-
 | Password only | `AuthStrength::password_only` | `urn:carozo:acr:1` | `["pwd"]` |
 | Password and RFC 6238 TOTP code | `AuthStrength::password_and_totp` | `urn:carozo:acr:2` | `["pwd", "otp", "mfa"]` |
 | Password and single-use recovery code | `AuthStrength::password_and_recovery_code` | `urn:carozo:acr:2` | `["pwd", "mfa"]` |
-| User-verified resident WebAuthn passkey | `AuthStrength::passkey_user_verified` | `urn:carozo:acr:2` | `["hwk", "user", "mfa"]` |
-| Presence-only WebAuthn passkey | `AuthStrength::passkey_presence_only` | `urn:carozo:acr:1` | `["hwk"]` |
+| User-verified resident WebAuthn passkey | `AuthStrength::passkey_user_verified` | `urn:carozo:acr:2` | `["pop", "user", "mfa"]` |
+| Presence-only WebAuthn passkey | `AuthStrength::passkey_presence_only` | `urn:carozo:acr:1` | `["pop", "user"]` |
+
+A verified passkey assertion proves possession of a key (`pop`) and reports user presence (`user`). It does not establish where the authenticator stores the key. Persica counts the signed user verification flag as an additional factor under [WebAuthn Level 2 section 6.2.3](https://www.w3.org/TR/webauthn-2/#sctn-authentication-factor-capability). These assurance levels are local to Persica.
+
+The first-party token verifiers accept both claims together or neither. When present, the pair must match one row, with each method listed once in any order. The browser sample requires both claims.
 
 ## Aggregates, Lifecycles, and Invariants
 

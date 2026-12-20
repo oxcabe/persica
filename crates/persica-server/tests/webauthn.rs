@@ -387,7 +387,7 @@ async fn es256_uv_and_ed25519_presence_only_passkeys_complete_full_oidc_flow() {
     .await;
     assert_eq!(opts1["excludeCredentials"].as_array().unwrap().len(), 0);
 
-    // 1. Full discoverable ES256 passkey sign-in with UV -> acr:2, amr:["hwk","user","mfa"].
+    // 1. Sign in with an ES256 passkey and user verification.
     let nonce_uv = "passkey-uv-nonce-1";
     let auth_url = format!(
         "/oauth2/authorize?response_type=code&client_id=sample-app\
@@ -535,13 +535,10 @@ async fn es256_uv_and_ed25519_presence_only_passkeys_complete_full_oidc_flow() {
     assert_eq!(verified.acr(), Some(Acr::Level2));
     assert_eq!(
         verified.amr().expect("amr claim present").as_strs(),
-        vec!["hwk", "user", "mfa"]
+        vec!["pop", "user", "mfa"]
     );
     assert_eq!(
-        AuthStrength::try_from_parts(
-            verified.acr().expect("acr claim present"),
-            verified.amr().expect("amr claim present"),
-        ),
+        verified.auth_strength(),
         Some(AuthStrength::passkey_user_verified())
     );
 
@@ -560,7 +557,7 @@ async fn es256_uv_and_ed25519_presence_only_passkeys_complete_full_oidc_flow() {
     assert_eq!(excluded.len(), 1);
     assert_eq!(excluded[0]["id"], es_cred_id);
 
-    // 2. Full discoverable Ed25519 presence-only (UP, no UV) sign-in -> acr:1, amr:["hwk"].
+    // 2. Sign in with an Ed25519 passkey and user presence only.
     let nonce_up = "passkey-up-nonce-2";
     let auth_url2 = format!(
         "/oauth2/authorize?response_type=code&client_id=sample-app\
@@ -666,7 +663,11 @@ async fn es256_uv_and_ed25519_presence_only_passkeys_complete_full_oidc_flow() {
     assert_eq!(verified2.acr(), Some(Acr::Level1));
     assert_eq!(
         verified2.amr().expect("amr claim present").as_strs(),
-        vec!["hwk"]
+        vec!["pop", "user"]
+    );
+    assert_eq!(
+        verified2.auth_strength(),
+        Some(AuthStrength::passkey_presence_only())
     );
 }
 

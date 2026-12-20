@@ -1023,6 +1023,7 @@ async fn grants_auth_strength(grants: &dyn Grants) {
 
     for (index, strength) in [
         AuthStrength::passkey_user_verified(),
+        AuthStrength::passkey_presence_only(),
         AuthStrength::password_and_totp(),
     ]
     .into_iter()

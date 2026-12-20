@@ -933,20 +933,23 @@ async fn an_idle_connection_closes_after_idle_timeout() {
     });
 
     let (mut sender, connection) = connect_with_task(address).await;
+    // The server can finish the stream before the client drains the response.
+    // Bracket that event with the request start and the end of the read.
+    let sent = tokio::time::Instant::now();
     assert_eq!(
         status_on(&mut sender, address, "/healthz").await,
         StatusCode::OK
     );
 
-    // Keep the sender alive without sending further requests; the server must
-    // close the idle connection once `idle_timeout` elapses.
-    let started = tokio::time::Instant::now();
+    // Keep the sender alive so only the server initiates the close.
     let _ = tokio::time::timeout(STALLED_DEADLINE + SLACK, connection)
         .await
-        .expect("idle connection closes within idle_timeout plus slack");
+        .expect("idle connection closes within idle_timeout plus slack")
+        .expect("the HTTP/2 connection task finishes without a panic");
+    let elapsed = sent.elapsed();
     assert!(
-        started.elapsed() >= STALLED_DEADLINE,
-        "connection stayed open for at least the idle timeout"
+        elapsed >= STALLED_DEADLINE,
+        "connection closed too early after {elapsed:?}"
     );
     drop(sender);
 

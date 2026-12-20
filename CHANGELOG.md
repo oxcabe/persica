@@ -6,10 +6,10 @@ All notable changes to Persica and Carozo are documented in this file. The forma
 
 ### Added
 
-- Pure sans-IO `carozo` protocol core implementing OAuth 2.1 authorization-code flow with mandatory PKCE `S256` and OpenID Connect sign-in.
+- Pure sans-IO `carozo` protocol core implementing OAuth 2.1 authorization code flow with mandatory PKCE `S256`, case-sensitive scopes, and OpenID Connect sign-in over GET or form POST.
 - Signed ID tokens, `/oauth2/userinfo`, RP-Initiated Logout, token revocation, token introspection, and single-use refresh token rotation with atomic replay revocation.
 - Pushed Authorization Requests (PAR), DPoP sender-constrained tokens (`cnf.jkt`), `private_key_jwt`, and RFC 10070 client assertion authentication.
-- WebAuthn resident passkeys with bounded linear CBOR and COSE decoding, RFC 6238 TOTP with recovery codes, and sign-in lockout protection.
+- WebAuthn resident passkeys with bounded linear CBOR and COSE decoding, RFC 6238 TOTP with recovery codes, and sign-in lockout protection. Passkey claims identify key possession and user presence without assuming hardware protection.
 - Minimal server-rendered end-user login, multi-factor authentication, consent, and logout HTML views with strict Content Security Policy headers.
 - Pure-Rust `ES256`, `ES384`, `Ed25519`, and FIPS 204 `ML-DSA` token signing in `carozo-crypto` with staged signing-key rotation in `persica`.
 - Pure-Rust TLS 1.3 `CryptoProvider` in `persica-tls` with RFC 10024 hybrid post-quantum key exchange (`X25519MLKEM768` and `SecP384r1MLKEM1024`).

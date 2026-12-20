@@ -273,6 +273,53 @@ fn id_token_witness_validates_ed25519_nonce_at_hash_and_hint_expiry() {
 }
 
 #[test]
+fn id_token_requires_a_consistent_pair_when_authentication_claims_are_present() {
+    let key = carozo_crypto::Es256SigningKey::from_scalar([0x21; 32]).unwrap();
+    let (x, y) = key.public_key().coordinates();
+    let keys =
+        PublicKeySet::single(PublicKey::es256(KeyId::parse("test-key").unwrap(), x, y).unwrap());
+    let issuer = Issuer::parse("https://issuer.example").unwrap();
+    let client = ClientIdentifier::parse_protocol("sample-app").unwrap();
+    let now = Timestamp::from_millis(1_700_000_050_000);
+    let verify = |extra: &str| {
+        let payload = format!(
+            r#"{{"iss":"https://issuer.example","sub":"demo","aud":"sample-app","iat":1700000000,"exp":1700000300{extra}}}"#,
+        );
+        let token = sign_es256_assertion(
+            &key,
+            r#"{"alg":"ES256","typ":"JWT","kid":"test-key"}"#,
+            &payload,
+        );
+        VerifiedIdToken::verify(&token, &issuer, &client, &keys, now, None, None)
+    };
+
+    let absent = verify("").expect("authentication claims are optional");
+    assert_eq!(absent.acr(), None);
+    assert_eq!(absent.amr(), None);
+    let up = verify(r#","acr":"urn:carozo:acr:1","amr":["user","pop"]"#)
+        .expect("method order does not affect the assurance level");
+    assert_eq!(
+        up.auth_strength(),
+        Some(AuthStrength::passkey_presence_only())
+    );
+    for extra in [
+        r#","acr":"urn:carozo:acr:2""#,
+        r#","amr":["pwd"]"#,
+        r#","acr":"urn:carozo:acr:2","amr":["pwd"]"#,
+        r#","acr":"urn:carozo:acr:2","amr":["pop","user"]"#,
+        r#","acr":"urn:carozo:acr:1","amr":["pop","user","mfa"]"#,
+        r#","acr":"urn:carozo:acr:2","amr":["pop","mfa"]"#,
+        r#","acr":"urn:carozo:acr:1","amr":["pop","user","pop"]"#,
+    ] {
+        assert_eq!(
+            verify(extra),
+            Err(TokenVerificationError::MalformedClaims),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
 fn legacy_eddsa_alg_verifies_while_issuance_uses_ed25519() {
     let ed_key = carozo_crypto::Ed25519SigningKey::from_seed([99u8; 32]);
     let kid = KeyId::parse("ed-legacy").unwrap();

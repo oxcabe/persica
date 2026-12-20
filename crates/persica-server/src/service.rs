@@ -1178,6 +1178,12 @@ impl Routes {
                 .await
             }
             Resolution::Found(Route::Authorize) if method == Method::POST => {
+                if uri.query().is_some_and(|query| !query.is_empty()) {
+                    return authorize::refusal_response(
+                        ProtocolError::new(ErrorCode::InvalidRequest),
+                        None,
+                    );
+                }
                 self.authorization(headers, body, close, now).await
             }
             Resolution::Found(Route::Authorize) => {

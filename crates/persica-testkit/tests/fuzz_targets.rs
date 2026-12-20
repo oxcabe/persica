@@ -104,7 +104,9 @@ proptest! {
             prop_assert_eq!(scope, reparsed);
             prop_assert!(!canonical.contains('"'));
             prop_assert!(!canonical.contains('\\'));
-            prop_assert!(canonical.bytes().all(|b| (0x20..=0x7e).contains(&b) && !b.is_ascii_uppercase()));
+            prop_assert!(canonical.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+            let expected: std::collections::BTreeSet<_> = input.split(' ').collect();
+            prop_assert!(canonical.split(' ').eq(expected));
         }
     }
 

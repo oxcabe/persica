@@ -1265,9 +1265,10 @@ async fn verify_node(root: &Path, server_bin: &Path, required: bool) -> Result<(
     .map_err(|e| format!("mfa suite task failed: {e}"))??;
 
     let js_script = r#"
+const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
-const { verifyIdToken } = require(path.resolve(process.argv[1]));
+const { describeAuthStrength, verifyIdToken } = require(path.resolve(process.argv[1]));
 const data = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 (async () => {
   const result = await verifyIdToken(data.id_token, {
@@ -1278,9 +1279,23 @@ const data = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
   });
   if (result.verified !== true) throw new Error("verifyIdToken did not return verified=true");
   if (result.claims.sub !== "demo") throw new Error("unexpected subject: " + result.claims.sub);
-  if (result.claims.acr !== "urn:carozo:acr:2") throw new Error("unexpected acr: " + result.claims.acr);
-  if (JSON.stringify(result.claims.amr) !== JSON.stringify(["hwk", "user", "mfa"])) {
-    throw new Error("unexpected amr: " + JSON.stringify(result.claims.amr));
+  const level1 = "urn:carozo:acr:1";
+  const level2 = "urn:carozo:acr:2";
+  assert.equal(result.claims.acr, level2);
+  assert.deepEqual(result.claims.amr, ["pop", "user", "mfa"]);
+  assert.equal(result.authStrength, "Key possession with user verification (MFA) at " + level2);
+  assert.equal(describeAuthStrength(level1, ["user", "pop"]), "Key possession with user presence only at " + level1);
+  for (const [acr, amr] of [
+    [level1, ["pwd"]], [level2, ["pwd", "otp", "mfa"]], [level2, ["pwd", "mfa"]],
+  ]) {
+    assert.doesNotThrow(() => describeAuthStrength(acr, amr));
+  }
+  for (const [acr, amr] of [
+    [level2, ["pwd"]], [level1, ["pop", "user", "mfa"]], [level2, ["pop", "user"]],
+    [level1, ["pop"]], [level2, ["pop", "mfa"]], [level2, ["hwk", "user", "mfa"]],
+    [level1, ["pop", "pop"]], [level2, ["pop", "user", "mfa", "mfa"]],
+  ]) {
+    assert.throws(() => describeAuthStrength(acr, amr), /acr and amr/);
   }
 })().catch((err) => {
   console.error(err);

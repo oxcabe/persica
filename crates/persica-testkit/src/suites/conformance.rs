@@ -1091,6 +1091,23 @@ pub fn run(base_url: &str, trust_cert: &Path, client_es256_key: &Path) -> Result
         "reused request_uri, mismatched client_id, and extra query parameters fail closed with 400 and zero Location header",
     )?;
 
+    // A refused combination leaves the pushed parameters available for a
+    // valid form start. Both methods share the same single-use handle.
+    let parameters = format!(
+        "client_id={JWT_PAR_CLIENT}&request_uri={}",
+        pct_encode(&par_uri_3)
+    );
+    let started = s.post_form("/oauth2/authorize", &parameters, &[])?;
+    let repeated = s.send(&format!("/oauth2/authorize?{parameters}"), &Request::get())?;
+    s.check(
+        "par-form-start",
+        started.status() == StatusCode::OK
+            && scan::hidden_field(started.body(), "handle").is_some()
+            && repeated.status() == StatusCode::BAD_REQUEST
+            && repeated.header(&LOCATION).is_none(),
+        "POST starts the pushed request once and GET refuses the consumed handle",
+    )?;
+
     // 21. par-reject-nested-request-uri
     let par_nested_assert = sign_es256_client_assertion(
         &client_key,

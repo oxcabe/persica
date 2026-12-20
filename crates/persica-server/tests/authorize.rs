@@ -230,6 +230,66 @@ async fn a_prefix_of_a_registered_redirect_never_matches() {
     assert!(answer.body.contains("invalid_request"), "{}", answer.body);
 }
 
+async fn post_authorization(routes: &Routes, path: &str, body: &str) -> Answer {
+    ask_with(
+        routes,
+        Method::POST,
+        path,
+        headers(&[("content-type", "application/x-www-form-urlencoded")]),
+        body.as_bytes(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_initial_post_uses_the_same_authorization_rules_as_get() {
+    let routes = sample();
+    let query = authorization_query();
+    let answer = post_authorization(&routes, AUTHORIZE_PATH, &query).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_page_headers(&answer, CONTENT_SECURITY_POLICY);
+    assert_eq!(set_cookies(&answer, CORRELATOR_COOKIE).len(), 1);
+    assert!(answer.body.contains(SAMPLE_CLIENT));
+
+    for suffix in ["&prompt=none", "&resource=", "&resource=foo&resource=bar"] {
+        let parameters = format!("{query}{suffix}");
+        let get = ask(
+            &routes,
+            Method::GET,
+            &format!("{AUTHORIZE_PATH}?{parameters}"),
+        )
+        .await;
+        let post = post_authorization(&routes, AUTHORIZE_PATH, &parameters).await;
+        assert_eq!(post.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            get.headers[http::header::LOCATION],
+            post.headers[http::header::LOCATION]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_post_never_combines_request_parameters_with_an_interaction_or_query() {
+    let routes = sample();
+    let query = authorization_query();
+    for suffix in [
+        "&%68andle=x",
+        "&username=demo",
+        "&password=",
+        "&totp=123456",
+        "&decision=approve",
+        "&client_id=other",
+    ] {
+        let answer = post_authorization(&routes, AUTHORIZE_PATH, &format!("{query}{suffix}")).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{suffix}");
+        assert!(answer.headers.get(http::header::LOCATION).is_none());
+        assert!(set_cookies(&answer, CORRELATOR_COOKIE).is_empty());
+    }
+    let answer =
+        post_authorization(&routes, &format!("{AUTHORIZE_PATH}?scope=openid"), &query).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn a_submission_whose_correlator_differs_is_refused() {
     let routes = sample();

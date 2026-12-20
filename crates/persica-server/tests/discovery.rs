@@ -384,7 +384,7 @@ audience = ["https://api.example"]
         "client_type": "native",
         "redirect_uris": ["http://127.0.0.1:5175/callback"],
         "scopes": [
-            "svc-c:scope-40",
+            "Svc-a:scope-00",
             "svc-c:scope-41",
             "svc-c:scope-42",
             "svc-c:scope-43",
@@ -425,5 +425,7 @@ audience = ["https://api.example"]
         .map(|value| value.as_str().expect("scope string"))
         .collect();
     assert_eq!(refreshed_scopes.len(), 45);
+    assert!(refreshed_scopes.contains(&"svc-a:scope-00"));
+    assert!(refreshed_scopes.contains(&"Svc-a:scope-00"));
     assert!(refreshed_scopes.contains(&"svc-c:scope-44"));
 }

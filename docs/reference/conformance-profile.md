@@ -4,7 +4,7 @@ Persica supports a restricted OAuth and OpenID Connect authorization-code profil
 
 ## Adopted Profile and Execution Cadence
 
-- **Authorization requests.** Clients start a browser flow with `GET /oauth2/authorize`, `response_type=code`, and PKCE `S256`. `POST /oauth2/authorize` continues an existing sign-in or consent interaction. Clients can push authorization parameters to `/oauth2/par` first.
+- **Authorization requests.** Clients start a code flow with a query or a form at [`/oauth2/authorize`](http-endpoints.md#authorization-request-processing). Both methods require PKCE `S256` and support pushed requests.
 - **Client authentication and signing.** The profile includes `private_key_jwt` with an issuer-only `aud` and `client_secret_basic`. Persica signs ID tokens with `ES256`, `Ed25519`, `ES384`, or `ML-DSA`. See [Excluded Profile Capabilities](#excluded-profile-capabilities) for interoperability limits.
 - **Companion workload and agent verification suites:** Run `cargo nextest run -p persica-server --test e2e_workloads --locked` to verify RFC 8705 mutual TLS, RFC 8693 token exchange, RFC 8707 resource indicators, and RFC 7523 `jwt-bearer` federation. Run `cargo nextest run -p persica-server --test e2e_mcp_agents --locked` to verify Client ID Metadata Documents (CIMD), two-leg ID-JAG, RFC 9396 Rich Authorization Requests (RAR), and RFC 9470 step-up authentication.
 - **Reproducible local commands:**
@@ -33,7 +33,7 @@ The local suites exercise a running `persica` server over TLS 1.3 and HTTP/2. [P
 | `oidcc-prompt-login` | `prompt=login` forces fresh authentication even when a live session cookie is present | Automated (`suites::conformance`) |
 | `oidcc-max-age-0` | `max_age=0` presents a fresh sign-in form even with a live session | Automated (`suites::conformance` and `suites::oidc`) |
 | `oidcc-ensure-request-with-unknown-parameter-succeeds` | Unrecognized authorization query parameters are ignored per OIDC Core section 3.1.2.1 | Automated (`suites::conformance`) |
-| `oidcc-server` | Authorization code flow issues ES256 ID token validated by independent `openidconnect 4.1.0` (`iss`, `sub`, `aud`, `exp`, `nonce`, `auth_time`, `at_hash`) | Automated (`suites::conformance` and `suites::oidc`) |
+| `oidcc-server` | GET and form POST flows issue ES256 ID tokens. The form flow verifies the token with the independent `openidconnect 4.1.0` client (`iss`, `sub`, `aud`, `exp`, `nonce`, `auth_time`, `at_hash`) | Automated (`suites::conformance` and `suites::oidc`) |
 | `oidcc-userinfo-get` | `GET /oauth2/userinfo` with Bearer header returns matching `sub` and scope-filtered claims | Automated (`suites::conformance`) |
 | `oidcc-userinfo-post-header` | `POST /oauth2/userinfo` with Bearer header returns identical claims | Automated (`suites::conformance`) |
 | `oidcc-userinfo-post-body` | `POST /oauth2/userinfo` with `application/x-www-form-urlencoded` `access_token` returns identical claims | Automated (`suites::conformance`) |
@@ -49,6 +49,7 @@ The local suites exercise a running `persica` server over TLS 1.3 and HTTP/2. [P
 | `rfc10070-private-key-jwt-reject-endpoint-aud` | `private_key_jwt` assertions setting `aud` to `/oauth2/token` or `/oauth2/par` URLs fail closed with `invalid_client` per RFC 10070 | Automated (`suites::conformance` and `suites::services_dpop`) |
 | `oidcc-client-auth-private-key-jwt-jti-replay` | Replaying a consumed `private_key_jwt` `jti` fails closed with `invalid_client` | Automated (`suites::conformance` and `suites::services_dpop`) |
 | `par-push-and-authorize` | `POST /oauth2/par` returns `201 Created` with `urn:ietf:params:oauth:request_uri:...` and `expires_in`, and `GET /oauth2/authorize` completes exchange | Automated (`suites::conformance` and `suites::services_dpop`) |
+| `par-form-start` | A form POST consumes a pushed request. A subsequent GET with the same handle returns `400` without a redirect. | Automated (`suites::conformance`) |
 | `par-request-uri-single-use-and-client-binding` | Reusing a consumed PAR `request_uri`, mismatching `client_id`, or adding extra query parameters fails closed with `400` and zero `Location` header | Automated (`suites::conformance` and `suites::services_dpop`) |
 | `par-reject-nested-request-uri` | `POST /oauth2/par` carrying a nested `request_uri` parameter fails closed with `400 invalid_request` | Automated (`suites::conformance`) |
 | `dpop-token-binding-and-nonce-rotation` | `POST /oauth2/token` challenges with `400 use_dpop_nonce` and `DPoP-Nonce`, issues `token_type: "DPoP"` and `cnf.jkt` on retry, and `/oauth2/introspect` reports `cnf.jkt` | Automated (`suites::conformance` and `suites::services_dpop`) |

@@ -1770,8 +1770,7 @@ grant_types = ["authorization_code"]
     let at_claims = decode_jwt_part(at, 1);
     assert_eq!(at_claims["acr"], "urn:carozo:acr:2");
     assert!(at_claims["auth_time"].is_i64());
-    let amr = at_claims["amr"].as_array().expect("amr array");
-    assert!(amr.iter().any(|v| v == "hwk"), "amr includes hwk: {amr:?}");
+    assert_eq!(at_claims["amr"], serde_json::json!(["pop", "user", "mfa"]));
 
     let (status, _, body) = send_h2(
         stack.public_addr,

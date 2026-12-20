@@ -25,7 +25,7 @@ The following security controls govern this operational surface (see [System Arc
 
 - **Zero-shared-secret client authentication (`private_key_jwt`):** Confidential clients sign short-lived assertions verified against a registered public JWK Set (`1` to `8` keys) with strict RFC 10070 issuer-only `aud` enforcement. The server refuses `client_secret_post` and combined authentication methods.
 - **Tracked `client_credentials` service grants:** Service accounts receive short-lived `at+jwt` access tokens persisted as revocable grants with `sub` equal to `client_id`. Service tokens forbid `openid`, omit refresh and ID tokens, and fail closed at `/oauth2/userinfo`.
-- **Single-use Pushed Authorization Requests (RFC 9126):** `POST /oauth2/par` validates parameters over a back channel and stores only a domain-separated SHA-256 digest of the minted `request_uri`. `GET /oauth2/authorize` consumes each handle atomically once for that `client_id` and rejects extra query parameters.
+- **Single-use Pushed Authorization Requests (RFC 9126):** `POST /oauth2/par` validates parameters over a back channel and stores only a domain-separated SHA-256 digest of the minted `request_uri`. The [authorization endpoint](../reference/http-endpoints.md#authorization-request-processing) consumes the handle once for that `client_id` and rejects extra parameters.
 - **Sender-constrained DPoP proofs (RFC 9449):** Clients bind authorization codes, access tokens (`cnf.jkt`), and public-client refresh tokens to asymmetric proof keys. Stateless time-bucketed HMAC-SHA256 `DPoP-Nonce` headers protect both authorization-server and resource-server surfaces with zero database writes.
 
 ## Registering Service Accounts with Private Key JWT

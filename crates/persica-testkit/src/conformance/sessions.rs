@@ -1310,6 +1310,7 @@ async fn sessions_auth_strength_and_dpop(store: &dyn Sessions, now: Timestamp) {
     for (index, (strength, maybe_jkt, maybe_aud)) in [
         (AuthStrength::password_and_totp(), Some(jkt), Some(req_aud)),
         (AuthStrength::passkey_user_verified(), None, None),
+        (AuthStrength::passkey_presence_only(), None, None),
     ]
     .into_iter()
     .enumerate()
@@ -1343,7 +1344,7 @@ async fn sessions_auth_strength_and_dpop(store: &dyn Sessions, now: Timestamp) {
             parked_expires_at: parked_exp,
         }))
         .await
-        .expect("admitting request with MFA AuthStrength answers without a fault")
+        .expect("admitting a request preserves its authentication strength")
         {
             Retrieved::Found(admitted) => {
                 assert_eq!(

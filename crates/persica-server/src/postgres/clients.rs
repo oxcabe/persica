@@ -892,12 +892,11 @@ impl RegistryWrite {
     /// batch. Only the two counts leave the database. The query bounds the
     /// input even if an older deployment already exceeds the client limit.
     async fn commit(mut self) -> Result<(), InsertClientError> {
-        // New writes use Scope's canonical text. Match Scope::parse's ASCII
-        // case fold for legacy rows independently of the database locale.
+        // Match Scope's bytewise equality regardless of the database locale.
         let (clients, scopes): (i64, i64) = sqlx::query_as(
             r#"WITH registered AS (SELECT scopes FROM client LIMIT $1)
                SELECT (SELECT count(*) FROM registered),
-                      (SELECT count(DISTINCT lower(token COLLATE "C"))
+                      (SELECT count(DISTINCT token COLLATE "C")
                          FROM registered
                          CROSS JOIN LATERAL string_to_table(scopes, ' ') AS tokens(token))"#,
         )
