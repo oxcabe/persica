@@ -1,8 +1,4 @@
-//! The identifier of this deployment.
-//!
-//! The issuer identifier appears in every token and in every discovery
-//! document, so the value is a byte string that the server compares exactly.
-//! The type never normalizes it.
+//! Keep the configured issuer identifier intact for exact comparisons.
 
 use core::fmt;
 use core::str::FromStr;
@@ -11,53 +7,42 @@ use thiserror::Error;
 
 use crate::uri::{self, UriError};
 
-/// The identifier of this deployment, which appears in every token and every
-/// discovery document.
+/// The HTTPS issuer identifier in discovery metadata and token claims.
 ///
-/// The value is the exact string that the operator configured. Construction
-/// accepts a uniform resource locator (URL) with the `https` scheme and no
-/// other scheme, because the listener serves no cleartext transport and a
-/// cleartext issuer would name a scheme that the process does not serve.
+/// The library accepts an issuer with a path. The Persica server requires
+/// a root issuer with an empty path or `/`.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// The stored bytes are the accepted bytes. The type performs no trimming, no
-/// case folding, no trailing-slash insertion, and no relative-reference
-/// resolution, because redirect matching and mix-up defence compare the issuer
-/// with an exact string comparison. Two deployments that differ by one byte
-/// are two issuers, and a client that accepted either value must compare the
-/// value it was given.
+/// The type preserves the input bytes. Compare the entire identifier,
+/// including any trailing slash, when checking an issuer claim.
 ///
 /// ```
-/// # use carozo::Issuer;
-/// let issuer: Issuer = "https://issuer.example".parse().expect("an https issuer");
-/// assert_eq!(issuer.as_str(), "https://issuer.example");
-/// assert_eq!(issuer.to_string(), "https://issuer.example");
-/// assert!("http://127.0.0.1:8080".parse::<Issuer>().is_err());
+/// use carozo::{Issuer, IssuerError};
+///
+/// let issuer = Issuer::parse("https://issuer.example/tenant")?;
+/// assert_eq!(issuer.as_str(), "https://issuer.example/tenant");
+/// assert_eq!(issuer.to_string(), "https://issuer.example/tenant");
+/// assert_eq!(Issuer::parse("http://127.0.0.1:8080"), Err(IssuerError::InsecureScheme));
+/// # Ok::<(), IssuerError>(())
 /// ```
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Issuer(String);
 
 impl Issuer {
-    /// Parses an issuer identifier, which must be an absolute URL with no
-    /// userinfo part, no query, and no fragment.
+    /// Parses an absolute HTTPS URL with a host and an optional path.
     ///
-    /// # Security invariant
+    /// # Security Invariant
     ///
-    /// The accepted string is stored without modification, so a later
-    /// comparison against a token claim or a discovery document compares the
-    /// exact bytes that the operator configured. Every scheme other than
-    /// `https` is refused, because the listener terminates transport security
-    /// itself and a cleartext issuer would reach the authorization endpoint and
-    /// the token endpoint through an attacker on the path.
+    /// The parser rejects user information, queries, and fragments. It
+    /// preserves the scheme, host, port, and path exactly as supplied.
     ///
     /// # Error Conditions
     ///
-    /// Returns [`IssuerError`] when the value is empty, is a relative
-    /// reference, uses a scheme other than `http` or `https`, carries userinfo,
-    /// a query, or a fragment, carries no host, names a malformed host, carries
-    /// a port that is not a number in the range 1 to 65535, or contains a byte
-    /// outside the URL character set.
+    /// An HTTP issuer returns [`IssuerError::InsecureScheme`]. Any other
+    /// non-HTTPS scheme returns [`IssuerError::UnsupportedScheme`]. The
+    /// remaining [`IssuerError`] variants identify empty or malformed URLs,
+    /// forbidden components, and invalid characters.
     pub fn parse(value: &str) -> Result<Issuer, IssuerError> {
         let parsed = uri::parse(value).map_err(|error| match error {
             UriError::Empty => IssuerError::Empty,
@@ -270,7 +255,8 @@ pub enum IssuerError {
     /// literal.
     #[error("the issuer identifier names a malformed host")]
     MalformedHost,
-    /// The port is not a number in the range 1 to 65535.
+    /// The port is empty, has a leading zero, contains a non-digit, or
+    /// falls outside the range 1 to 65535.
     #[error("the issuer identifier carries a port outside the range 1 to 65535")]
     InvalidPort,
     /// A byte falls outside the URL character set.

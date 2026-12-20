@@ -1,22 +1,5 @@
-//! The discovery document that this deployment publishes.
-//!
-//! A client reads the document before it calls any endpoint. Every member names
-//! a capability that this build has, a route that it serves, or a value that
-//! the specification requires before the flow that it names exists. A member
-//! that the deployment cannot honour is absent rather than empty or invented.
-//! The document publishes the one proof-key method that the authorization
-//! endpoint accepts, so a client can detect PKCE support from the document
-//! alone, as OAuth 2.1 draft section 7.10 requires. It publishes the scopes that
-//! the configuration registers, and it publishes the boolean member that admits
-//! the `iss` parameter of every authorization response, as RFC 9207 section 3
-//! defines it.
-//!
-//! Metadata is a reading use case, so it has no protocol denial. A denial is an
-//! outcome, and it exists only where the specification defines a rendering for
-//! it. A metadata document has no such rendering, because a client that cannot
-//! read the key set has no request to correct. [`discover`] therefore returns a
-//! [`Decision`] or a [`Fault`], and a capability that cannot be reached is the
-//! fault.
+//! Build discovery metadata from the configuration and published public keys.
+//! The caller serves the document and its corresponding key set.
 
 use serde::Serialize;
 
@@ -37,7 +20,7 @@ use crate::token_exchange::GRANT_TYPE_TOKEN_EXCHANGE;
 
 /// The response types that this build issues.
 ///
-/// The authorization-code grant is the only flow, so `code` is the only value.
+/// The authorization endpoint supports only the `code` response type.
 /// RFC 8414 section 2 makes this member required, and a value that the build
 /// cannot serve must not appear in it.
 const RESPONSE_TYPES: &[&str] = &[RESPONSE_TYPE_CODE];
@@ -219,26 +202,17 @@ impl MtlsEndpointAliases {
     }
 }
 
-/// The discovery document that this deployment publishes.
+/// The metadata that [`discover`] builds for one issuer.
 ///
-/// The value is a snapshot of one deployment: the issuer, the three endpoint
-/// URLs that are derived from it, the scopes that the configuration registers,
-/// and the signing algorithms that the published key set names. The fixed
-/// capability lists are the constants that this build honours, and the two
-/// values that vary per deployment are supplied by the caller, so the typed
-/// value and the serialized form cannot disagree.
+/// The document combines protocol capabilities with the endpoint URLs,
+/// policies, scopes, and signing algorithms for this deployment. Use
+/// [`DiscoveryDocument::to_json`] to serialize it.
 ///
-/// # Security invariant
+/// # Security Invariant
 ///
-/// Every member states one of three facts: a capability that this build has, a
-/// route that it serves, or a value that the specification requires. The
-/// authorization endpoint serves the flow that `response_types_supported`,
-/// `response_modes_supported`, and `grant_types_supported` name, and it accepts
-/// the proof-key method and the scopes that the document publishes, so a client
-/// cannot select a flow, a mode, a scope, or a method that the server would
-/// refuse. The issuer member is the configured value byte for byte, so a client
-/// that compares it against the `iss` parameter of an authorization response
-/// and the `iss` claim of a token compares one value.
+/// The document preserves the issuer identifier byte for byte. Its scope
+/// and grant lists describe deployment support. Each client remains subject
+/// to its own registration and permissions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveryDocument {
     issuer: Issuer,
@@ -408,9 +382,8 @@ impl DiscoveryDocument {
     ///
     /// # Security invariant
     ///
-    /// The list is explicit and holds only the implemented grant, so the
-    /// specification default, which includes the implicit grant, never becomes
-    /// a claim of this document.
+    /// The explicit list excludes the implicit and password grants. Check
+    /// the client registration before accepting an advertised grant type.
     #[must_use]
     pub fn grant_types_supported(&self) -> &'static [&'static str] {
         GRANT_TYPES
@@ -421,10 +394,9 @@ impl DiscoveryDocument {
     ///
     /// # Security invariant
     ///
-    /// The list holds only the method that the token endpoint enforces, so a
-    /// client cannot select a method that no route checks. The explicit `none`
-    /// entry states that no client authenticates at the token endpoint and
-    /// prevents the RFC 8414 default of `client_secret_basic` from applying.
+    /// The `none` entry applies to public clients. Confidential clients
+    /// authenticate with a registered method. Mutual TLS methods appear
+    /// only when the caller configures a mutual TLS alias origin.
     #[must_use]
     pub fn token_endpoint_auth_methods_supported(&self) -> &'static [&'static str] {
         if self.mtls_endpoint_aliases.is_some() {
@@ -592,10 +564,8 @@ impl DiscoveryDocument {
     ///
     /// # Security invariant
     ///
-    /// Every entry is the algorithm of a key that the key directory reported,
-    /// so a client that selects an algorithm from this list selects one whose
-    /// verification key the key set publishes. The list cannot name an
-    /// algorithm that this build does not sign with.
+    /// Every advertised algorithm has a public key in the directory.
+    /// The list does not identify the active signing key.
     #[must_use]
     pub fn id_token_signing_alg_values_supported(&self) -> &[Algorithm] {
         &self.id_token_signing_alg_values_supported
@@ -696,114 +666,68 @@ impl DiscoveryDocument {
     }
 }
 
-/// Builds the discovery document that this deployment publishes.
+/// Builds discovery metadata from [`MetadataCaps`] and the published key set.
 ///
-/// The document is built from the capability context: the issuer, the scope set
-/// that the caller supplies, the deployment policy, and the algorithm list that
-/// the key directory reports, so the document and the key set cannot disagree
-/// about the signature algorithm. The caller supplies the scope set because the
-/// union of the registered sets is a configuration value and no capability
-/// enumerates the registrations.
+/// Supply the union of supported scopes, the issuer, and the deployment
+/// policy. The document advertises signing algorithms from the keys returned
+/// by [`crate::KeyDirectory::keys`]. Serve the result with
+/// [`DiscoveryDocument::to_json`]. See the [crate example](crate) for a
+/// successful lookup.
 ///
-/// A driving port returns a decision or a fault. A protocol denial is an
-/// outcome and never a fault, and an unreachable capability is a fault and
-/// never an outcome. This use case has no denial path, because a metadata
-/// document has no protocol denial: the specification defines no error body for
-/// it, and a client that cannot read it has no request to correct.
+/// # Security Invariant
 ///
-/// # Security invariant
-///
-/// A document whose key set is unknown would publish a `jwks_uri` whose content
-/// no client can predict, so a key directory that cannot be reached produces no
-/// document and returns [`Fault::Unavailable`] with the capability name that the
-/// adapter reported. The audit trail is empty on both paths, because publishing
-/// metadata is not a security event. The issuer, the endpoints, and the scope
-/// set are the values in the document that derive from configuration, and each
-/// one is copied unchanged.
+/// The function reads only public key material. A successful lookup returns
+/// [`crate::Outcome::Granted`] with an empty [`AuditTrail`]. The function
+/// neither publishes keys nor writes the document.
 ///
 /// # Error Conditions
 ///
-/// Returns [`Fault::Unavailable`] when the key directory cannot be reached. The
-/// fault names the capability and never the component that implements it.
+/// An unavailable key directory returns [`Fault::Unavailable`] without a
+/// decision. Discovery has no protocol denial.
 ///
-/// # Examples
+/// # Handle an Unavailable Directory
+///
+/// The directory in this example reports that it cannot supply the keys.
 ///
 /// ```
+/// use carozo::{Fault, MetadataCaps, discover};
+///
+/// async fn check_failure(caps: &MetadataCaps<'_>) {
+///     let result = discover(caps).await;
+///     assert_eq!(result, Err(Fault::unavailable("key_directory")));
+/// }
 /// # use carozo::{
-/// #     Algorithm, DiscoveryScopes, Issuer, KeyDirectory, KeyId, Lifetime, MetadataCaps, Policy,
-/// #     PolicyLifetimes, PortFuture, PublicKey, PublicKeySet, Scope, discover,
+/// #     DiscoveryScopes, Issuer, KeyDirectory, Lifetime, Policy, PolicyLifetimes,
+/// #     PortFuture, PublicKeySet, Scope, Unavailable,
 /// # };
-/// # struct FixtureKeys(PublicKeySet);
-/// # impl KeyDirectory for FixtureKeys {
+/// # struct UnavailableKeys;
+/// # impl KeyDirectory for UnavailableKeys {
 /// #     fn keys(&self) -> PortFuture<'_, PublicKeySet> {
-/// #         let keys = self.0.clone();
-/// #         Box::pin(async move { Ok(keys) })
+/// #         Box::pin(async { Err(Unavailable::new("key_directory")) })
 /// #     }
 /// # }
-/// # fn block_on<F: core::future::Future>(future: F) -> F::Output {
-/// #     let mut future = core::pin::pin!(future);
-/// #     let waker = core::task::Waker::noop();
-/// #     let mut context = core::task::Context::from_waker(waker);
-/// #     loop {
-/// #         if let core::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
-/// #             return output;
-/// #         }
-/// #     }
-/// # }
-/// const P256_GX: [u8; 32] = [
-///     0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47,
-///     0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
-///     0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
-///     0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-/// ];
-/// const P256_GY: [u8; 32] = [
-///     0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b,
-///     0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
-///     0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
-///     0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-/// ];
-/// let key = PublicKey::es256(
-///     KeyId::parse("2026-11-signing").unwrap(),
-///     P256_GX,
-///     P256_GY,
-/// )
-/// .unwrap();
-/// let keys = PublicKeySet::single(key);
-/// let issuer = Issuer::parse("https://example.com/tenant").unwrap();
-/// let directory = FixtureKeys(keys);
-/// let scopes = DiscoveryScopes::from_scope(&Scope::parse("example:read").unwrap());
-/// let policy = Policy::new(PolicyLifetimes {
-///     access_token: Lifetime::from_millis(900_000),
-///     refresh_token: Lifetime::from_millis(86_400_000),
-///     authorization_code: Lifetime::from_millis(60_000),
-///     parked_request: Lifetime::from_millis(300_000),
-///     identifier_token: Lifetime::from_millis(300_000),
-///     session: Lifetime::from_millis(3_600_000),
-/// });
-/// let caps = MetadataCaps {
-///     issuer: &issuer,
-///     keys: &directory,
-///     scopes: &scopes,
-///     policy: &policy,
-///     mtls_issuer: None,
-///     authorization_details_types: &[],
-/// };
-///
-/// let decision = block_on(discover(&caps)).expect("the key set is published");
-/// let document = decision.outcome.granted().expect("the decision is granted");
-/// assert_eq!(
-///     document.authorization_endpoint(),
-///     "https://example.com/tenant/oauth2/authorize",
-/// );
-///
-/// let rendered: serde_json::Value = serde_json::from_str(&document.to_json()).unwrap();
-/// assert_eq!(rendered["issuer"], "https://example.com/tenant");
-/// assert_eq!(rendered["scopes_supported"], serde_json::json!(["example:read"]));
-/// assert_eq!(rendered["authorization_response_iss_parameter_supported"], true);
-/// assert_eq!(
-///     rendered["id_token_signing_alg_values_supported"],
-///     serde_json::json!(["ES256"]),
-/// );
+/// # let issuer = Issuer::parse("https://example.com/tenant").unwrap();
+/// # let directory = UnavailableKeys;
+/// # let scopes = DiscoveryScopes::from_scope(&Scope::parse("example:read").unwrap());
+/// # let policy = Policy::new(PolicyLifetimes {
+/// #     access_token: Lifetime::from_millis(900_000),
+/// #     refresh_token: Lifetime::from_millis(86_400_000),
+/// #     authorization_code: Lifetime::from_millis(60_000),
+/// #     parked_request: Lifetime::from_millis(300_000),
+/// #     identifier_token: Lifetime::from_millis(300_000),
+/// #     session: Lifetime::from_millis(3_600_000),
+/// # });
+/// # let caps = MetadataCaps {
+/// #     issuer: &issuer,
+/// #     keys: &directory,
+/// #     scopes: &scopes,
+/// #     policy: &policy,
+/// #     mtls_issuer: None,
+/// #     authorization_details_types: &[],
+/// # };
+/// # let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// # let test = check_failure(&caps);
+/// # assert_eq!(std::pin::pin!(test).poll(&mut cx), std::task::Poll::Ready(()));
 /// ```
 pub async fn discover(caps: &MetadataCaps<'_>) -> Result<Decision<DiscoveryDocument>, Fault> {
     let keys = caps.keys.keys().await.map_err(Fault::Unavailable)?;

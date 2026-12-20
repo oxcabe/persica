@@ -17,25 +17,16 @@ use crate::scope::DiscoveryScopes;
 use crate::time::Timestamp;
 use crate::webauthn::WebAuthnPolicy;
 
-/// The capabilities that the metadata use case can reach.
+/// Inputs for building a discovery document with [`crate::discover`].
 ///
-/// One context exists per driving port, so a use case reaches only the
-/// capabilities that it needs. The metadata use case reads the issuer, the key
-/// directory, the scope set that the deployment registers, and the deployment
-/// policy.
+/// Supply the issuer, public key directory, supported scopes, and policy.
+/// Include any mutual TLS issuer and supported authorization detail types.
 ///
-/// The scope set is a value and not a capability. A port resolves one client by
-/// identifier, so no capability can enumerate registrations and no capability
-/// can derive the union that the document publishes, which is why the caller
-/// supplies the union that its configuration registered.
+/// # Security Invariant
 ///
-/// # Security invariant
-///
-/// Every field is a shared reference, so the context derives [`Copy`] and a
-/// callee cannot mutate or replace a capability. A capability absent from this
-/// context is unreachable. The scope set is the union that the configuration
-/// registered, so the document publishes only scopes that the authorization
-/// endpoint accepts.
+/// Discovery needs the public key directory and no signing capability.
+/// The caller supplies the union of supported scopes. This context has
+/// no access to the client registry.
 #[derive(Clone, Copy)]
 pub struct MetadataCaps<'a> {
     /// The identifier that this deployment publishes.
