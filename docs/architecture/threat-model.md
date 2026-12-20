@@ -1,6 +1,10 @@
 # Threat Model
 
-A valid signature answers only part of an authorization question. Who issued the token? Was it meant for this API? Does the caller still hold the required key? Has the grant changed since issuance? Persica, the client, the resource server, and the operator each have a role in answering those questions.
+A valid signature answers only part of an authorization question.
+
+*Who issued the token? Was it meant for this API? Does the caller still hold the required key? Has the grant changed since issuance?*
+
+Persica, the client, the resource server, and the operator each have a role in answering those questions.
 
 **Persica 0.1.0 is for evaluation only.** This model describes the intended protections and where they end. Read the [security policy](../../SECURITY.md) for review status and private reporting.
 
