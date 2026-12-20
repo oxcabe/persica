@@ -1,0 +1,8 @@
+{
+  "act": {
+    "sub": "workload-inner",
+    "unexpected_claim": "escalate"
+  },
+  "client_id": "workload-outer",
+  "sub": "workload-outer"
+}

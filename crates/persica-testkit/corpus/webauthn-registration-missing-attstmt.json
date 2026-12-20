@@ -1,0 +1,9 @@
+{
+  "allowed_origins": [
+    "https://localhost:8080"
+  ],
+  "attestation_object_b64": "omNmbXRkbm9uZWhhdXRoRGF0YViVSZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2NBAAAAAQAAAAAAAAAAAAAAAAAAAAAAEWNvcnB1cy1yZWctY3JlZC0xpQECAyYgASFYIHQxsY8FWshzset9dNhxatHj3waQiwDML5ARU_jrZCgYIlggSGfA_asznGxJCjmucE0ptbTC8SRDUKKQWWIs9JtCEVU",
+  "client_data_json_b64": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiTXpNek16TXpNek16TXpNek16TXpNek16TXpNek16TXpNek16TXpNek16TSIsIm9yaWdpbiI6Imh0dHBzOi8vbG9jYWxob3N0OjgwODAiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+  "expected_challenge_b64": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+  "rp_id": "localhost"
+}

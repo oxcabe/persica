@@ -1,0 +1,37 @@
+# Ambient authority is banned in the two pure crates. `carozo` and
+# `carozo-crypto` inherit `clippy::disallowed_methods = "deny"` from the
+# workspace, and they receive time, randomness, and storage as explicit
+# parameters. `persica-tls`, `persica-server`, and `persica-testkit` set the
+# lint to allow, because the file system, the clock, the process, and the
+# environment are their work. Each entry names one way to reach authority that
+# the pure crates must not have.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "The core receives the current time as a `Timestamp` parameter." },
+    { path = "std::time::Instant::now", reason = "The core receives elapsed time as a `Timestamp` parameter." },
+    { path = "jiff::Timestamp::now", reason = "The core receives the current time as a `Timestamp` parameter, and the time crate is not a second way to reach the clock." },
+    { path = "std::env::var", reason = "The core reads no environment variable. Configuration arrives as a value." },
+    { path = "std::env::vars", reason = "The core reads no environment variable. Configuration arrives as a value." },
+    { path = "std::fs::read", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::read_to_string", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::write", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::File::open", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::File::create", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::net::TcpListener::bind", reason = "The core opens no socket. The server owns every listener." },
+    { path = "std::net::TcpStream::connect", reason = "The core opens no socket. The server owns every connection." },
+    { path = "std::net::UdpSocket::bind", reason = "The core opens no socket. The server owns every listener." },
+    { path = "std::net::UdpSocket::connect", reason = "The core opens no socket. The server owns every connection." },
+    { path = "getrandom::fill", reason = "The core receives randomness as an `Entropy` port, so a value is never raw bytes." },
+    { path = "std::fs::read_dir", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::metadata", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::canonicalize", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::remove_file", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::remove_dir_all", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::fs::create_dir_all", reason = "The core performs no file IO. Storage arrives behind a port." },
+    { path = "std::io::stdout", reason = "The core writes nothing. The adapter writes the audit trail and the answers." },
+    { path = "std::io::stderr", reason = "The core writes nothing. The adapter writes the diagnostics." },
+    { path = "std::process::Command::new", reason = "The core starts no process." },
+    { path = "std::env::var_os", reason = "The core reads no environment variable. Configuration arrives as a value." },
+    { path = "std::env::args", reason = "The core reads no environment variable. Configuration arrives as a value." },
+    { path = "std::env::args_os", reason = "The core reads no environment variable. Configuration arrives as a value." },
+    { path = "std::env::current_dir", reason = "The core reads no environment variable. Configuration arrives as a value." },
+]

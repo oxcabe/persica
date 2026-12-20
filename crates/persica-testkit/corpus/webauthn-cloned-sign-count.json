@@ -1,0 +1,21 @@
+{
+  "allowed_origins": [
+    "https://localhost:8080"
+  ],
+  "credential_id_b64": "Y29ycHVzLWNsb25lZC1jcmVkLTE",
+  "first": {
+    "authenticator_data_b64": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAABQ",
+    "client_data_json_b64": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRkJRVUZCUVVGQlFVRSIsIm9yaWdpbiI6Imh0dHBzOi8vbG9jYWxob3N0OjgwODAiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+    "expected_challenge_b64": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE",
+    "signature_b64": "MEUCIQD_0tfe0sMVT0QW1RH95J4WcqKj_F5G6AlJ3YMcjwUGcQIgIo6anKALZ5HUTVW2LtArDNSqsOnm2Zut2UK6tTwVruE"
+  },
+  "initial_sign_count": 4,
+  "public_key_cose_hex": "a50102032620012158200217e617f0b6443928278f96999e69a23a4f2c152bdf6d6cdf66e5b80282d4ed225820194a7debcb97712d2dda3ca85aa8765a56f45fc758599652f2897c65306e5794",
+  "rp_id": "localhost",
+  "second": {
+    "authenticator_data_b64": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAABQ",
+    "client_data_json_b64": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSSIsIm9yaWdpbiI6Imh0dHBzOi8vbG9jYWxob3N0OjgwODAiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+    "expected_challenge_b64": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+    "signature_b64": "MEQCIEuqSGbiilmtIGPPxCP-ierzy2oHpsw2pSHE7k_yU1w9AiA4ahUKIggVIvE2rRxVTfneIuwGM_tAHy_IkeIajkv7Ow"
+  }
+}

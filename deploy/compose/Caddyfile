@@ -1,0 +1,10 @@
+{$PERSICA_PUBLIC_HOST:localhost} {
+	reverse_proxy https://persica:8080 {
+		transport http {
+			versions 2
+			tls
+			tls_server_name {$PERSICA_UPSTREAM_SNI:localhost}
+			tls_trusted_ca_certs /etc/caddy/persica-ca.pem
+		}
+	}
+}

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src https://localhost:8080 https://127.0.0.1:8080; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Sample OIDC and Passkey Client</title>
+</head>
+<body>
+<main>
+<h1>Sample OIDC and Passkey Client</h1>
+<p>This sample page runs an OpenID Connect authorization code flow with PKCE <code>S256</code> and a fresh <code>nonce</code>. Serve this page from <code>http://127.0.0.1:5173</code> and read <code>README.md</code> beside this file before the first run.</p>
+
+<section aria-labelledby="instructions-heading">
+<h2 id="instructions-heading">How to Sign In and Enroll a Passkey</h2>
+<ul>
+<li>Start the flow below to open the server sign-in page at the configured issuer.</li>
+<li>On the server sign-in page, select <strong>Sign in with a passkey</strong> to complete a WebAuthn passkey login, or sign in with a password and a TOTP code.</li>
+<li>After you sign in and hold an active server session, select <strong>Enroll a passkey</strong> to open <code>/oauth2/webauthn/enroll</code> and register a WebAuthn passkey for future logins.</li>
+</ul>
+</section>
+
+<section aria-labelledby="request-heading">
+<h2 id="request-heading">Authorization Request Settings</h2>
+<form id="flow-form" novalidate>
+<p>
+<label for="issuer">Issuer URL:</label>
+<input id="issuer" name="issuer" type="url" value="https://localhost:8080" size="36" required>
+</p>
+<p>
+<label for="client-id">Client identifier:</label>
+<input id="client-id" name="client_id" type="text" value="sample-app" size="24" required>
+</p>
+<p>
+<label for="scope">Requested scope:</label>
+<input id="scope" name="scope" type="text" value="openid example:read" size="36" required>
+</p>
+<p>
+<button id="start" type="submit">Start the flow</button>
+<a id="enroll-passkey" href="https://localhost:8080/oauth2/webauthn/enroll" rel="noopener noreferrer">Enroll a passkey</a>
+</p>
+</form>
+</section>
+
+<section aria-labelledby="status-heading">
+<h2 id="status-heading">Flow Status</h2>
+<p id="status" aria-live="polite"></p>
+</section>
+
+<section aria-labelledby="claims-heading">
+<h2 id="claims-heading">Verified ID Token Claims</h2>
+<dl id="id-token-summary">
+<dt>Verification status</dt>
+<dd id="claim-status">Not verified</dd>
+<dt>Subject (<code>sub</code>)</dt>
+<dd id="claim-sub">-</dd>
+<dt>Authentication Context Class Reference (<code>acr</code>)</dt>
+<dd id="claim-acr">-</dd>
+<dt>Authentication Method References (<code>amr</code>)</dt>
+<dd id="claim-amr">-</dd>
+<dt>Authentication strength</dt>
+<dd id="claim-strength">-</dd>
+<dt>Authentication time (<code>auth_time</code>)</dt>
+<dd id="claim-auth-time">-</dd>
+<dt>Nonce (<code>nonce</code>)</dt>
+<dd id="claim-nonce">-</dd>
+<dt>Signing algorithm and key (<code>alg</code> / <code>kid</code>)</dt>
+<dd id="claim-alg-kid">-</dd>
+</dl>
+</section>
+
+<section aria-labelledby="details-heading">
+<h2 id="details-heading">Verification Details</h2>
+<pre id="output"></pre>
+</section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,128 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: persica-migrate
+  namespace: persica-system
+  labels:
+    app.kubernetes.io/name: persica
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: persica
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: persica
+        app.kubernetes.io/component: migrate
+        app.kubernetes.io/part-of: persica
+    spec:
+      serviceAccountName: persica
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Kubernetes 1.29+ native sidecar starts before persica-migrate, passes its
+        # loopback readiness check, and terminates automatically once
+        # persica-migrate exits with status 0.
+        - name: pg-tls-sidecar
+          image: ghcr.io/example/stunnel:5.74
+          imagePullPolicy: IfNotPresent
+          args:
+            - /etc/pg-tls/stunnel.conf
+          restartPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          startupProbe:
+            tcpSocket:
+              host: 127.0.0.1
+              port: 5432
+            periodSeconds: 1
+            timeoutSeconds: 1
+            failureThreshold: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 64Mi
+          volumeMounts:
+            - name: pg-tls-config
+              mountPath: /etc/pg-tls
+              readOnly: true
+            - name: pg-client-tls
+              mountPath: /run/secrets/pg-tls
+              readOnly: true
+      containers:
+        - name: persica-migrate
+          image: ghcr.io/example/persica:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - migrate
+            - --config
+            - /etc/persica/persica.toml
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: persica-etc
+              mountPath: /etc/persica
+              readOnly: true
+            - name: store-url
+              mountPath: /run/secrets/store
+              readOnly: true
+      volumes:
+        - name: persica-etc
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: persica-config
+                  items:
+                    - key: persica.toml
+                      path: persica.toml
+        - name: pg-tls-config
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: pg-tls-sidecar-config
+                  items:
+                    - key: stunnel.conf
+                      path: stunnel.conf
+              - configMap:
+                  name: persica-trust-bundles
+                  items:
+                    - key: pg-ca.crt
+                      path: ca.crt
+        - name: pg-client-tls
+          secret:
+            secretName: persica-pg-client-tls
+            defaultMode: 0400
+        - name: store-url
+          secret:
+            secretName: persica-store-url
+            defaultMode: 0400

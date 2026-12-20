@@ -1,0 +1,114 @@
+# Shared archival plate dark theme for Persica D2 schematics (GitHub #0d1117).
+# Regenerate a diagram (listeners, ports, or deployment) from the repository root:
+#   printf 'vars: {\n  icon-dir: docs/assets/icons/dark\n}\n...@docs/assets/theme-dark.d2\n...@docs/assets/<name>.d2\n' | \
+#     d2 --layout elk --theme 200 --pad 16 --elk-nodeNodeBetweenLayers 96 --elk-edgeNodeBetweenLayers 32 \
+#        --elk-padding "[top=44,left=22,bottom=22,right=22]" --omit-version \
+#        --font-regular <IBMPlexSans-Regular.ttf> --font-italic <IBMPlexSans-Italic.ttf> \
+#        --font-bold <IBMPlexSans-SemiBold.ttf> --font-semibold <IBMPlexSans-SemiBold.ttf> \
+#        --font-mono <IBMPlexMono-Regular.ttf> - docs/assets/<name>-dark.svg
+# (Use --elk-nodeNodeBetweenLayers 56 --elk-edgeNodeBetweenLayers 24 for listeners.d2.)
+
+vars: {
+  d2-config: {
+    theme-overrides: {
+      B1: "#F5F1E8"
+      B2: "#9E988E"
+      B3: "#24211E"
+      B4: "#1A1917"
+      B5: "#1A1917"
+      B6: "#0D1117"
+      AA2: "#9E988E"
+      AA4: "#1A1917"
+      AA5: "#1A1917"
+      AB4: "#1A1917"
+      AB5: "#1A1917"
+      N1: "#F5F1E8"
+      N2: "#A8A298"
+      N3: "#9E988E"
+      N4: "#3E3B36"
+      N5: "#8F897F"
+      N6: "#1A1917"
+      N7: "#0D1117"
+    }
+  }
+}
+
+style: {
+  fill: transparent
+}
+
+classes: {
+  node: {
+    style: {
+      border-radius: 2
+      stroke-width: 1
+      font-size: 14
+      bold: false
+      fill: "#181715"
+      stroke: "#8F897F"
+      font-color: "#F5F1E8"
+    }
+  }
+  surface: {
+    style: {
+      border-radius: 2
+      stroke-width: 1
+      font-size: 14
+      bold: false
+      fill: "#272420"
+      stroke: "#8F897F"
+      font-color: "#F5F1E8"
+    }
+  }
+  core: {
+    style: {
+      border-radius: 2
+      stroke-width: 2
+      font-size: 14
+      bold: true
+      fill: "#231C19"
+      stroke: "#D96E4B"
+      font-color: "#D96E4B"
+    }
+  }
+  boundary: {
+    style: {
+      border-radius: 2
+      stroke-dash: 4
+      stroke-width: 1
+      fill: transparent
+      stroke: "#8F897F"
+      font-color: "#F5F1E8"
+      font-size: 15
+      bold: true
+    }
+  }
+  edge-solid: {
+    style: {
+      stroke-width: 1
+      stroke: "#9E988E"
+      font-color: "#A8A298"
+      font-size: 12
+      italic: false
+    }
+  }
+  edge-accent: {
+    style: {
+      stroke-width: 1
+      stroke: "#D96E4B"
+      font-color: "#D96E4B"
+      font-size: 12
+      italic: false
+    }
+  }
+  edge-optional: {
+    style: {
+      stroke-width: 1
+      stroke-dash: 4
+      stroke: "#9E988E"
+      font-color: "#A8A298"
+      font-size: 12
+      italic: false
+    }
+  }
+}

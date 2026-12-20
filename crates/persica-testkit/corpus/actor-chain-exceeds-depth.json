@@ -1,0 +1,20 @@
+{
+  "act": {
+    "act": {
+      "act": {
+        "act": {
+          "client_id": "workload-1",
+          "sub": "workload-hop-1"
+        },
+        "client_id": "workload-2",
+        "sub": "workload-hop-2"
+      },
+      "client_id": "workload-3",
+      "sub": "workload-hop-3"
+    },
+    "client_id": "workload-4",
+    "sub": "workload-hop-4"
+  },
+  "client_id": "workload-5",
+  "sub": "workload-hop-5"
+}

@@ -1,0 +1,123 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/carozo",
+    "crates/carozo-crypto",
+    "crates/persica-server",
+    "crates/persica-testkit",
+    "crates/persica-tls",
+    "crates/xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+repository = "https://github.com/oxcabe/persica"
+homepage = "https://github.com/oxcabe/persica"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+disallowed_methods = "deny"
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+base64 = "0.23.1"
+jiff = { version = "1.0.1", default-features = false, features = ["std"] }
+thiserror = "2.0.21"
+zeroize = "1.9.2"
+subtle = "2.6.1"
+sha1 = { version = "0.11.0", default-features = false }
+sha2 = "0.11.1"
+shake = { version = "0.1.0", default-features = false }
+hmac = { version = "0.13.0", features = ["zeroize"] }
+hkdf = { version = "0.13.0", default-features = false }
+aes-gcm = { version = "0.11.1", default-features = false, features = [
+    "aes",
+    "alloc",
+    "zeroize",
+] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = [
+    "alloc",
+    "zeroize",
+] }
+rsa = { version = "0.10.0", default-features = false, features = [
+    "encoding",
+    "pkcs1v15",
+] }
+argon2 = { version = "0.6.0", default-features = false, features = [
+    "alloc",
+    "password-hash",
+    "zeroize",
+] }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pem", "alloc"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pem", "alloc"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+    "fast",
+    "zeroize",
+    "pem",
+    "pkcs8",
+] }
+ml-dsa = { version = "0.1.2", default-features = false, features = [
+    "alloc",
+    "pkcs8",
+    "zeroize",
+] }
+ml-kem = { version = "0.3.4", default-features = false, features = [
+    "alloc",
+    "zeroize",
+    "hazmat",
+] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = [
+    "static_secrets",
+    "zeroize",
+] }
+getrandom = "0.4.3"
+tokio = { version = "1.54.1", features = [
+    "rt-multi-thread",
+    "net",
+    "signal",
+    "time",
+    "sync",
+    "macros",
+] }
+hyper = { version = "1.12.0", default-features = false, features = [
+    "server",
+    "client",
+    "http2",
+    "http1",
+] }
+http = "1.5.0"
+http-body-util = "0.1.5"
+bytes = "1.12.2"
+hyper-util = { version = "0.1.21", features = ["tokio", "server"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["fmt", "json"] }
+toml = "1.2.2"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "postgres",
+    "migrate",
+    "tls-none",
+] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging"] }
+webpki-roots = "1.0.12"
+h2 = "0.4.20"
+x509-cert = { version = "0.3.1", default-features = false, features = [
+    "builder",
+    "pem",
+    "std",
+] }
+proptest = "1.12.0"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

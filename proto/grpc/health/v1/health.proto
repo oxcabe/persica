@@ -1,0 +1,40 @@
+// Standard gRPC Health Checking Protocol unary probe contract.
+//
+// The isolated administrative listener serves the unary Check RPC on
+// /grpc.health.v1.Health/Check. Streaming Watch RPCs are omitted so health
+// probes remain bounded and stateless. This file carries zero external imports
+// so protoc and grpcurl compile it offline without additional include paths.
+
+syntax = "proto3";
+
+package grpc.health.v1;
+
+// Standard gRPC health check service for unary liveness and readiness probes.
+service Health {
+  // Reports the serving status of the server or one named service.
+  rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+}
+
+// Request message identifying the service name to inspect.
+message HealthCheckRequest {
+  // Target service name. An empty string queries overall server health.
+  string service = 1;
+}
+
+// Response message reporting the current serving state.
+message HealthCheckResponse {
+  // Standard gRPC health serving status values.
+  enum ServingStatus {
+    // Serving status is unknown.
+    UNKNOWN = 0;
+    // The queried service is healthy and accepting requests.
+    SERVING = 1;
+    // The queried service is not currently serving requests.
+    NOT_SERVING = 2;
+    // Reserved for streaming Watch responses; never returned by unary Check.
+    SERVICE_UNKNOWN = 3;
+  }
+
+  // Current serving state of the queried service.
+  ServingStatus status = 1;
+}

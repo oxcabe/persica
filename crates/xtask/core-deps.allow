@@ -1,0 +1,102 @@
+# The exact transitive dependency set of `carozo`, for the normal and build
+# dependency kinds across all targets. `cargo xtask gate-deps` fails closed when
+# this file differs from `cargo tree -p carozo --edges normal,build --target all`.
+#
+# One crate name per line, with no version. Cargo.lock pins versions. Add a
+# line only when the new dependency has a row in docs/reference/dependencies.md
+# and a design review, because docs/architecture/ports-and-adapters.md confines
+# every driver, runtime, and vendor to the server. A line for a transitive crate
+# arrives with the row for the direct dependency that pulls it.
+#
+# A section names the direct dependency whose row added its crates, and the
+# names inside a section are sorted. ADR 0001 states why the second section
+# exists.
+
+# The direct dependencies that the crate declared before the authorization use
+# case.
+base64
+itoa
+jiff
+jiff-core
+jiff-static
+memchr
+portable-atomic
+portable-atomic-util
+proc-macro2
+quote
+serde
+serde_core
+serde_derive
+serde_json
+syn
+thiserror
+thiserror-impl
+unicode-ident
+zeroize
+zmij
+
+# `carozo-crypto`, which the PKCE derivation reaches for SHA-256. The crate names
+# no cryptographic library, so every library that the tree holds arrives here.
+# `rand_core` is an interface and carries no entropy source, and the gate
+# refuses `getrandom` and `rand` in the feature-expanded tree.
+argon2
+autocfg
+base16ct
+base64ct
+blake2
+block-buffer
+carozo-crypto
+cfg-if
+cmov
+const-oid
+cpubits
+cpufeatures
+crypto-bigint
+crypto-common
+crypto-primes
+ctutils
+curve25519-dalek
+curve25519-dalek-derive
+der
+digest
+ecdsa
+ed25519
+ed25519-dalek
+elliptic-curve
+ff
+fiat-crypto
+group
+hmac
+hybrid-array
+keccak
+libc
+ml-dsa
+module-lattice
+num-traits
+p256
+p384
+password-hash
+pem-rfc7468
+phc
+pkcs1
+pkcs8
+primefield
+primeorder
+rand_core
+rfc6979
+rsa
+rustc_version
+sec1
+semver
+sha1
+sha2
+shake
+signature
+spki
+sponge-cursor
+typenum
+wnaf
+
+# Declared by `carozo` alone, for the constant-time comparison that the PKCE
+# derivation needs. `carozo-crypto` reaches the same crate through `p256`.
+subtle

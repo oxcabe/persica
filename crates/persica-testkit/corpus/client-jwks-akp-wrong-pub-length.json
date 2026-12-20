@@ -1,0 +1,10 @@
+{
+  "keys": [
+    {
+      "kty": "AKP",
+      "alg": "ML-DSA-65",
+      "pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "kid": "akp-short-pub-1"
+    }
+  ]
+}

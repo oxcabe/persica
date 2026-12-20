@@ -1,0 +1,30 @@
+nextest-version = "0.9.149"
+
+[test-groups.postgres]
+max-threads = 1
+
+[test-groups.heavy-e2e]
+max-threads = 4
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
+leak-timeout = { period = "500ms", result = "fail" }
+
+[[profile.default.overrides]]
+filter = 'binary(=postgres_conformance) | binary(=e2e_persistence_pg) | test(postgres)'
+test-group = 'postgres'
+
+[[profile.default.overrides]]
+filter = 'binary(=e2e_protocols) | binary(=e2e_operations) | binary(=e2e_mfa) | binary(=e2e_services_dpop) | binary(=e2e_workloads) | binary(=e2e_mcp_agents)'
+test-group = 'heavy-e2e'
+
+[[profile.default.overrides]]
+filter = 'binary(=fuzz_targets)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[profile.ci]
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+failure-output = "immediate-final"

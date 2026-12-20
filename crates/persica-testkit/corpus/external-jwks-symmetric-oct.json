@@ -1,0 +1,9 @@
+{
+  "keys": [
+    {
+      "kid": "ext-oct-1",
+      "kty": "oct",
+      "use": "sig"
+    }
+  ]
+}

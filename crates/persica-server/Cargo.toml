@@ -1,0 +1,60 @@
+[package]
+name = "persica-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[[bin]]
+name = "persica"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+bytes.workspace = true
+carozo = { path = "../carozo" }
+carozo-crypto = { path = "../carozo-crypto" }
+getrandom.workspace = true
+hkdf.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+p256.workspace = true
+p384.workspace = true
+persica-tls = { path = "../persica-tls" }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webpki-roots.workspace = true
+x509-cert.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The tests drive a real socket, and the token body limit needs an HTTP/2 client
+# that sends a body, which the key set and discovery checks never do.
+tokio = { workspace = true, features = ["io-util"] }
+h2.workspace = true
+persica-testkit = { path = "../persica-testkit" }
+proptest.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+# The file system, the clock, the process, and the environment are this crate's work,
+# so the ambient-authority list applies to the core and the crypto crate instead.
+disallowed_methods = "allow"

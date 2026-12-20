@@ -1,0 +1,993 @@
+// Canonical Proto3 contract for the isolated administrative gRPC API.
+//
+// This schema provides unary parity with the /admin/v1/* HTTP endpoints served
+// on the isolated administrative listener. Every RPC enforces per-peer rate
+// limiting and constant-time bearer token verification on the authorization
+// metadata header before reaching domain logic.
+//
+// Security invariants:
+// - Responses never return client secret verifiers, Argon2id credential
+//   verifiers, TOTP shared secrets, recovery-code digests, or private signing
+//   key material.
+// - Closed enums reserve value 0 as *_UNSPECIFIED so omitted required fields
+//   fail validation explicitly.
+// - All timestamps use signed 64-bit Unix epoch milliseconds (*_ms).
+// - This file carries zero external well-known type imports so protoc and
+//   grpcurl compile it offline without additional include paths.
+//
+// Standard gRPC health probing uses the unary grpc.health.v1.Health/Check RPC
+// defined in proto/grpc/health/v1/health.proto.
+
+syntax = "proto3";
+
+package persica.admin.v1;
+
+// Administrative control plane served on the isolated administrative listener.
+service AdminService {
+  // Registers a new OAuth 2.1 client atomically.
+  rpc CreateClient(CreateClientRequest) returns (CreateClientResponse);
+
+  // Creates a new OAuth 2.1 client or replaces an existing one atomically.
+  rpc PutClient(PutClientRequest) returns (PutClientResponse);
+
+  // Retrieves one registered client by exact client identifier.
+  rpc GetClient(GetClientRequest) returns (GetClientResponse);
+
+  // Lists a bounded page of registered clients ordered by client identifier.
+  rpc ListClients(ListClientsRequest) returns (ListClientsResponse);
+
+  // Deletes one registered client by exact client identifier.
+  rpc DeleteClient(DeleteClientRequest) returns (DeleteClientResponse);
+
+  // Atomically replaces the public JWK Set of a private_key_jwt client.
+  rpc UpdateClientJwks(UpdateClientJwksRequest) returns (UpdateClientJwksResponse);
+
+  // Updates a client's operational lifecycle status and atomically revokes active grants on suspension.
+  rpc SetClientStatus(SetClientStatusRequest) returns (SetClientStatusResponse);
+
+  // Registers a new external trusted issuer federation policy atomically.
+  rpc CreateTrustedIssuer(CreateTrustedIssuerRequest) returns (CreateTrustedIssuerResponse);
+
+  // Creates a new external trusted issuer policy or replaces an existing one atomically.
+  rpc PutTrustedIssuer(PutTrustedIssuerRequest) returns (PutTrustedIssuerResponse);
+
+  // Retrieves one registered external trusted issuer policy by exact identifier.
+  rpc GetTrustedIssuer(GetTrustedIssuerRequest) returns (GetTrustedIssuerResponse);
+
+  // Lists a bounded page of external trusted issuer policies ordered by identifier.
+  rpc ListTrustedIssuers(ListTrustedIssuersRequest) returns (ListTrustedIssuersResponse);
+
+  // Deletes one registered external trusted issuer policy by exact identifier.
+  rpc DeleteTrustedIssuer(DeleteTrustedIssuerRequest) returns (DeleteTrustedIssuerResponse);
+
+  // Registers a new principal and Argon2id credential verifier atomically.
+  rpc CreatePrincipal(CreatePrincipalRequest) returns (CreatePrincipalResponse);
+
+  // Creates a new principal or updates an existing one atomically.
+  rpc PutPrincipal(PutPrincipalRequest) returns (PutPrincipalResponse);
+
+  // Retrieves one registered principal by exact subject identifier.
+  rpc GetPrincipal(GetPrincipalRequest) returns (GetPrincipalResponse);
+
+  // Lists a bounded page of registered principals ordered by subject identifier.
+  rpc ListPrincipals(ListPrincipalsRequest) returns (ListPrincipalsResponse);
+
+  // Deletes one principal and its credential verifier atomically.
+  rpc DeletePrincipal(DeletePrincipalRequest) returns (DeletePrincipalResponse);
+
+  // Lists non-secret metadata for all authentication factors enrolled by a principal.
+  rpc ListPrincipalFactors(ListPrincipalFactorsRequest) returns (ListPrincipalFactorsResponse);
+
+  // Deletes one enrolled WebAuthn passkey credential for a principal.
+  rpc DeletePrincipalPasskey(DeletePrincipalPasskeyRequest) returns (DeletePrincipalPasskeyResponse);
+
+  // Deletes the enrolled TOTP factor and all remaining recovery codes for a principal.
+  rpc DeletePrincipalTotp(DeletePrincipalTotpRequest) returns (DeletePrincipalTotpResponse);
+
+  // Clears any active sign-in lockout window for a principal name.
+  rpc ClearLockout(ClearLockoutRequest) returns (ClearLockoutResponse);
+
+  // Returns the current signing key ring snapshot and active key identifier.
+  rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
+
+  // Stages a signing key from disk for publication without signing tokens yet.
+  rpc StageKey(StageKeyRequest) returns (StageKeyResponse);
+
+  // Promotes a staged signing key to active and moves the prior active key to verify-only.
+  rpc PromoteKey(PromoteKeyRequest) returns (PromoteKeyResponse);
+
+  // Retires a verify-only signing key after its retention window elapses.
+  rpc RetireKey(RetireKeyRequest) returns (RetireKeyResponse);
+
+  // Queries a bounded page of sequenced security audit records.
+  rpc QueryAudit(QueryAuditRequest) returns (QueryAuditResponse);
+
+  // Returns non-secret metadata for the active TLS leaf certificate chain.
+  rpc GetTlsCertificate(GetTlsCertificateRequest) returns (GetTlsCertificateResponse);
+
+  // Reloads or rotates the active TLS certificate pair and returns its metadata.
+  rpc ReloadTlsCertificate(ReloadTlsCertificateRequest) returns (ReloadTlsCertificateResponse);
+}
+
+// Application category governing OAuth 2.1 redirect URI validation rules.
+enum ClientType {
+  // Unspecified client type; validation rejects this value.
+  CLIENT_TYPE_UNSPECIFIED = 0;
+  // Native application installed on a user device (RFC 8252).
+  CLIENT_TYPE_NATIVE = 1;
+  // Browser-hosted web application requiring HTTPS redirect URIs.
+  CLIENT_TYPE_WEB = 2;
+}
+
+// Client authentication method enforced at back-channel endpoints.
+enum ClientAuthMethod {
+  // Unspecified authentication method; validation rejects this value.
+  CLIENT_AUTH_METHOD_UNSPECIFIED = 0;
+  // Public client without a back-channel credential.
+  CLIENT_AUTH_METHOD_NONE = 1;
+  // Confidential client authenticating with HTTP Basic and a hashed secret.
+  CLIENT_AUTH_METHOD_CLIENT_SECRET_BASIC = 2;
+  // Confidential client authenticating with signed JWT assertions (RFC 7523).
+  CLIENT_AUTH_METHOD_PRIVATE_KEY_JWT = 3;
+  // Confidential client authenticating with PKI mutual TLS (RFC 8705 section 2.1).
+  CLIENT_AUTH_METHOD_TLS_CLIENT_AUTH = 4;
+  // Confidential client authenticating with pinned self-signed mutual TLS (RFC 8705 section 2.2).
+  CLIENT_AUTH_METHOD_SELF_SIGNED_TLS_CLIENT_AUTH = 5;
+  // Secretless workload client authenticating through a registered external trusted issuer assertion.
+  CLIENT_AUTH_METHOD_FEDERATED_JWT = 6;
+}
+
+// OAuth 2.1 grant type authorized for a registered client or external trusted issuer.
+enum GrantType {
+  // Unspecified grant type; validation rejects this value.
+  GRANT_TYPE_UNSPECIFIED = 0;
+  // Interactive authorization code grant with PKCE.
+  GRANT_TYPE_AUTHORIZATION_CODE = 1;
+  // Refresh token rotation grant.
+  GRANT_TYPE_REFRESH_TOKEN = 2;
+  // Confidential service-to-service client credentials grant.
+  GRANT_TYPE_CLIENT_CREDENTIALS = 3;
+  // RFC 8693 delegation-only token exchange grant.
+  GRANT_TYPE_TOKEN_EXCHANGE = 4;
+  // RFC 7523 section 2.1 JWT bearer assertion grant.
+  GRANT_TYPE_JWT_BEARER = 5;
+  // Identity Assertion Authorization Grant (ID-JAG) trusted issuer grant.
+  GRANT_TYPE_ID_JAG = 6;
+}
+
+// Operational lifecycle status of one registered OAuth 2.1 client.
+enum ClientStatus {
+  // Unspecified client status; validation rejects this value.
+  CLIENT_STATUS_UNSPECIFIED = 0;
+  // Client is active and permitted to authenticate and issue tokens.
+  CLIENT_STATUS_ACTIVE = 1;
+  // Client is suspended and fails closed on every protocol endpoint.
+  CLIENT_STATUS_SUSPENDED = 2;
+}
+
+// Match strategy for validating an external assertion sub claim.
+enum SubjectMatchKind {
+  // Unspecified match kind; validation rejects this value.
+  SUBJECT_MATCH_KIND_UNSPECIFIED = 0;
+  // Exact byte-for-byte subject equality.
+  SUBJECT_MATCH_KIND_EXACT = 1;
+  // Exact byte prefix match on the subject string.
+  SUBJECT_MATCH_KIND_PREFIX = 2;
+  // Matches any validated non-empty external subject string.
+  SUBJECT_MATCH_KIND_ANY = 3;
+}
+
+// Replay protection policy enforced on external federated assertions.
+enum ExternalReplayPolicy {
+  // Unspecified replay policy; defaults to ENFORCE_IF_JTI_PRESENT on create or put.
+  EXTERNAL_REPLAY_POLICY_UNSPECIFIED = 0;
+  // Require a jti claim on every assertion and enforce single use until expiry.
+  EXTERNAL_REPLAY_POLICY_REQUIRE_UNIQUE_JTI = 1;
+  // Enforce single use whenever jti is present and permit short-lived assertions without jti.
+  EXTERNAL_REPLAY_POLICY_ENFORCE_IF_JTI_PRESENT = 2;
+  // Enforce single use on every assertion by recording the domain-separated token digest.
+  EXTERNAL_REPLAY_POLICY_SINGLE_USE_TOKEN_DIGEST = 3;
+}
+
+// Linear match rule for external assertion subjects.
+message SubjectMatchRule {
+  // Match kind (exact, prefix, or any).
+  SubjectMatchKind kind = 1;
+  // Match pattern; required for exact and prefix, omitted for any.
+  optional string value = 2;
+}
+
+// Target Resource Authorization Server policy for Leg 1 ID-JAG issuance.
+message IdJagTarget {
+  // Target Resource Authorization Server issuer URL (aud claim).
+  string target_issuer = 1;
+  // Allowed target resource URIs for this Resource AS.
+  repeated string allowed_resources = 2;
+  // Optional client identifier mapped on the Resource AS.
+  optional string target_client_id = 3;
+  // Maximum allowed scope tokens for this target.
+  repeated string allowed_scopes = 4;
+  // Maximum ID-JAG assertion lifetime in seconds (1 to 300).
+  uint64 max_lifetime_seconds = 5;
+}
+
+// Delegation-only RFC 8693 token exchange policy for a workload client.
+message DelegationPolicy {
+  // Permits locally issued access tokens as subject_token.
+  bool allow_local_subject_tokens = 1;
+  // External trusted issuer identifiers authorized as subject_token issuers.
+  repeated string allowed_subject_issuers = 2;
+  // Maximum nested act delegation chain depth (1 to 4).
+  uint32 max_actor_depth = 3;
+  // Optional hard maximum exchanged access token lifetime in seconds.
+  optional uint64 max_token_lifetime_seconds = 4;
+  // Optional restricted target audiences for exchanged access tokens.
+  repeated string allowed_target_audiences = 5;
+  // Optional target Resource AS policies authorized for Leg 1 ID-JAG issuance.
+  repeated IdJagTarget id_jag_targets = 6;
+}
+
+// Lifecycle state of one token signing key in the key ring.
+enum KeyStatus {
+  // Unspecified key status; the server never emits this value.
+  KEY_STATUS_UNSPECIFIED = 0;
+  // Published for verification in JWKS before becoming the active signing key.
+  KEY_STATUS_STAGED = 1;
+  // Currently signing newly issued tokens and published in JWKS.
+  KEY_STATUS_ACTIVE = 2;
+  // Retained in JWKS for verification until outstanding tokens expire.
+  KEY_STATUS_VERIFY_ONLY = 3;
+  // Removed from active signing and JWKS publication.
+  KEY_STATUS_RETIRED = 4;
+}
+
+// Non-secret administrative view of one registered OAuth 2.1 client.
+//
+// Security invariant: this message never carries a client secret verifier or
+// any private key parameter.
+message Client {
+  // Unique client identifier (1 to 64 unreserved RFC 3986 ASCII bytes).
+  string identifier = 1;
+  // Application category governing redirect URI validation.
+  ClientType client_type = 2;
+  // Registered back-channel authentication method.
+  ClientAuthMethod auth_method = 3;
+  // Indicates whether the client authenticates confidentially.
+  bool confidential = 4;
+  // Registered authorization redirect URIs.
+  repeated string redirect_uris = 5;
+  // Registered RP-initiated post-logout redirect URIs.
+  repeated string post_logout_redirect_uris = 6;
+  // Maximum scope tokens that the client can request.
+  repeated string scopes = 7;
+  // Resource audiences carried on issued access tokens.
+  repeated string audience = 8;
+  // Authorized OAuth 2.1 grant types in canonical order.
+  repeated GrantType grant_types = 9;
+  // Per-client access-token lifetime override in seconds, when configured.
+  optional uint64 access_token_lifetime_seconds = 10;
+  // Indicates whether this client issues refresh tokens.
+  bool issue_refresh_tokens = 11;
+  // Resource audiences that this confidential client can introspect.
+  repeated string introspect_audiences = 12;
+  // Requires RFC 9126 Pushed Authorization Requests for interactive flows.
+  bool require_pushed_authorization_requests = 13;
+  // Requires RFC 9449 DPoP proof-of-possession binding on access tokens.
+  bool dpop_bound_access_tokens = 14;
+  // Canonical public RFC 7517 JWK Set JSON document for private_key_jwt clients.
+  optional string jwks_json = 15;
+  // Requires RFC 8705 section 3 mutual TLS certificate-bound access tokens (cnf.x5t#S256).
+  bool tls_client_certificate_bound_access_tokens = 16;
+  // Expected RFC 4514 certificate subject DN for tls_client_auth clients.
+  optional string tls_client_auth_subject_dn = 17;
+  // Expected DNS SAN for tls_client_auth clients.
+  optional string tls_client_auth_san_dns = 18;
+  // Expected URI SAN (including spiffe://) for tls_client_auth clients.
+  optional string tls_client_auth_san_uri = 19;
+  // Expected IP address SAN for tls_client_auth clients.
+  optional string tls_client_auth_san_ip = 20;
+  // Expected email SAN for tls_client_auth clients.
+  optional string tls_client_auth_san_email = 21;
+  // Pinned canonical base64url SHA-256 certificate thumbprints for self_signed_tls_client_auth.
+  repeated string mtls_cert_thumbprints = 22;
+  // Registered trusted issuer identifier bound to federated_jwt workload clients.
+  optional string federated_issuer_id = 23;
+  // Subject match rule bound to federated_jwt workload clients.
+  optional SubjectMatchRule federated_subject_match = 24;
+  // Operational lifecycle status of this client.
+  ClientStatus status = 25;
+  // Optional ephemeral expiration timestamp in Unix epoch milliseconds.
+  optional int64 expires_at_ms = 26;
+  // Optional operational owner contact string.
+  optional string owner_contact = 27;
+  // Optional hard maximum access token lifetime ceiling in seconds.
+  optional uint64 max_token_lifetime_seconds = 28;
+  // Optional post-authentication per-minute token issuance quota.
+  optional uint32 tokens_per_minute = 29;
+  // Optional RFC 8693 delegation-only token exchange policy.
+  optional DelegationPolicy delegation_policy = 30;
+  // Allowlisted RFC 9396 authorization_details type identifiers.
+  repeated string authorization_details_types = 31;
+}
+
+// Request message for AdminService.CreateClient.
+message CreateClientRequest {
+  // Unique client identifier (1 to 64 unreserved RFC 3986 ASCII bytes).
+  string identifier = 1;
+  // Application category governing redirect URI validation.
+  ClientType client_type = 2;
+  // Registered authorization redirect URIs; required when authorization_code is enabled.
+  repeated string redirect_uris = 3;
+  // Optional RP-initiated post-logout redirect URIs.
+  repeated string post_logout_redirect_uris = 4;
+  // Non-empty list of scope tokens that the client can request.
+  repeated string scopes = 5;
+  // Non-empty list of resource audiences for issued access tokens.
+  repeated string audience = 6;
+  // Authorized grant types; omits to default to authorization_code and refresh_token.
+  repeated GrantType grant_types = 7;
+  // Optional positive access-token lifetime override in seconds.
+  optional uint64 access_token_lifetime_seconds = 8;
+  // Optional override that enables or disables refresh token issuance.
+  optional bool issue_refresh_tokens = 9;
+  // Optional confidential client authentication credential.
+  // Omitting this field and the mTLS or federation fields registers a public client.
+  oneof auth {
+    // Canonical sha256$<base64url> client secret verifier for client_secret_basic.
+    string secret_verifier = 10;
+    // Public RFC 7517 JWK Set JSON document for private_key_jwt authentication.
+    string jwks_json = 11;
+  }
+  // Optional resource audiences that this confidential client can introspect.
+  repeated string introspect_audiences = 12;
+  // Requires RFC 9126 Pushed Authorization Requests for interactive flows.
+  bool require_pushed_authorization_requests = 13;
+  // Requires RFC 9449 DPoP proof-of-possession binding on access tokens.
+  bool dpop_bound_access_tokens = 14;
+  // Requires RFC 8705 section 3 mutual TLS certificate-bound access tokens.
+  bool tls_client_certificate_bound_access_tokens = 15;
+  // Optional RFC 4514 certificate subject DN for tls_client_auth.
+  optional string tls_client_auth_subject_dn = 16;
+  // Optional DNS SAN for tls_client_auth.
+  optional string tls_client_auth_san_dns = 17;
+  // Optional URI SAN for tls_client_auth.
+  optional string tls_client_auth_san_uri = 18;
+  // Optional IP address SAN for tls_client_auth.
+  optional string tls_client_auth_san_ip = 19;
+  // Optional email SAN for tls_client_auth.
+  optional string tls_client_auth_san_email = 20;
+  // Optional pinned base64url SHA-256 certificate thumbprints for self_signed_tls_client_auth.
+  repeated string mtls_cert_thumbprints = 21;
+  // Optional trusted issuer identifier for secretless federated_jwt authentication.
+  optional string federated_issuer_id = 22;
+  // Optional subject match rule for secretless federated_jwt authentication.
+  optional SubjectMatchRule federated_subject_match = 23;
+  // Optional initial lifecycle status (defaults to CLIENT_STATUS_ACTIVE).
+  optional ClientStatus status = 24;
+  // Optional ephemeral expiration timestamp in Unix epoch milliseconds.
+  optional int64 expires_at_ms = 25;
+  // Optional operational owner contact string.
+  optional string owner_contact = 26;
+  // Optional hard maximum access token lifetime ceiling in seconds.
+  optional uint64 max_token_lifetime_seconds = 27;
+  // Optional post-authentication per-minute token issuance quota.
+  optional uint32 tokens_per_minute = 28;
+  // Optional RFC 8693 delegation-only token exchange policy.
+  optional DelegationPolicy delegation_policy = 29;
+  // Optional allowlisted RFC 9396 authorization_details type identifiers.
+  repeated string authorization_details_types = 30;
+}
+
+// Response message for AdminService.CreateClient.
+message CreateClientResponse {
+  // Newly registered client representation without secret material.
+  Client client = 1;
+}
+
+// Request message for AdminService.PutClient.
+message PutClientRequest {
+  // Unique client identifier (1 to 64 unreserved RFC 3986 ASCII bytes).
+  string identifier = 1;
+  // Application category governing redirect URI validation.
+  ClientType client_type = 2;
+  // Registered authorization redirect URIs; required when authorization_code is enabled.
+  repeated string redirect_uris = 3;
+  // Optional RP-initiated post-logout redirect URIs.
+  repeated string post_logout_redirect_uris = 4;
+  // Non-empty list of scope tokens that the client can request.
+  repeated string scopes = 5;
+  // Non-empty list of resource audiences for issued access tokens.
+  repeated string audience = 6;
+  // Authorized grant types; omits to default to authorization_code and refresh_token.
+  repeated GrantType grant_types = 7;
+  // Optional positive access-token lifetime override in seconds.
+  optional uint64 access_token_lifetime_seconds = 8;
+  // Optional override that enables or disables refresh token issuance.
+  optional bool issue_refresh_tokens = 9;
+  // Optional confidential client authentication credential.
+  // Omitting this field and the mTLS or federation fields configures a public client.
+  oneof auth {
+    // Canonical sha256$<base64url> client secret verifier for client_secret_basic.
+    string secret_verifier = 10;
+    // Public RFC 7517 JWK Set JSON document for private_key_jwt authentication.
+    string jwks_json = 11;
+  }
+  // Optional resource audiences that this confidential client can introspect.
+  repeated string introspect_audiences = 12;
+  // Requires RFC 9126 Pushed Authorization Requests for interactive flows.
+  bool require_pushed_authorization_requests = 13;
+  // Requires RFC 9449 DPoP proof-of-possession binding on access tokens.
+  bool dpop_bound_access_tokens = 14;
+  // Requires RFC 8705 section 3 mutual TLS certificate-bound access tokens.
+  bool tls_client_certificate_bound_access_tokens = 15;
+  // Optional RFC 4514 certificate subject DN for tls_client_auth.
+  optional string tls_client_auth_subject_dn = 16;
+  // Optional DNS SAN for tls_client_auth.
+  optional string tls_client_auth_san_dns = 17;
+  // Optional URI SAN for tls_client_auth.
+  optional string tls_client_auth_san_uri = 18;
+  // Optional IP address SAN for tls_client_auth.
+  optional string tls_client_auth_san_ip = 19;
+  // Optional email SAN for tls_client_auth.
+  optional string tls_client_auth_san_email = 20;
+  // Optional pinned base64url SHA-256 certificate thumbprints for self_signed_tls_client_auth.
+  repeated string mtls_cert_thumbprints = 21;
+  // Optional trusted issuer identifier for secretless federated_jwt authentication.
+  optional string federated_issuer_id = 22;
+  // Optional subject match rule for secretless federated_jwt authentication.
+  optional SubjectMatchRule federated_subject_match = 23;
+  // Optional lifecycle status (defaults to CLIENT_STATUS_ACTIVE).
+  optional ClientStatus status = 24;
+  // Optional ephemeral expiration timestamp in Unix epoch milliseconds.
+  optional int64 expires_at_ms = 25;
+  // Optional operational owner contact string.
+  optional string owner_contact = 26;
+  // Optional hard maximum access token lifetime ceiling in seconds.
+  optional uint64 max_token_lifetime_seconds = 27;
+  // Optional post-authentication per-minute token issuance quota.
+  optional uint32 tokens_per_minute = 28;
+  // Optional RFC 8693 delegation-only token exchange policy.
+  optional DelegationPolicy delegation_policy = 29;
+  // Optional allowlisted RFC 9396 authorization_details type identifiers.
+  repeated string authorization_details_types = 30;
+}
+
+// Response message for AdminService.PutClient.
+message PutClientResponse {
+  // Created or updated client representation without secret material.
+  Client client = 1;
+  // True when a new client was created; false when an existing client was replaced.
+  bool created = 2;
+}
+
+// Request message for AdminService.GetClient.
+message GetClientRequest {
+  // Exact client identifier to retrieve.
+  string identifier = 1;
+}
+
+// Response message for AdminService.GetClient.
+message GetClientResponse {
+  // Registered client representation without secret material.
+  Client client = 1;
+}
+
+// Request message for AdminService.ListClients.
+message ListClientsRequest {
+  // Exclusive client identifier cursor from a previous page.
+  optional string after = 1;
+  // Maximum number of clients to return (1 to 200; server default when omitted).
+  optional uint32 limit = 2;
+}
+
+// Response message for AdminService.ListClients.
+message ListClientsResponse {
+  // Registered clients ordered lexicographically by identifier.
+  repeated Client clients = 1;
+  // Exclusive cursor for fetching the next page when additional clients exist.
+  optional string next_cursor = 2;
+}
+
+// Request message for AdminService.DeleteClient.
+message DeleteClientRequest {
+  // Exact client identifier to delete.
+  string identifier = 1;
+}
+
+// Response message for AdminService.DeleteClient.
+message DeleteClientResponse {}
+
+// Request message for AdminService.UpdateClientJwks.
+message UpdateClientJwksRequest {
+  // Exact client identifier whose public JWK Set this request replaces.
+  string identifier = 1;
+  // Canonical public RFC 7517 JWK Set JSON document (at most 48 KiB and 8 keys).
+  string jwks_json = 2;
+}
+
+// Response message for AdminService.UpdateClientJwks.
+message UpdateClientJwksResponse {
+  // Updated client representation containing the active public JWK Set.
+  Client client = 1;
+}
+
+// Request message for AdminService.SetClientStatus.
+message SetClientStatusRequest {
+  // Exact client identifier whose lifecycle status this request updates.
+  string identifier = 1;
+  // Target lifecycle status (ACTIVE or SUSPENDED).
+  ClientStatus status = 2;
+}
+
+// Response message for AdminService.SetClientStatus.
+message SetClientStatusResponse {
+  // Exact client identifier whose status was updated.
+  string identifier = 1;
+  // Resulting operational lifecycle status.
+  ClientStatus status = 2;
+  // Number of active grants revoked atomically upon suspension.
+  uint64 revoked_grants = 3;
+}
+
+// Non-secret administrative view of one external trusted issuer federation policy.
+message TrustedIssuer {
+  // Unique trusted issuer policy identifier.
+  string id = 1;
+  // Exact external https:// iss URL verified byte for byte.
+  string issuer_url = 2;
+  // Verification key source (either remote https:// jwks_uri or static public JWKS JSON).
+  oneof key_source {
+    // Remote https:// JWKS endpoint URL.
+    string jwks_uri = 3;
+    // Canonical public RFC 7517 JWK Set JSON document.
+    string static_jwks_json = 4;
+  }
+  // Allowed verify-only asymmetric JWS algorithms.
+  repeated string allowed_algorithms = 5;
+  // Additional accepted aud claim values.
+  repeated string accepted_audiences = 6;
+  // Authorized external federation grant types (token exchange and jwt-bearer).
+  repeated GrantType allowed_grants = 7;
+  // Maximum scope tokens permitted when exchanging assertions from this issuer.
+  repeated string allowed_scopes = 8;
+  // Non-empty list of subject match rules.
+  repeated SubjectMatchRule subject_rules = 9;
+  // Replay protection policy applied to assertions from this issuer.
+  ExternalReplayPolicy replay_policy = 10;
+  // Maximum accepted assertion age in seconds.
+  uint64 max_token_age_seconds = 11;
+  // Indicates whether this trusted issuer policy is active.
+  bool enabled = 12;
+}
+
+// Request message for AdminService.CreateTrustedIssuer.
+message CreateTrustedIssuerRequest {
+  // Unique trusted issuer policy identifier.
+  string id = 1;
+  // Exact external https:// iss URL verified byte for byte.
+  string issuer_url = 2;
+  // Verification key source (required).
+  oneof key_source {
+    // Remote https:// JWKS endpoint URL.
+    string jwks_uri = 3;
+    // Public RFC 7517 JWK Set JSON document.
+    string static_jwks_json = 4;
+  }
+  // Non-empty list of allowed verify-only asymmetric JWS algorithms.
+  repeated string allowed_algorithms = 5;
+  // Optional additional accepted aud claim values.
+  repeated string accepted_audiences = 6;
+  // Non-empty list of authorized external federation grant types.
+  repeated GrantType allowed_grants = 7;
+  // Non-empty list of maximum allowed scope tokens.
+  repeated string allowed_scopes = 8;
+  // Non-empty list of subject match rules.
+  repeated SubjectMatchRule subject_rules = 9;
+  // Optional replay protection policy (defaults to ENFORCE_IF_JTI_PRESENT).
+  ExternalReplayPolicy replay_policy = 10;
+  // Optional maximum assertion age in seconds (defaults to 3600).
+  optional uint64 max_token_age_seconds = 11;
+  // Optional enabled flag (defaults to true).
+  optional bool enabled = 12;
+}
+
+// Response message for AdminService.CreateTrustedIssuer.
+message CreateTrustedIssuerResponse {
+  // Newly registered external trusted issuer policy.
+  TrustedIssuer trusted_issuer = 1;
+}
+
+// Request message for AdminService.PutTrustedIssuer.
+message PutTrustedIssuerRequest {
+  // Unique trusted issuer policy identifier.
+  string id = 1;
+  // Exact external https:// iss URL verified byte for byte.
+  string issuer_url = 2;
+  // Verification key source (required).
+  oneof key_source {
+    // Remote https:// JWKS endpoint URL.
+    string jwks_uri = 3;
+    // Public RFC 7517 JWK Set JSON document.
+    string static_jwks_json = 4;
+  }
+  // Non-empty list of allowed verify-only asymmetric JWS algorithms.
+  repeated string allowed_algorithms = 5;
+  // Optional additional accepted aud claim values.
+  repeated string accepted_audiences = 6;
+  // Non-empty list of authorized external federation grant types.
+  repeated GrantType allowed_grants = 7;
+  // Non-empty list of maximum allowed scope tokens.
+  repeated string allowed_scopes = 8;
+  // Non-empty list of subject match rules.
+  repeated SubjectMatchRule subject_rules = 9;
+  // Optional replay protection policy (defaults to ENFORCE_IF_JTI_PRESENT).
+  ExternalReplayPolicy replay_policy = 10;
+  // Optional maximum assertion age in seconds (defaults to 3600).
+  optional uint64 max_token_age_seconds = 11;
+  // Optional enabled flag (defaults to true).
+  optional bool enabled = 12;
+}
+
+// Response message for AdminService.PutTrustedIssuer.
+message PutTrustedIssuerResponse {
+  // Created or updated external trusted issuer policy.
+  TrustedIssuer trusted_issuer = 1;
+  // True when a new policy was created; false when an existing policy was replaced.
+  bool created = 2;
+}
+
+// Request message for AdminService.GetTrustedIssuer.
+message GetTrustedIssuerRequest {
+  // Exact trusted issuer identifier to retrieve.
+  string id = 1;
+}
+
+// Response message for AdminService.GetTrustedIssuer.
+message GetTrustedIssuerResponse {
+  // Registered external trusted issuer policy.
+  TrustedIssuer trusted_issuer = 1;
+}
+
+// Request message for AdminService.ListTrustedIssuers.
+message ListTrustedIssuersRequest {
+  // Exclusive trusted issuer identifier cursor from a previous page.
+  optional string after = 1;
+  // Maximum number of trusted issuers to return (1 to 200; server default when omitted).
+  optional uint32 limit = 2;
+}
+
+// Response message for AdminService.ListTrustedIssuers.
+message ListTrustedIssuersResponse {
+  // Registered trusted issuer policies ordered lexicographically by identifier.
+  repeated TrustedIssuer trusted_issuers = 1;
+  // Exclusive cursor for fetching the next page when additional policies exist.
+  optional string next_cursor = 2;
+}
+
+// Request message for AdminService.DeleteTrustedIssuer.
+message DeleteTrustedIssuerRequest {
+  // Exact trusted issuer identifier to delete.
+  string id = 1;
+}
+
+// Response message for AdminService.DeleteTrustedIssuer.
+message DeleteTrustedIssuerResponse {}
+
+// Non-secret administrative view of one registered principal.
+//
+// Security invariant: this message never carries an Argon2id credential
+// verifier or any multi-factor secret material.
+message Principal {
+  // Immutable unique subject identifier (OIDC sub claim).
+  string subject = 1;
+  // Unique sign-in name for the principal.
+  string name = 2;
+  // Optional human-readable display name.
+  optional string display_name = 3;
+  // Optional email address claim.
+  optional string email = 4;
+  // Indicates whether the principal email address is verified.
+  bool email_verified = 5;
+}
+
+// Request message for AdminService.CreatePrincipal.
+message CreatePrincipalRequest {
+  // Immutable unique subject identifier.
+  string subject = 1;
+  // Unique sign-in name for the principal.
+  string name = 2;
+  // Argon2id version 19 PHC string verifier.
+  string verifier = 3;
+  // Optional human-readable display name.
+  optional string display_name = 4;
+  // Optional email address claim.
+  optional string email = 5;
+  // Optional email verification flag; requires an email address when true.
+  optional bool email_verified = 6;
+}
+
+// Response message for AdminService.CreatePrincipal.
+message CreatePrincipalResponse {
+  // Newly registered principal representation without its credential verifier.
+  Principal principal = 1;
+}
+
+// Request message for AdminService.PutPrincipal.
+message PutPrincipalRequest {
+  // Immutable unique subject identifier.
+  string subject = 1;
+  // Unique sign-in name for the principal.
+  string name = 2;
+  // Optional Argon2id version 19 PHC string verifier. Required on creation; omit to preserve existing password on update.
+  optional string verifier = 3;
+  // Optional human-readable display name.
+  optional string display_name = 4;
+  // Optional email address claim.
+  optional string email = 5;
+  // Optional email verification flag; requires an email address when true.
+  optional bool email_verified = 6;
+}
+
+// Response message for AdminService.PutPrincipal.
+message PutPrincipalResponse {
+  // Created or updated principal representation without its credential verifier.
+  Principal principal = 1;
+  // True when a new principal was created; false when an existing principal was updated.
+  bool created = 2;
+}
+
+// Request message for AdminService.GetPrincipal.
+message GetPrincipalRequest {
+  // Exact principal subject identifier to retrieve.
+  string subject = 1;
+}
+
+// Response message for AdminService.GetPrincipal.
+message GetPrincipalResponse {
+  // Registered principal representation without its credential verifier.
+  Principal principal = 1;
+}
+
+// Request message for AdminService.ListPrincipals.
+message ListPrincipalsRequest {
+  // Exclusive subject identifier cursor from a previous page.
+  optional string after = 1;
+  // Maximum number of principals to return (1 to 200; server default when omitted).
+  optional uint32 limit = 2;
+}
+
+// Response message for AdminService.ListPrincipals.
+message ListPrincipalsResponse {
+  // Registered principals ordered lexicographically by subject identifier.
+  repeated Principal principals = 1;
+  // Exclusive cursor for fetching the next page when additional principals exist.
+  optional string next_cursor = 2;
+}
+
+// Request message for AdminService.DeletePrincipal.
+message DeletePrincipalRequest {
+  // Exact principal subject identifier to delete.
+  string subject = 1;
+}
+
+// Response message for AdminService.DeletePrincipal.
+message DeletePrincipalResponse {}
+
+// Non-secret summary of an enrolled RFC 6238 TOTP factor.
+//
+// Security invariant: this message never carries the shared TOTP secret or
+// single-use recovery-code digests.
+message TotpFactorSummary {
+  // Canonical HMAC hash label for the enrolled TOTP factor ("SHA1" or "SHA256").
+  string algorithm = 1;
+  // Count of unused single-use recovery codes remaining for this factor.
+  uint32 recovery_codes_remaining = 2;
+}
+
+// Non-secret metadata for one enrolled WebAuthn passkey credential.
+//
+// Security invariant: this message never carries raw COSE public key
+// coordinates or private key material.
+message PasskeySummary {
+  // Canonical unpadded base64url credential identifier.
+  string credential_id = 1;
+  // Canonical COSE signature algorithm label ("ES256" or "Ed25519").
+  string algorithm = 2;
+  // Highest verified monotonic authenticator signature counter.
+  uint32 sign_count = 3;
+  // Enrollment timestamp in Unix epoch milliseconds.
+  int64 created_at_ms = 4;
+  // Most recent successful assertion timestamp in Unix epoch milliseconds.
+  optional int64 last_used_at_ms = 5;
+  // Human-readable passkey label.
+  string label = 6;
+}
+
+// Non-secret summary of all authentication factors enrolled by one principal.
+message PrincipalFactors {
+  // Enrolled TOTP factor summary; absent when the principal has no enrolled TOTP factor.
+  optional TotpFactorSummary totp = 1;
+  // Enrolled WebAuthn passkey credentials belonging to the principal.
+  repeated PasskeySummary passkeys = 2;
+}
+
+// Request message for AdminService.ListPrincipalFactors.
+message ListPrincipalFactorsRequest {
+  // Exact principal subject identifier to inspect.
+  string subject = 1;
+}
+
+// Response message for AdminService.ListPrincipalFactors.
+message ListPrincipalFactorsResponse {
+  // Non-secret factor summary for the requested principal.
+  PrincipalFactors factors = 1;
+}
+
+// Request message for AdminService.DeletePrincipalPasskey.
+message DeletePrincipalPasskeyRequest {
+  // Exact principal subject identifier owning the passkey.
+  string subject = 1;
+  // Canonical unpadded base64url WebAuthn credential identifier to remove.
+  string credential_id = 2;
+}
+
+// Response message for AdminService.DeletePrincipalPasskey.
+message DeletePrincipalPasskeyResponse {}
+
+// Request message for AdminService.DeletePrincipalTotp.
+message DeletePrincipalTotpRequest {
+  // Exact principal subject identifier whose TOTP factor this request removes.
+  string subject = 1;
+}
+
+// Response message for AdminService.DeletePrincipalTotp.
+message DeletePrincipalTotpResponse {}
+
+// Request message for AdminService.ClearLockout.
+message ClearLockoutRequest {
+  // Principal sign-in name whose active lockout window this request clears.
+  string name = 1;
+}
+
+// Response message for AdminService.ClearLockout.
+message ClearLockoutResponse {}
+
+// Non-secret metadata for one signing key in the server key ring.
+message KeyEntry {
+  // Unique JWK key identifier (kid).
+  string kid = 1;
+  // Fully specified JWS algorithm identifier (for example, ES256, Ed25519, ES384, or ML-DSA-65).
+  string algorithm = 2;
+  // Current lifecycle state of the signing key.
+  KeyStatus status = 3;
+  // Key creation timestamp in Unix epoch milliseconds.
+  int64 created_at_ms = 4;
+  // Timestamp when the key entered ACTIVE status, in Unix epoch milliseconds.
+  optional int64 activated_at_ms = 5;
+  // Timestamp when the key left ACTIVE status, in Unix epoch milliseconds.
+  optional int64 deactivated_at_ms = 6;
+  // Earliest timestamp when a VERIFY_ONLY key can retire, in Unix epoch milliseconds.
+  optional int64 retire_at_ms = 7;
+  // Timestamp when the key entered RETIRED status, in Unix epoch milliseconds.
+  optional int64 retired_at_ms = 8;
+}
+
+// Request message for AdminService.ListKeys.
+message ListKeysRequest {}
+
+// Response message for AdminService.ListKeys.
+message ListKeysResponse {
+  // Identifier of the currently active signing key.
+  string active_kid = 1;
+  // All signing keys tracked by the key ring.
+  repeated KeyEntry keys = 2;
+}
+
+// Request message for AdminService.StageKey.
+message StageKeyRequest {
+  // Key identifier corresponding to the key file to stage from disk.
+  string kid = 1;
+}
+
+// Response message for AdminService.StageKey.
+message StageKeyResponse {
+  // Identifier of the currently active signing key.
+  string active_kid = 1;
+  // Updated key ring snapshot after staging the requested key.
+  repeated KeyEntry keys = 2;
+}
+
+// Request message for AdminService.PromoteKey.
+message PromoteKeyRequest {
+  // Staged key identifier to promote to active signing.
+  string kid = 1;
+}
+
+// Response message for AdminService.PromoteKey.
+message PromoteKeyResponse {
+  // Identifier of the newly active signing key.
+  string active_kid = 1;
+  // Updated key ring snapshot after promoting the requested key.
+  repeated KeyEntry keys = 2;
+}
+
+// Request message for AdminService.RetireKey.
+message RetireKeyRequest {
+  // Verify-only key identifier to retire.
+  string kid = 1;
+}
+
+// Response message for AdminService.RetireKey.
+message RetireKeyResponse {
+  // Identifier of the currently active signing key.
+  string active_kid = 1;
+  // Updated key ring snapshot after retiring the requested key.
+  repeated KeyEntry keys = 2;
+}
+
+// One persisted, monotonically sequenced security audit record.
+//
+// Security invariant: records carry only typed domain identifiers and never
+// store credentials, tokens, or raw request payloads.
+message AuditRecord {
+  // Monotonic sequence number assigned by the audit sink.
+  uint64 seq = 1;
+  // Recording timestamp in Unix epoch milliseconds.
+  int64 recorded_at_ms = 2;
+  // Stable closed audit event identifier.
+  string event = 3;
+  // Canonical JSON object containing the typed domain fields for this event.
+  string fields_json = 4;
+}
+
+// Request message for AdminService.QueryAudit.
+message QueryAuditRequest {
+  // Exclusive sequence cursor returning records with seq greater than this value.
+  optional uint64 after_seq = 1;
+  // Optional closed audit event identifier filter.
+  optional string event = 2;
+  // Inclusive lower recording timestamp bound in Unix epoch milliseconds.
+  optional int64 since_ms = 3;
+  // Inclusive upper recording timestamp bound in Unix epoch milliseconds.
+  optional int64 until_ms = 4;
+  // Maximum number of records to return (1 to 200; defaults to 50 when omitted).
+  optional uint32 limit = 5;
+}
+
+// Response message for AdminService.QueryAudit.
+message QueryAuditResponse {
+  // Matching audit records ordered by ascending sequence number.
+  repeated AuditRecord records = 1;
+  // Exclusive sequence cursor for fetching the next page when more records exist.
+  optional uint64 next_cursor = 2;
+}
+
+// Non-secret metadata describing the active TLS 1.3 leaf certificate chain.
+message TlsCertificate {
+  // Lowercase hexadecimal SHA-256 fingerprint of the leaf DER certificate.
+  string fingerprint_sha256 = 1;
+  // Leaf certificate validity start in Unix epoch milliseconds.
+  int64 not_before_ms = 2;
+  // Leaf certificate validity expiration in Unix epoch milliseconds.
+  int64 not_after_ms = 3;
+  // Number of X.509 certificates in the presented certificate chain.
+  uint32 chain_len = 4;
+}
+
+// Request message for AdminService.GetTlsCertificate.
+message GetTlsCertificateRequest {}
+
+// Response message for AdminService.GetTlsCertificate.
+message GetTlsCertificateResponse {
+  // Metadata for the currently installed TLS leaf certificate chain.
+  TlsCertificate certificate = 1;
+}
+
+// Request message for AdminService.ReloadTlsCertificate.
+message ReloadTlsCertificateRequest {}
+
+// Response message for AdminService.ReloadTlsCertificate.
+message ReloadTlsCertificateResponse {
+  // Metadata for the newly loaded or rotated TLS leaf certificate chain.
+  TlsCertificate certificate = 1;
+}

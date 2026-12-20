@@ -1,0 +1,171 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: persica-default-deny
+  namespace: persica-system
+  labels:
+    app.kubernetes.io/part-of: persica
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: persica-policy
+  namespace: persica-system
+  labels:
+    app.kubernetes.io/name: persica
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: persica
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: persica
+      app.kubernetes.io/component: server
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Public OAuth 2.1 and OpenID Connect traffic on port 8080 only.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              iam.example.com/public-ingress: "true"
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Isolated administrative API and Prometheus /metrics on port 8443 only
+    # from labeled management or metrics namespaces and reconciliation jobs.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              iam.example.com/metrics-scraper: "true"
+        - namespaceSelector:
+            matchLabels:
+              iam.example.com/admin-client: "true"
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: persica
+              app.kubernetes.io/component: reconcile
+      ports:
+        - protocol: TCP
+          port: 8443
+  egress:
+    # Cluster DNS resolution.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Managed PostgreSQL TLS endpoint reached exclusively via pg-tls-sidecar.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: database
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # OpenTelemetry OTLP gRPC collector over TLS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: otel-collector
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: persica-migrate-policy
+  namespace: persica-system
+  labels:
+    app.kubernetes.io/name: persica
+    app.kubernetes.io/component: migrate
+    app.kubernetes.io/part-of: persica
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: persica
+      app.kubernetes.io/component: migrate
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: database
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: persica-reconcile-policy
+  namespace: persica-system
+  labels:
+    app.kubernetes.io/name: persica
+    app.kubernetes.io/component: reconcile
+    app.kubernetes.io/part-of: persica
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: persica
+      app.kubernetes.io/component: reconcile
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Reconciliation reaches only the isolated persica admin port and cannot
+    # connect to PostgreSQL directly.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: persica
+              app.kubernetes.io/component: server
+      ports:
+        - protocol: TCP
+          port: 8443

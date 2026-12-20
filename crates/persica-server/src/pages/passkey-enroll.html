@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<link rel="stylesheet" href="/assets/persica.css">{{override_css_link}}
+</head>
+<body>
+<main class="card" data-webauthn-mode="enroll">
+<h1>Enroll passkey</h1>
+<p class="meta">Signed in as <strong>{{subject}}</strong> at {{issuer}}.</p>
+<input type="hidden" id="csrf-token" value="{{csrf}}">
+<div class="field">
+<label for="passkey-label">Passkey label (optional)</label>
+<input id="passkey-label" name="label" type="text" maxlength="128" autocomplete="off">
+</div>
+<button type="button" id="enroll-button" class="btn btn-primary btn-block">Register passkey</button>
+<p id="enroll-status" class="status-text" role="status" aria-live="polite">Select Register passkey to enroll a new passkey.</p>
+</main>
+<script src="/assets/webauthn.js" defer></script>
+</body>
+</html>

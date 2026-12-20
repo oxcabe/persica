@@ -1,0 +1,96 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: persica-reconcile
+  namespace: persica-system
+  labels:
+    app.kubernetes.io/name: persica
+    app.kubernetes.io/component: reconcile
+    app.kubernetes.io/part-of: persica
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: persica
+        app.kubernetes.io/component: reconcile
+        app.kubernetes.io/part-of: persica
+    spec:
+      serviceAccountName: persica-reconcile
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # Runs the same distroless persica image with zero database
+        # credentials, calling only the isolated administrative API over TLS.
+        - name: persica-reconcile
+          image: ghcr.io/example/persica:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - reconcile
+            - --file
+            - /etc/persica/reconcile/reconcile-state.toml
+            - --admin-url
+            - https://persica-admin.persica-system.svc.cluster.local:8443
+            - --admin-token-file
+            - /run/secrets/admin-client/token
+            - --ca-bundle
+            - /etc/persica/tls/ca.crt
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: reconcile-state
+              mountPath: /etc/persica/reconcile
+              readOnly: true
+            - name: admin-ca
+              mountPath: /etc/persica/tls
+              readOnly: true
+            - name: admin-client-token
+              mountPath: /run/secrets/admin-client
+              readOnly: true
+            - name: reconcile-principals
+              mountPath: /run/secrets/reconcile-principals
+              readOnly: true
+      volumes:
+        - name: reconcile-state
+          configMap:
+            name: persica-config
+            defaultMode: 0444
+            items:
+              - key: reconcile-state.toml
+                path: reconcile-state.toml
+        - name: admin-ca
+          configMap:
+            name: persica-trust-bundles
+            defaultMode: 0444
+            items:
+              - key: admin-ca.crt
+                path: ca.crt
+        - name: admin-client-token
+          secret:
+            secretName: persica-admin-client-token
+            defaultMode: 0400
+        - name: reconcile-principals
+          secret:
+            secretName: persica-reconcile-principals
+            defaultMode: 0400

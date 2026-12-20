@@ -1,0 +1,65 @@
+# Sample Enterprise Identity Provider configuration for the two-leg ID-JAG walkthrough.
+
+[server]
+listen = "127.0.0.1:8081"
+issuer = "https://127.0.0.1:8081"
+
+[policy]
+access_token_lifetime_seconds = 300
+refresh_token_lifetime_seconds = 3600
+authorization_code_lifetime_seconds = 60
+id_token_lifetime_seconds = 300
+parked_request_lifetime_seconds = 300
+session_lifetime_seconds = 86400
+
+[keys]
+directory = "fixtures/keys"
+active = "es256-fixture"
+accept_fixture_key = true
+
+[tls]
+certificate = "fixtures/tls/dev-certificate.pem"
+key = "fixtures/tls/dev-key.pem"
+accept_fixture_key = true
+
+[admin]
+listen = "127.0.0.1:8444"
+token_verifier = "fixtures/credentials/admin-token.sha256"
+accept_fixture_token = true
+
+[principals]
+accept_fixture_credential = true
+
+[[principals.accounts]]
+subject = "demo"
+name = "demo"
+verifier = "fixtures/credentials/demo.phc"
+display_name = "Demo User"
+email = "demo@example.test"
+email_verified = true
+
+[[clients]]
+identifier = "mcp-agent-idp"
+client_type = "web"
+secret_verifier = "fixtures/credentials/sample-confidential.sha256"
+accept_fixture_secret = true
+redirect_uris = ["https://127.0.0.1:5174/callback"]
+scopes = ["openid", "mcp:read"]
+audience = ["https://127.0.0.1:9090"]
+authorization_details_types = ["mcp_tool"]
+grant_types = [
+    "authorization_code",
+    "client_credentials",
+    "urn:ietf:params:oauth:grant-type:token-exchange",
+]
+
+[clients.delegation_policy]
+allow_local_subject_tokens = true
+max_actor_depth = 2
+
+[[clients.delegation_policy.id_jag_targets]]
+target_issuer = "https://127.0.0.1:8080"
+allowed_resources = ["https://127.0.0.1:9090"]
+target_client_id = "mcp-agent-rs"
+allowed_scopes = ["mcp:read"]
+max_lifetime_seconds = 120

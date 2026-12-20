@@ -1,0 +1,4 @@
+[keys]
+directory = "fixtures/keys"
+active = "es256-fixture"
+accept_fixture_key = true

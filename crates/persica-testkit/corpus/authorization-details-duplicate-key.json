@@ -1,0 +1,14 @@
+[
+  {
+    "type": "mcp_tool",
+    "locations": [
+      "https://mcp.example.test"
+    ],
+    "actions": [
+      "tools/call"
+    ],
+    "actions": [
+      "tools/admin"
+    ]
+  }
+]

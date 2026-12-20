@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<link rel="stylesheet" href="/assets/persica.css">{{override_css_link}}
+</head>
+<body>
+<main class="card">
+<h1>Sign out</h1>
+<p class="meta">Signed in as <strong>{{subject}}</strong> at {{issuer}}.</p>
+<p>Confirm that you want to end your session.</p>
+<form method="post" action="/oauth2/session/end">
+<input type="hidden" name="token" value="{{token}}">
+<input type="hidden" name="client_id" value="{{client}}">
+<input type="hidden" name="post_logout_redirect_uri" value="{{redirect}}">
+<input type="hidden" name="state" value="{{state}}">
+<div class="actions">
+<button type="submit" name="decision" value="approve" class="btn btn-primary">Sign out</button>
+<button type="submit" name="decision" value="cancel" class="btn btn-secondary">Cancel</button>
+</div>
+</form>
+</main>
+</body>
+</html>

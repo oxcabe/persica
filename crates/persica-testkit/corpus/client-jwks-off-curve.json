@@ -1,0 +1,13 @@
+{
+  "keys": [
+    {
+      "alg": "ES256",
+      "crv": "P-256",
+      "kid": "client-es256-offcurve",
+      "kty": "EC",
+      "use": "sig",
+      "x": "dDGxjwVayHOx63102HFq0ePfBpCLAMwvkBFT-OtkKBg",
+      "y": "SGfA_asznGxJCjmucE0ptbTC8SRDUKKQWWIs9JtCEVQ"
+    }
+  ]
+}

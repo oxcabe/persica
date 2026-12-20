@@ -1,0 +1,21 @@
+{
+  "keys": [
+    {
+      "alg": "ES256",
+      "crv": "P-256",
+      "kid": "client-dup-kid",
+      "kty": "EC",
+      "use": "sig",
+      "x": "dDGxjwVayHOx63102HFq0ePfBpCLAMwvkBFT-OtkKBg",
+      "y": "SGfA_asznGxJCjmucE0ptbTC8SRDUKKQWWIs9JtCEVU"
+    },
+    {
+      "alg": "Ed25519",
+      "crv": "Ed25519",
+      "kid": "client-dup-kid",
+      "kty": "OKP",
+      "use": "sig",
+      "x": "XiEsCYDks5_AlyETSqAhCTdO39JgwNPQPLUByNZUV6k"
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+{
+  "algorithm": "ECDSA",
+  "schema": "ecdsa_p1363_verify_schema.json",
+  "header": [
+    "Offline Project Wycheproof and RFC 6979 Appendix A.2.5 test vectors for ECDSA P-256 with SHA-256 (IEEE P1363 raw r||s format used by JWS ES256)."
+  ],
+  "testGroups": [
+    {
+      "type": "EcdsaP1363Verify",
+      "curve": "secp256r1",
+      "sha": "SHA-256",
+      "uncompressed": "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+      "tests": [
+        {
+          "tcId": 1,
+          "comment": "RFC 6979 A.2.5 valid P-256 signature over 'test' (low-s)",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+          "result": "valid",
+          "flags": []
+        },
+        {
+          "tcId": 2,
+          "comment": "RFC 6979 A.2.5 valid P-256 signature over 'sample' (high-s normalized to low-s)",
+          "msg": "73616d706c65",
+          "sig": "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf37160834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9",
+          "result": "valid",
+          "flags": []
+        },
+        {
+          "tcId": 3,
+          "comment": "RFC 6979 A.2.5 signature over 'sample' with high-s (s > n/2)",
+          "msg": "73616d706c65",
+          "sig": "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8",
+          "result": "valid",
+          "flags": ["HighS"]
+        },
+        {
+          "tcId": 4,
+          "comment": "r == 0",
+          "msg": "74657374",
+          "sig": "0000000000000000000000000000000000000000000000000000000000000000019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+          "result": "invalid",
+          "flags": ["ZeroComponent"]
+        },
+        {
+          "tcId": 5,
+          "comment": "s == 0",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d383670000000000000000000000000000000000000000000000000000000000000000",
+          "result": "invalid",
+          "flags": ["ZeroComponent"]
+        },
+        {
+          "tcId": 6,
+          "comment": "r == 0 and s == 0",
+          "msg": "74657374",
+          "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "result": "invalid",
+          "flags": ["ZeroComponent"]
+        },
+        {
+          "tcId": 7,
+          "comment": "r == n (group order)",
+          "msg": "74657374",
+          "sig": "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+          "result": "invalid",
+          "flags": ["OrderOverflow"]
+        },
+        {
+          "tcId": 8,
+          "comment": "s == n (group order)",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+          "result": "invalid",
+          "flags": ["OrderOverflow"]
+        },
+        {
+          "tcId": 9,
+          "comment": "r == 2^256 - 1",
+          "msg": "74657374",
+          "sig": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+          "result": "invalid",
+          "flags": ["OrderOverflow"]
+        },
+        {
+          "tcId": 10,
+          "comment": "s == 2^256 - 1",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "result": "invalid",
+          "flags": ["OrderOverflow"]
+        },
+        {
+          "tcId": 11,
+          "comment": "modified message (single bit flip)",
+          "msg": "74657375",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        },
+        {
+          "tcId": 12,
+          "comment": "modified r (LSB flipped)",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38366019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        },
+        {
+          "tcId": 13,
+          "comment": "modified s (LSB flipped)",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0082",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        },
+        {
+          "tcId": 14,
+          "comment": "swapped s and r components",
+          "msg": "74657374",
+          "sig": "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        },
+        {
+          "tcId": 15,
+          "comment": "truncated 63-byte signature",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f00",
+          "result": "invalid",
+          "flags": ["InvalidLength"]
+        },
+        {
+          "tcId": 16,
+          "comment": "overlong 65-byte signature with trailing zero",
+          "msg": "74657374",
+          "sig": "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f008300",
+          "result": "invalid",
+          "flags": ["InvalidLength"]
+        }
+      ]
+    }
+  ],
+  "invalidPublicKeys": [
+    {
+      "tcId": 101,
+      "comment": "point at infinity encoded as 0x04 || 0..0",
+      "uncompressed": "0400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "flags": ["OffCurvePoint"]
+    },
+    {
+      "tcId": 102,
+      "comment": "off-curve point (valid x with y incremented by 1)",
+      "uncompressed": "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d446229a",
+      "flags": ["OffCurvePoint"]
+    },
+    {
+      "tcId": 103,
+      "comment": "x coordinate >= field prime p",
+      "uncompressed": "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+      "flags": ["OffCurvePoint"]
+    },
+    {
+      "tcId": 104,
+      "comment": "wrong SEC1 prefix 0x02 (compressed prefix in 65-byte buffer)",
+      "uncompressed": "0260fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+      "flags": ["NonCanonicalPoint"]
+    }
+  ]
+}

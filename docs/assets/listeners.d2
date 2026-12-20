@@ -1,0 +1,51 @@
+direction: right
+
+browsers: "Browsers & Apps" {
+  class: node
+  width: 220
+  height: 70
+  icon: ${icon-dir}/lucide-users.svg
+}
+workloads: "Workloads & SPIFFE" {
+  class: node
+  width: 220
+  height: 70
+  icon: ${icon-dir}/lucide-network.svg
+}
+operators: "Operators & Prometheus" {
+  class: node
+  width: 220
+  height: 70
+  icon: ${icon-dir}/lucide-terminal.svg
+}
+
+persica: "persica-server (TLS 1.3 via persica-tls)" {
+  class: boundary
+
+  public: "Public listener\nOAuth 2.1 & OIDC\nMCP & Login UI" {
+    class: surface
+    width: 225
+  }
+  mtls: "[mtls] listener\nRFC 8705 mTLS\nSPIFFE trust domains" {
+    class: surface
+    width: 225
+  }
+  admin: "[admin] listener\nREST & unary gRPC\n/metrics endpoint" {
+    class: surface
+    width: 225
+  }
+
+  core: "carozo + carozo-crypto\nSans-IO protocol core\nPure-Rust signing" {
+    class: core
+    width: 235
+    height: 112
+  }
+
+  public -> core: {class: edge-solid}
+  mtls -> core: {class: edge-solid}
+  admin -> core: {class: edge-solid}
+}
+
+browsers -> persica.public: "TLS 1.3 h2" {class: edge-solid}
+workloads -> persica.mtls: "TLS 1.3 mTLS" {class: edge-solid}
+operators -> persica.admin: "TLS 1.3 h2" {class: edge-solid}

@@ -1,0 +1,28 @@
+Third-Party Visual Assets and Font Notices (docs/assets/)
+=========================================================
+
+The diagram assets in this directory incorporate open-source icons and
+subsetted webfonts under permissive licenses compatible with Apache-2.0:
+
+1. Lucide Icons (https://lucide.dev, https://github.com/lucide-icons/lucide)
+   License: ISC License (with portions derived from Feather under the MIT License)
+   Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2026 as part
+   of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
+   Contributors 2026.
+
+   Permission to use, copy, modify, and/or distribute this software for any
+   purpose with or without fee is hereby granted, provided that the above
+   copyright notice and this permission notice appear in all copies.
+
+2. Simple Icons — PostgreSQL mark (https://simpleicons.org,
+   https://github.com/simple-icons/simple-icons)
+   License: CC0 1.0 Universal (Public Domain Dedication).
+   Brand trademarks remain the property of their respective owners.
+
+3. IBM Plex Sans & IBM Plex Mono (https://github.com/IBM/plex)
+   License: SIL Open Font License 1.1 (OFL-1.1).
+   Copyright (c) 2017 IBM Corp.
+
+4. Cormorant Garamond (https://github.com/CatharsisFonts/Cormorant)
+   License: SIL Open Font License 1.1 (OFL-1.1).
+   Copyright (c) 2015 The Cormorant Project Authors.

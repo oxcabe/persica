@@ -1,0 +1,42 @@
+[package]
+name = "persica-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+carozo = { path = "../carozo" }
+carozo-crypto = { path = "../carozo-crypto" }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+h2.workspace = true
+http.workspace = true
+openidconnect = { version = "4.1.0", default-features = false }
+p256.workspace = true
+p384.workspace = true
+persica-tls = { path = "../persica-tls" }
+rsa.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-rustls.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+# The file system, the clock, the process, and the environment are this crate's work,
+# so the ambient-authority list applies to the core and the crypto crate instead.
+disallowed_methods = "allow"

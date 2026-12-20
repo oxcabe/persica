@@ -1,0 +1,29 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+carozo = { path = "../carozo" }
+carozo-crypto = { path = "../carozo-crypto" }
+http.workspace = true
+persica-testkit = { path = "../persica-testkit" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+# This automation runner manages local subprocesses, temporary directories,
+# sockets, and filesystem state, so the core ambient-authority list does not
+# apply here.
+disallowed_methods = "allow"

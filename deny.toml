@@ -1,0 +1,152 @@
+# Release dependency policy for the workspace.
+#
+# `cargo xtask release` runs `cargo deny check` (including networked advisories)
+# before a release, while `cargo xtask gate` runs the offline `bans`, `licenses`,
+# and `sources` checks on every change.
+
+[graph]
+# Check every feature of every workspace member, so an optional dependency is
+# covered before the slice that enables it ships.
+all-features = true
+
+[advisories]
+# A yanked crate has no supported version, so the check refuses one.
+yanked = "deny"
+# Each entry below records one finding that the locked graph triggers and that a
+# release cannot avoid without a change outside this file. The reason states the
+# path from a workspace member to the crate and the condition that removes the
+# entry.
+ignore = [
+    # openidconnect 4.1.0 declares rsa 0.9.2 unconditionally, so no feature of
+    # the development client removes it, and Cargo.lock resolves 0.9.10. The
+    # client is a development dependency of persica-testkit, which is unpublished,
+    # so no release target links rsa 0.9. The verification path builds an
+    # RsaPublicKey, so no private key exists for the timing attack to recover.
+    { id = "RUSTSEC-2023-0071", reason = "reaches the graph only through openidconnect, a development dependency of the unpublished persica-testkit, and the client verifies signatures with a public key" },
+    # chrono arrives through oauth2 5.0.0 and openidconnect 4.1.0, both
+    # development dependencies of the unpublished persica-testkit. jiff is the
+    # workspace clock crate, so no release target links chrono.
+    { id = "RUSTSEC-2026-0543", reason = "reaches the graph only through oauth2 and openidconnect, development dependencies of the unpublished persica-testkit" },
+]
+
+[licenses]
+# The allowlist holds the identifiers that the locked graph needs, and each
+# entry names the crate that needs it. `unused-allowed-license` refuses an entry
+# that no crate in the graph requires, so the list cannot grow without evidence.
+confidence-threshold = 0.8
+unused-allowed-license = "deny"
+allow = [
+    # hyper 1.12.0 declares MIT and no other identifier.
+    "MIT",
+    # flagset 0.4.7 declares Apache-2.0 and no other identifier.
+    "Apache-2.0",
+    # rustix 1.1.6 names this exception in its expression, through proptest.
+    "Apache-2.0 WITH LLVM-exception",
+    # fiat-crypto 0.3.0 is the only crate that names this identifier.
+    "BSD-1-Clause",
+    # curve25519-dalek 5.1.0 and x25519-dalek 3.0.0 declare BSD-3-Clause and no
+    # other identifier, through carozo-crypto and persica-tls.
+    "BSD-3-Clause",
+    # rustls-webpki 0.103.17 declares ISC and no other identifier, through
+    # rustls.
+    "ISC",
+    # icu_normalizer 2.4.0 declares Unicode-3.0 and no other identifier,
+    # through idna and url.
+    "Unicode-3.0",
+    # jiff 1.0.1 declares Unlicense or MIT.
+    "Unlicense",
+    # r-efi 6.0.0 is the only crate that names this identifier, through
+    # getrandom.
+    "LGPL-2.1-or-later",
+    # foldhash 0.2.0 declares Zlib, reached through hashbrown 0.16.1 and
+    # sqlx-core 0.9.1.
+    "Zlib",
+    # webpki-roots 1.0.12 declares CDLA-Permissive-2.0 for Mozilla's root set.
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+# A duplicate crate doubles the compile and audit surface, so a duplicate that
+# the graph does not already carry fails the check. A development dependency is
+# counted, because the development graph is part of the audit surface.
+multiple-versions = "deny"
+multiple-versions-include-dev = true
+# A wildcard version requirement accepts every future release, including one
+# that breaks the build or carries an advisory.
+wildcards = "deny"
+# A path dependency inside the workspace carries no version requirement. This
+# option accepts it for a crate that is not published, and refuses it for a
+# crate that is, where the registry would reject the manifest anyway.
+allow-wildcard-paths = true
+highlight = "all"
+# Each entry accepts one duplicate version that the graph carries today, so a
+# version that appears later fails the check and needs a reviewer. The reason
+# names the crate that declares the accepted version.
+skip = [
+    { crate = "base64@0.22.1", reason = "openidconnect 4.1.0 and oauth2 5.0.0 declare base64 0.22, and the workspace declares 0.23" },
+    { crate = "block-buffer@0.10.4", reason = "digest 0.10.7 reaches it through openidconnect 4.1.0, and digest 0.11.3 uses 0.12" },
+    { crate = "const-oid@0.9.6", reason = "der 0.7.10 and rsa 0.9.10 reach it through openidconnect 4.1.0" },
+    { crate = "cpufeatures@0.2.17", reason = "sha2 0.10.9 reaches it through openidconnect 4.1.0, and sha2 0.11.1 uses 0.3" },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10.7 reaches it through openidconnect 4.1.0, and digest 0.11.3 uses 0.2" },
+    { crate = "der@0.7.10", reason = "pkcs8 0.10.2 and rsa 0.9.10 reach it through openidconnect 4.1.0, and der 0.8.3 serves p256" },
+    { crate = "digest@0.10.7", reason = "hmac 0.12.1, rsa 0.9.10, and sha2 0.10.9 reach it through openidconnect 4.1.0, and digest 0.11.3 serves p256" },
+    { crate = "getrandom@0.2.17", reason = "rand 0.8.8 reaches it through openidconnect 4.1.0, and the workspace declares 0.4.3" },
+    { crate = "hashbrown@0.16.1", reason = "sqlx-core 0.9.1 and hashlink 0.11.1 declare hashbrown 0.16, while the workspace lockfile also carries 0.17" },
+    { crate = "hmac@0.12.1", reason = "openidconnect 4.1.0 declares hmac 0.12, and the workspace declares 0.13" },
+    { crate = "pem-rfc7468@0.7.0", reason = "der 0.7.10 reaches it through rsa 0.9.10, and der 0.8.3 uses 1.0" },
+    { crate = "pkcs1@0.7.5", reason = "rsa 0.9.10 declares pkcs1 0.7, and rsa 0.10.0 uses 0.8" },
+    { crate = "pkcs8@0.10.2", reason = "rsa 0.9.10 declares pkcs8 0.10, and carozo-crypto and persica-tls use 0.11" },
+    { crate = "rand@0.8.8", reason = "oauth2 5.0.0 and rsa 0.9.10 declare rand 0.8 through openidconnect 4.1.0, and proptest uses 0.10" },
+    { crate = "rand_core@0.6.4", reason = "rand 0.8.8 reaches it through openidconnect 4.1.0, and rand 0.10.4 uses 0.10" },
+    { crate = "rsa@0.9.10", reason = "openidconnect 4.1.0 declares rsa 0.9, and persica-tls declares 0.10 for verify-only WebPKI chains" },
+    { crate = "sha2@0.10.9", reason = "openidconnect 4.1.0 and oauth2 5.0.0 declare sha2 0.10, and the workspace declares 0.11" },
+    { crate = "signature@2.2.0", reason = "rsa 0.9.10 declares signature 2, and the 0.10 line uses 3" },
+    { crate = "spki@0.7.3", reason = "pkcs1 0.7.5 and pkcs8 0.10.2 reach it through rsa 0.9.10, and the 0.8 line serves p256" },
+    { crate = "syn@2.0.119", reason = "tracing-attributes 0.1.31 declares syn 2, and serde_derive 1.0.229 and displaydoc 0.2.7 declare syn 3" },
+    { crate = "thiserror@1.0.69", reason = "openidconnect 4.1.0 and oauth2 5.0.0 declare thiserror 1, and the workspace declares 2" },
+    { crate = "thiserror-impl@1.0.69", reason = "thiserror 1.0.69 reaches it through openidconnect 4.1.0, and thiserror 2.0.21 uses 2" },
+]
+# Ban error-channel violations, C/assembly build toolchains, foreign TLS or
+# native system libraries, and regular-expression engines across the workspace.
+deny = [
+    { crate = "anyhow", reason = "the workspace enforces two typed error channels (Outcome and Fault) with no untyped error box" },
+    { crate = "cc", wrappers = ["iana-time-zone-haiku"], reason = "the default build contains no C or assembly compilation outside the Haiku target shim" },
+    { crate = "cmake", reason = "the default build contains no C or native build toolchain" },
+    { crate = "bindgen", reason = "the default build contains no C FFI binding generator" },
+    { crate = "pkg-config", reason = "the default build links no system C libraries" },
+    { crate = "nasm-rs", reason = "the default build contains no assembly compilation" },
+    { crate = "autotools", reason = "the default build contains no native autotools compilation" },
+    { crate = "meson", reason = "the default build contains no native meson compilation" },
+    { crate = "vcpkg", reason = "the default build links no native vcpkg libraries" },
+    { crate = "ring", reason = "cryptography uses pure-Rust crates without C or assembly" },
+    { crate = "aws-lc-sys", reason = "cryptography uses pure-Rust crates without C or assembly" },
+    { crate = "aws-lc-rs", reason = "cryptography uses pure-Rust crates without C or assembly" },
+    { crate = "openssl", reason = "TLS and cryptography use pure-Rust crates without OpenSSL" },
+    { crate = "openssl-sys", reason = "TLS and cryptography use pure-Rust crates without OpenSSL" },
+    { crate = "libsqlite3-sys", reason = "storage links no native SQLite C library" },
+    { crate = "libpq-sys", reason = "storage uses pure-Rust PostgreSQL wire drivers without libpq" },
+    { crate = "libz-sys", reason = "the workspace links no native zlib C library" },
+    { crate = "zstd-sys", reason = "the workspace links no native zstd C library" },
+    { crate = "bzip2-sys", reason = "the workspace links no native bzip2 C library" },
+    { crate = "curl-sys", reason = "HTTP clients use pure-Rust transports without libcurl" },
+    { crate = "boring-sys", reason = "TLS and cryptography use pure-Rust crates without BoringSSL" },
+    { crate = "libsodium-sys", reason = "cryptography uses pure-Rust crates without libsodium" },
+    { crate = "regex", reason = "all parsers use bounded linear byte scanners without regular expressions" },
+    { crate = "regex-automata", reason = "all parsers use bounded linear byte scanners without regular expressions" },
+    { crate = "regex-lite", reason = "all parsers use bounded linear byte scanners without regular expressions" },
+    { crate = "fancy-regex", reason = "all parsers use bounded linear byte scanners without regular expressions" },
+    { crate = "regex-syntax", wrappers = ["proptest"], reason = "all parsers use bounded linear byte scanners; only proptest uses regex-syntax in dev-dependencies" },
+]
+
+[bans.workspace-dependencies]
+duplicates = "deny"
+include-path-dependencies = false
+unused = "deny"
+
+[sources]
+# Every crate comes from crates.io. A git source or a second registry needs a
+# recorded decision, and this check fails closed until someone records it.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

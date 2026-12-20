@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<link rel="stylesheet" href="/assets/persica.css">{{override_css_link}}
+</head>
+<body>
+<main class="card" data-webauthn-mode="passkey-only" data-handle="{{handle}}">
+<h1>Sign in with a passkey</h1>
+<p class="meta">Verify your passkey at {{issuer}}.</p>
+<div class="passkey-box">
+<button type="button" id="passkey-signin-button" class="btn btn-primary btn-block">Sign in with a passkey</button>
+<p id="passkey-status" class="status-text" role="status" aria-live="polite">Select Sign in with a passkey to verify your passkey.</p>
+</div>
+</main>
+<script src="/assets/webauthn.js" defer></script>
+</body>
+</html>

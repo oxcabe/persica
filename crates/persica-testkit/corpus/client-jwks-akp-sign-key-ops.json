@@ -1,0 +1,11 @@
+{
+  "keys": [
+    {
+      "kty": "AKP",
+      "alg": "ML-DSA-65",
+      "key_ops": ["sign"],
+      "pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "kid": "akp-sign-ops-1"
+    }
+  ]
+}

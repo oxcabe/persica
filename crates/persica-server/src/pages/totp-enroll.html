@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<link rel="stylesheet" href="/assets/persica.css">{{override_css_link}}
+</head>
+<body>
+<main class="card">
+<h1>Enroll authenticator</h1>
+<p class="meta">Signed in as <strong>{{subject}}</strong> at {{issuer}}.</p>
+<p class="status-box" role="status" aria-live="polite">{{status}}</p>
+<form method="post" action="/oauth2/totp/enroll/begin" class="stack-form">
+<input type="hidden" name="csrf" value="{{csrf}}">
+<div class="field">
+<label for="algorithm">Hash algorithm</label>
+<select id="algorithm" name="algorithm">
+<option value="SHA1">SHA1</option>
+<option value="SHA256">SHA256</option>
+</select>
+</div>
+<button type="submit" class="btn btn-primary btn-block">Generate secret</button>
+</form>
+{{enrollment_section}}{{recovery_section}}</main>
+</body>
+</html>

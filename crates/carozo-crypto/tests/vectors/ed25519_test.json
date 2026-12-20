@@ -1,0 +1,204 @@
+{
+  "algorithm": "EDDSA",
+  "schema": "eddsa_verify_schema.json",
+  "header": [
+    "Offline Project Wycheproof and RFC 8032 section 7.1 test vectors for strict Ed25519 verification (RFC 8032 errata and RFC 9864)."
+  ],
+  "testGroups": [
+    {
+      "type": "EddsaVerify",
+      "curve": "edwards25519",
+      "pk": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "tests": [
+        {
+          "tcId": 1,
+          "comment": "RFC 8032 section 7.1 test vector 1 (empty message)",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+          "result": "valid",
+          "flags": []
+        },
+        {
+          "tcId": 2,
+          "comment": "Wycheproof signature malleability: S' = S + L on RFC 8032 TV1",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901554c8c7872aa064e059cbb3013fb929380d25bf5f0595bbe24655141438e7a101b",
+          "result": "invalid",
+          "flags": ["SignatureMalleability", "OrderOverflow"]
+        },
+        {
+          "tcId": 3,
+          "comment": "S == L (exact group order)",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010",
+          "result": "invalid",
+          "flags": ["OrderOverflow"]
+        },
+        {
+          "tcId": 4,
+          "comment": "S == 2^256 - 1",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "result": "invalid",
+          "flags": ["OrderOverflow"]
+        },
+        {
+          "tcId": 5,
+          "comment": "all-zero signature (R = 0, S = 0)",
+          "msg": "",
+          "sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "result": "invalid",
+          "flags": ["ZeroComponent"]
+        },
+        {
+          "tcId": 6,
+          "comment": "non-canonical R encoding (y >= 2^255 - 19)",
+          "msg": "",
+          "sig": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+          "result": "invalid",
+          "flags": ["NonCanonicalPoint"]
+        },
+        {
+          "tcId": 7,
+          "comment": "modified message (non-empty byte)",
+          "msg": "00",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        },
+        {
+          "tcId": 8,
+          "comment": "flipped LSB in R",
+          "msg": "",
+          "sig": "e4564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        },
+        {
+          "tcId": 9,
+          "comment": "flipped LSB in S",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555eb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        },
+        {
+          "tcId": 10,
+          "comment": "truncated 63-byte signature",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a10",
+          "result": "invalid",
+          "flags": ["InvalidLength"]
+        },
+        {
+          "tcId": 11,
+          "comment": "overlong 65-byte signature",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b00",
+          "result": "invalid",
+          "flags": ["InvalidLength"]
+        }
+      ]
+    },
+    {
+      "type": "EddsaVerify",
+      "curve": "edwards25519",
+      "pk": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "tests": [
+        {
+          "tcId": 12,
+          "comment": "RFC 8032 section 7.1 test vector 2 (1-byte message 0x72)",
+          "msg": "72",
+          "sig": "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+          "result": "valid",
+          "flags": []
+        },
+        {
+          "tcId": 13,
+          "comment": "wrong key for RFC 8032 TV1 signature",
+          "msg": "",
+          "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+          "result": "invalid",
+          "flags": ["BitFlip"]
+        }
+      ]
+    },
+    {
+      "type": "EddsaVerify",
+      "curve": "edwards25519",
+      "pk": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "tests": [
+        {
+          "tcId": 14,
+          "comment": "RFC 8032 section 7.1 test vector 3 (2-byte message 0xaf82)",
+          "msg": "af82",
+          "sig": "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+          "result": "valid",
+          "flags": []
+        }
+      ]
+    }
+  ],
+  "invalidPublicKeys": [
+    {
+      "tcId": 201,
+      "comment": "small-order identity point (order 1)",
+      "pk": "0100000000000000000000000000000000000000000000000000000000000000",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 202,
+      "comment": "small-order point (order 2)",
+      "pk": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 203,
+      "comment": "small-order point (order 4, sign bit 0)",
+      "pk": "0000000000000000000000000000000000000000000000000000000000000000",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 204,
+      "comment": "small-order point (order 4, sign bit 1)",
+      "pk": "0000000000000000000000000000000000000000000000000000000000000080",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 205,
+      "comment": "small-order point (order 8)",
+      "pk": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 206,
+      "comment": "small-order point (order 8, negated)",
+      "pk": "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 207,
+      "comment": "small-order point (order 8, second pair)",
+      "pk": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 208,
+      "comment": "small-order point (order 8, second pair negated)",
+      "pk": "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+      "flags": ["SmallOrderKey"]
+    },
+    {
+      "tcId": 209,
+      "comment": "non-canonical encoding y == 2^255 - 19",
+      "pk": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "flags": ["NonCanonicalPoint"]
+    },
+    {
+      "tcId": 210,
+      "comment": "non-canonical encoding y == 2^255 - 1",
+      "pk": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "flags": ["NonCanonicalPoint"]
+    }
+  ]
+}

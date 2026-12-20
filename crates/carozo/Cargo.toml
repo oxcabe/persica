@@ -1,0 +1,28 @@
+[package]
+name = "carozo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust sans-IO OAuth 2.1 and OpenID Connect protocol core"
+readme = "README.md"
+keywords = ["oauth", "oauth2", "oidc", "identity", "sans-io"]
+categories = ["authentication", "web-programming"]
+
+[dependencies]
+base64.workspace = true
+carozo-crypto = { path = "../carozo-crypto", version = "0.1.0" }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

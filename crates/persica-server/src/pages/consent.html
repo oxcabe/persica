@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<link rel="stylesheet" href="/assets/persica.css">{{override_css_link}}
+</head>
+<body>
+<main class="card">
+<h1>Approve access</h1>
+<p class="meta">Signed in as <strong>{{subject}}</strong> at {{issuer}}.</p>
+{{client_card}}{{scopes_section}}{{authorization_details_section}}<form method="post" action="/oauth2/authorize">
+<input type="hidden" name="handle" value="{{handle}}">
+<div class="actions">
+<button type="submit" name="decision" value="approve" class="btn btn-primary">Approve</button>
+<button type="submit" name="decision" value="deny" class="btn btn-secondary">Deny</button>
+</div>
+</form>
+</main>
+</body>
+</html>

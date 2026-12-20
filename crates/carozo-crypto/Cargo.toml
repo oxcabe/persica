@@ -1,0 +1,36 @@
+[package]
+name = "carozo-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust cryptographic primitives for JOSE, OAuth 2.1, and OpenID Connect"
+readme = "README.md"
+keywords = ["cryptography", "jose", "jws", "ml-dsa", "argon2"]
+categories = ["cryptography", "authentication"]
+
+[dependencies]
+argon2.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+hmac.workspace = true
+ml-dsa.workspace = true
+p256.workspace = true
+p384.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+shake.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

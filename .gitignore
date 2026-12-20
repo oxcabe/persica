@@ -1,0 +1,8 @@
+/target
+.pi
+.direnv/
+.envrc
+/result
+/result-*
+.DS_Store
+*.swp

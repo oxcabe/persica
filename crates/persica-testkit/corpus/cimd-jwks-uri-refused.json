@@ -1,0 +1,16 @@
+{
+  "client_id": "https://agent.corpus.example/oauth/client.json",
+  "redirect_uris": [
+    "http://127.0.0.1:42100/callback"
+  ],
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "private_key_jwt",
+  "jwks_uri": "https://agent.corpus.example/oauth/jwks.json",
+  "scope": "openid mcp:read"
+}

@@ -1,0 +1,15 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: persica
+  namespace: persica-system
+  labels:
+    app.kubernetes.io/name: persica
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: persica
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: persica
+      app.kubernetes.io/component: server

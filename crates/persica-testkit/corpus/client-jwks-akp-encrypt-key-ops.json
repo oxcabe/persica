@@ -1,0 +1,11 @@
+{
+  "keys": [
+    {
+      "kty": "AKP",
+      "alg": "ML-DSA-65",
+      "key_ops": ["encrypt"],
+      "pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "kid": "akp-encrypt-ops-1"
+    }
+  ]
+}

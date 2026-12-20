@@ -1,0 +1,10 @@
+{
+  "keys": [
+    {
+      "alg": "HS256",
+      "kid": "client-sym-1",
+      "kty": "oct",
+      "use": "sig"
+    }
+  ]
+}

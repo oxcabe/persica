@@ -1,0 +1,88 @@
+# Sample Resource Authorization Server configuration for the MCP agent walkthrough.
+
+[server]
+listen = "127.0.0.1:8080"
+issuer = "https://127.0.0.1:8080"
+
+[policy]
+access_token_lifetime_seconds = 300
+refresh_token_lifetime_seconds = 3600
+authorization_code_lifetime_seconds = 60
+id_token_lifetime_seconds = 300
+parked_request_lifetime_seconds = 300
+session_lifetime_seconds = 86400
+par_request_lifetime_seconds = 60
+
+[cimd]
+enabled = true
+mode = "allowlist"
+allowed_hosts = ["127.0.0.1"]
+allowed_audiences = ["https://127.0.0.1:9090"]
+allowed_scopes = ["openid", "mcp:read", "mcp:delete"]
+authorization_details_types = ["mcp_tool"]
+require_par = true
+dpop_bound_access_tokens = true
+allow_public = true
+allow_private_key_jwt = true
+ca_bundle = "fixtures/tls/dev-certificate.pem"
+allow_loopback_for_tests = true
+
+[federation]
+jwks_ca_bundle = "fixtures/tls/dev-certificate.pem"
+allow_private_jwks_for_tests = true
+jwks_refresh_cooldown_seconds = 1
+
+[dpop]
+require_nonce = true
+nonce_lifetime_seconds = 120
+nonce_secret = "fixtures/credentials/dpop-nonce.key"
+accept_fixture_nonce_secret = true
+
+[keys]
+directory = "fixtures/keys"
+active = "es256-fixture"
+accept_fixture_key = true
+
+[tls]
+certificate = "fixtures/tls/dev-certificate.pem"
+key = "fixtures/tls/dev-key.pem"
+accept_fixture_key = true
+
+[admin]
+listen = "127.0.0.1:8443"
+token_verifier = "fixtures/credentials/admin-token.sha256"
+accept_fixture_token = true
+
+[principals]
+accept_fixture_credential = true
+
+[[principals.accounts]]
+subject = "demo"
+name = "demo"
+verifier = "fixtures/credentials/demo.phc"
+display_name = "Demo User"
+email = "demo@example.test"
+email_verified = true
+
+[[trusted_issuers]]
+id = "enterprise-idp"
+issuer_url = "https://127.0.0.1:8081"
+jwks_uri = "https://127.0.0.1:8081/oauth2/jwks"
+allowed_algorithms = ["ES256"]
+accepted_audiences = ["https://127.0.0.1:8080"]
+allowed_grants = ["id_jag"]
+allowed_scopes = ["mcp:read"]
+subject_rules = [{ kind = "any" }]
+replay_policy = "require_unique_jti"
+max_token_age_seconds = 300
+enabled = true
+
+[[clients]]
+identifier = "mcp-agent-rs"
+client_type = "web"
+secret_verifier = "fixtures/credentials/sample-confidential.sha256"
+accept_fixture_secret = true
+scopes = ["mcp:read"]
+audience = ["https://127.0.0.1:9090"]
+authorization_details_types = ["mcp_tool"]
+grant_types = ["urn:ietf:params:oauth:grant-type:jwt-bearer"]

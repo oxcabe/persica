@@ -1,0 +1,15 @@
+{
+  "client_id": "https://other.corpus.example/oauth/client.json",
+  "redirect_uris": [
+    "http://127.0.0.1:42100/callback"
+  ],
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none",
+  "scope": "openid mcp:read"
+}

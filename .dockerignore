@@ -1,0 +1,14 @@
+.git
+.pi
+target
+docs
+rfcs
+examples
+scripts
+fixtures
+deploy
+*.md
+flake.nix
+flake.lock
+deny.toml
+clippy.toml

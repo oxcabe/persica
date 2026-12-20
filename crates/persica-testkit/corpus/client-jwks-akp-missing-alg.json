@@ -1,0 +1,9 @@
+{
+  "keys": [
+    {
+      "kty": "AKP",
+      "pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "kid": "akp-no-alg-1"
+    }
+  ]
+}

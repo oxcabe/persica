@@ -1,0 +1,20 @@
+[
+  {
+    "type": "mcp_tool",
+    "locations": [
+      "https://mcp.example.test"
+    ],
+    "actions": [
+      "tools/call"
+    ],
+    "nested": {
+      "l1": {
+        "l2": {
+          "l3": {
+            "l4": "exceeds-depth-4"
+          }
+        }
+      }
+    }
+  }
+]

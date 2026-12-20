@@ -1,0 +1,71 @@
+direction: right
+
+ingress: "Ingress & Control" {
+  class: boundary
+  clients: "Browsers & Workloads\nPublic & [mtls]" {
+    class: node
+    width: 225
+    height: 74
+    icon: ${icon-dir}/lucide-users.svg
+  }
+  ops: "Operators & IaC\n[admin] REST & gRPC" {
+    class: node
+    width: 225
+    height: 74
+    icon: ${icon-dir}/lucide-terminal.svg
+  }
+  prom: "Prometheus\n/metrics scrape" {
+    class: node
+    width: 225
+    height: 74
+    icon: ${icon-dir}/lucide-flame.svg
+  }
+}
+
+replicas: "Stateless persica replicas" {
+  class: boundary
+  r1: "persica replica 1\nTLS 1.3 h2 + carozo" {
+    class: core
+    width: 220
+    height: 82
+  }
+  r2: "persica replica N\nTLS 1.3 h2 + carozo" {
+    class: core
+    width: 220
+    height: 82
+  }
+}
+
+postgres: "PostgreSQL 18\nGrants & audit" {
+  class: surface
+  width: 225
+  height: 74
+  icon: ${icon-dir}/si-postgresql.svg
+}
+files: "Keys & Trust Bundles\nMode-0600 files" {
+  class: node
+  width: 225
+  height: 74
+  icon: ${icon-dir}/lucide-file-key.svg
+}
+external: "External Hosts\nJWKS / CIMD / ACME" {
+  class: node
+  width: 225
+  height: 74
+  icon: ${icon-dir}/lucide-globe.svg
+}
+otlp: "OTLP Collector\nDistributed traces" {
+  class: node
+  width: 225
+  height: 74
+  icon: ${icon-dir}/lucide-telescope.svg
+}
+
+ingress.clients -> replicas: "TLS 1.3 h2 / mTLS" {class: edge-solid}
+ingress.ops -> replicas: "TLS 1.3 h2" {class: edge-solid}
+ingress.prom -> replicas: "TLS 1.3 h2" {class: edge-solid}
+
+replicas <-> postgres: "SQL (Unix / mTLS)" {class: edge-solid}
+replicas <- files: "read / SIGHUP" {class: edge-solid}
+replicas -> external: "SSRF-pinned TLS 1.3" {class: edge-optional}
+replicas -> otlp: "OTLP/h2" {class: edge-optional}

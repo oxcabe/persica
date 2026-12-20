@@ -1,0 +1,19 @@
+{
+  "issuer": "https://127.0.0.1:8080",
+  "authorization_endpoint": "https://127.0.0.1:8080/oauth2/authorize",
+  "token_endpoint": "https://127.0.0.1:8080/oauth2/token",
+  "revocation_endpoint": "https://127.0.0.1:9090/oauth2/revoke",
+  "introspection_endpoint": "https://127.0.0.1:8080/oauth2/introspect",
+  "jwks_uri": "https://127.0.0.1:8080/oauth2/jwks",
+  "response_types_supported": ["code"],
+  "response_modes_supported": ["query"],
+  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "token_endpoint_auth_methods_supported": ["none", "client_secret_basic"],
+  "revocation_endpoint_auth_methods_supported": ["none", "client_secret_basic"],
+  "introspection_endpoint_auth_methods_supported": ["client_secret_basic"],
+  "scopes_supported": ["example:read"],
+  "subject_types_supported": ["public"],
+  "id_token_signing_alg_values_supported": ["ES256"],
+  "code_challenge_methods_supported": ["S256"],
+  "authorization_response_iss_parameter_supported": true
+}
