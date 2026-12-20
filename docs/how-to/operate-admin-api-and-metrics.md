@@ -1,142 +1,138 @@
-# Operate the Administrative API and Prometheus Metrics
+# Manage Registrations and Read Audit Events
 
-This guide shows how to enable the isolated `[admin]` listener, provision a mode-`0600` bearer token verifier, manage clients and principals at runtime over HTTP/JSON or optional unary gRPC, query audit logs, scrape Prometheus metrics, and roll back administrative changes. The `[admin]` listener stays disabled until your TOML configuration defines an `[admin]` table, and unary gRPC stays disabled until you also set `admin.grpc_enabled = true`.
+Use the administrative listener to change clients and principals, query the audit log, and collect metrics. It has a separate address from the public issuer. Keep it on loopback or a private management network.
 
-## Provision the Administrative Bearer Token
+The commands below use a disposable in-memory server. On a server with PostgreSQL, changes to registrations persist across restarts. To manage several registrations from a file, use [declarative reconciliation](../reference/configuration.md#declarative-reconciliation).
 
-Generate a high-entropy random token and store only its canonical SHA-256 verifier on disk at mode `0600`.
+## Start a Local Trial
 
-1. Generate a 256-bit administrative bearer token and write its mode-`0600` `sha256$<base64url>` verifier file offline with `persica keygen`:
-
-```sh
-persica keygen --kind token --out /etc/persica/admin-token.sha256
-```
-
-Save the single-display `"token"` value from the JSON output into your secret manager, because `persica keygen` writes only the `sha256$` verifier to disk.
-
-2. Bind `[admin]` to loopback or a private management interface in your TOML configuration:
-
-```toml
-[admin]
-listen = "127.0.0.1:8443"
-token_verifier = "/etc/persica/admin-token.sha256"
-accept_fixture_token = false
-```
-
-Never bind `admin.listen` to an internet-facing interface, and never enable `admin.accept_fixture_token` outside local development.
-
-## Manage Clients and Principals Without Redeploying
-
-Every `/admin/v1/*` request requires TLS 1.3 with ALPN `h2`, an `Authorization: Bearer <token>` header, and `Content-Type: application/json` for `POST` and `PUT` bodies. All responses omit CORS headers and include `Cache-Control: no-store`.
-
-1. Register a new client at runtime:
+Open a [development shell](../../CONTRIBUTING.md#development-environment) at the repository root with ports `8080` and `8443` free. Use the same shell for this exercise. These commands create an owner-only directory and save the one-time token without displaying it.
 
 ```sh
-curl -fsS --http2 --cacert <ca-cert> \
-  -H "Authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data '{"identifier":"app-2","client_type":"native","redirect_uris":["http://127.0.0.1:5180/callback"],"scopes":["openid","profile","orders:read"],"audience":["https://api.example.test"]}' \
-  https://127.0.0.1:8443/admin/v1/clients
+cargo build --locked -p persica-server
+persica="$PWD/target/debug/persica"
+umask 077
+trial=$(mktemp -d)
+"$persica" init --dir "$trial" --issuer https://localhost:8080 --tls internal \
+  | jq -er .admin.token > "$trial/admin.token"
 ```
 
-Creating or deleting a client refreshes `scopes_supported` in `/.well-known/openid-configuration` atomically without restarting the server.
-
-2. Register a new principal with an Argon2id PHC verifier:
+To [try gRPC](#check-grpc-health), set `grpc_enabled = true` in the generated `[admin]` table before starting the server. The examples below use HTTP and JSON unless you choose the gRPC check.
 
 ```sh
-curl -fsS --http2 --cacert <ca-cert> \
-  -H "Authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data '{"subject":"alice-sub","name":"alice","verifier":"$argon2id$...","display_name":"Alice","email":"alice@example.test","email_verified":true}' \
-  https://127.0.0.1:8443/admin/v1/principals
+"$persica" serve --config "$trial/persica.toml" > "$trial/server.log" &
+server_pid=$!
 ```
 
-Responses never echo client secret verifiers or Argon2id credential hashes. In PostgreSQL mode, created clients and principals persist immediately across process restarts.
-
-3. Reconcile clients and principals idempotently using `PUT /admin/v1/clients/{client_id}` and `PUT /admin/v1/principals/{principal_id}` (returning `201` on creation and `200` on update, preserving enrolled MFA factors and existing password verifiers when `verifier` is omitted on update), or drive both endpoints from a declarative TOML file with `persica reconcile --file <path> --admin-url <https://...> --admin-token-file <path> [--ca-bundle <path>] [--prune]`.
-
-4. List entities in bounded keyset pages (`limit` 1 to 100, optional `after` cursor) or delete by identifier:
+Wait for the `listening` entry in `"$trial/server.log"`. Define a function for this shell so that `curl` reads the token from the file and verifies the server certificate. The function uses [curl variables](https://curl.se/docs/manpage.html#--variable) from curl 8.3 or later.
 
 ```sh
-curl -fsS --http2 --cacert <ca-cert> \
-  -H "Authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  "https://127.0.0.1:8443/admin/v1/clients?limit=50"
-curl -fsS --http2 --cacert <ca-cert> -X DELETE \
-  -H "Authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  https://127.0.0.1:8443/admin/v1/clients/app-2
+admin=https://localhost:8443
+ca="$trial/tls/ca-cert.pem"
+token_file="$trial/admin.token"
+
+persica_admin() {
+  curl -fsS --http2 --cacert "$ca" \
+    --variable "token@$token_file" \
+    --expand-header 'Authorization: Bearer {{token:trim}}' "$@"
+}
 ```
+
+For an existing deployment, substitute the administrative URL, CA file, and path to the raw token. The `admin.token_verifier` file on the server contains a hash. It cannot authenticate a request.
+
+## Register Clients and Principals
+
+On the disposable server, create two public web clients. This gives you two registrations to page through.
+
+```sh
+for id in catalog orders; do
+  jq -n --arg id "$id" '{
+    identifier: $id,
+    client_type: "web",
+    redirect_uris: ["https://" + $id + ".example.test/callback"],
+    scopes: ["openid", "profile"],
+    audience: ["https://api.example.test"]
+  }' | persica_admin --json @- "$admin/admin/v1/clients" | jq .identifier
+done
+```
+
+Expect `catalog` and `orders`. A POST creates a new entry and returns HTTP `201`. A duplicate identifier returns `409`. Use `PUT /admin/v1/clients/{client_id}` to replace a registration. Send the full desired entry. Persica refreshes discovery when the supported scopes change.
+
+To create a principal, send the verifier text in the JSON body. This differs from a TOML registration, which names a verifier file. For the trial, use a random password and discard it.
+
+```sh
+openssl rand -base64 32 | "$persica" hash-password --out "$trial/user.phc"
+jq -n --rawfile hash "$trial/user.phc" '{
+  subject: "alice-sub",
+  name: "alice",
+  verifier: ($hash | rtrimstr("\n"))
+}' | persica_admin --json @- "$admin/admin/v1/principals" | jq .subject
+```
+
+Expect `alice-sub`. To update the account, use `PUT /admin/v1/principals/alice-sub`. Omitting `verifier` on update preserves the existing password. Enrolled factors remain in place.
+
+## Page Through Clients
+
+Request one client at a time to see how pagination works. Client, principal, and trusted issuer lists accept `limit` from 1 through 200 and default to 50.
+
+```sh
+clients="$admin/admin/v1/clients"
+first=$(persica_admin "$clients?limit=1")
+printf '%s\n' "$first" | jq '{ids: [.clients[].identifier], next_cursor}'
+```
+
+The first page contains `catalog` and `"next_cursor":"catalog"`. Pass the cursor as `after`, URL-encoded.
+
+```sh
+cursor=$(printf '%s\n' "$first" | jq -er .next_cursor)
+persica_admin --get --data-urlencode "after=$cursor" "$clients?limit=1" \
+  | jq '.clients[].identifier'
+```
+
+The second page contains `orders`. Continue while the response contains `next_cursor`. A full page can lead to a final empty page.
 
 ## Query the Security Audit Trail
 
-Query the append-only audit log in pages of 1 to 200 records. For each page, reuse the same filters and pass the returned cursor as `after_seq`. Sequence numbers can have gaps. An empty page ends the current scan. Monitor [audit sink failures](../reference/failure-analysis.md#detection-signals) separately.
+Use `after_seq` for audit records. Keep the same `event` and any `since_ms` and `until_ms` filters across pages. Sequence numbers can have gaps. Use the returned number unchanged.
 
 ```sh
-curl -fsS --http2 --cacert <ca-cert> \
-  -H "Authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  "https://127.0.0.1:8443/admin/v1/audit?event=signin_refused&limit=50"
-curl -fsS --http2 --cacert <ca-cert> \
-  -H "Authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  "https://127.0.0.1:8443/admin/v1/audit?event=signin_succeeded&after_seq=10&limit=50"
+events="$admin/admin/v1/audit?event=admin_client_registered&limit=1"
+first=$(persica_admin "$events")
+printf '%s\n' "$first" | jq .
 ```
 
-Supported query parameters are `limit`, `after_seq`, `event`, `since_ms`, and `until_ms`. Unknown parameters, unrecognized event names, or inverted time ranges return HTTP `400`. See [Domain Model](../architecture/domain-model.md) for the complete catalog of audit event names.
-
-## Enable and Call the Optional Administrative gRPC API
-
-You can expose strongly typed unary gRPC on the same `[admin]` TLS 1.3 and HTTP/2 listener while keeping `/admin/v1/*` and `/metrics` active. Because server reflection is disabled by design, pass the committed zero-import schemas in [admin.proto](../../proto/persica/admin/v1/admin.proto) and [health.proto](../../proto/grpc/health/v1/health.proto) directly to `grpcurl`.
-
-1. Enable `grpc_enabled = true` inside `[admin]` and restart `persica`:
-
-```toml
-[admin]
-listen = "127.0.0.1:8443"
-token_verifier = "/etc/persica/admin-token.sha256"
-accept_fixture_token = false
-grpc_enabled = true
-```
-
-Confirm that the `"listening"` JSON startup record reports `"admin_grpc":true`.
-
-2. Verify authenticated server readiness through `grpc.health.v1.Health/Check`:
+Check that `records[0].fields.client` is `catalog`. If the response includes `next_cursor`, request the next page.
 
 ```sh
-grpcurl -cacert <ca-cert> \
+cursor=$(printf '%s\n' "$first" | jq -er .next_cursor)
+persica_admin "$events&after_seq=$cursor" | jq .
+```
+
+Expect an `admin_client_registered` event for `orders`. The principal registration falls outside this filter. Stop when no cursor remains. For missing events, check `persica_audit_sink_errors_total` and the [failure guide](../reference/failure-analysis.md).
+
+## Check gRPC Health
+
+If you enabled gRPC, confirm that the startup log includes `"admin_grpc":true`. From the repository root, run the authenticated health check.
+
+```sh
+PERSICA_ADMIN_TOKEN=$(cat "$token_file") grpcurl -cacert "$ca" \
   -proto proto/grpc/health/v1/health.proto \
-  -H "authorization: Bearer $PERSICA_ADMIN_TOKEN" \
+  -expand-headers -H 'authorization: Bearer ${PERSICA_ADMIN_TOKEN}' \
   -d '{"service":"persica.admin.v1.AdminService"}' \
-  127.0.0.1:8443 grpc.health.v1.Health/Check
+  localhost:8443 grpc.health.v1.Health/Check
 ```
 
-3. Call `persica.admin.v1.AdminService` unary RPCs with the same administrative Bearer token:
+Expect `SERVING`. For administrative calls, use the [service definition](../../proto/persica/admin/v1/admin.proto) and [list of methods](../reference/http-endpoints.md#optional-administrative-grpc-surface). To disable gRPC, remove `grpc_enabled` from the configuration and restart the server.
+
+## Collect Prometheus Metrics
+
+Readiness and request counters are available through the same administrative listener.
 
 ```sh
-grpcurl -cacert <ca-cert> \
-  -proto proto/persica/admin/v1/admin.proto \
-  -H "authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  -d '{"limit":50}' \
-  127.0.0.1:8443 persica.admin.v1.AdminService/ListClients
-grpcurl -cacert <ca-cert> \
-  -proto proto/persica/admin/v1/admin.proto \
-  -H "authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  -d '{}' \
-  127.0.0.1:8443 persica.admin.v1.AdminService/ListKeys
+persica_admin "$admin/metrics" | grep '^persica_ready '
 ```
 
-Every RPC enforces the same rate limits, constant-time Bearer authentication, strict unknown-field refusal, and non-secret response guarantees as `/admin/v1/*`. Consult [HTTP Endpoints Reference](../reference/http-endpoints.md#optional-administrative-grpc-surface) for framing, timeout, and status-code rules.
-
-## Scrape Prometheus Metrics Over TLS 1.3 and HTTP/2
-
-The `[admin]` listener exposes Prometheus text exposition format `0.0.4` at `GET /metrics` under the same Bearer token authentication as `/admin/v1/*`. Every metric label uses a closed set of values so that scrape cardinality stays bounded.
-
-1. Verify the endpoint directly with `curl`:
-
-```sh
-curl -fsS --http2 --cacert <ca-cert> \
-  -H "Authorization: Bearer $PERSICA_ADMIN_TOKEN" \
-  https://127.0.0.1:8443/metrics
-```
-
-2. Configure Prometheus to scrape the isolated listener over HTTP/2 and TLS 1.3:
+Expect `persica_ready 1`. For Prometheus on the same host, adapt the following scrape job. Supply the CA and raw token as files that only the intended processes can read. The token grants administrative access. Protect the Prometheus host accordingly.
 
 ```yaml
 scrape_configs:
@@ -148,18 +144,22 @@ scrape_configs:
       type: Bearer
       credentials_file: /etc/prometheus/secrets/persica-admin-token
     tls_config:
+      min_version: TLS13
       ca_file: /etc/prometheus/certs/persica-ca.pem
     static_configs:
-      - targets: ["127.0.0.1:8443"]
+      - targets: ["localhost:8443"]
 ```
 
-Alert on `persica_ready == 0`, spikes in `persica_auth_attempts_total{outcome="locked"}`, increases in `persica_rate_limited_total`, non-`ok` `persica_grpc_requests_total` rates or elevated `persica_grpc_request_duration_seconds` latency when gRPC is enabled, rising `persica_telemetry_dropped_spans_total` when `[telemetry]` is enabled, and any non-zero `persica_audit_sink_errors_total`. Consult [HTTP Endpoints Reference](../reference/http-endpoints.md) for the complete list of published metric families.
+Check the [metric families](../reference/http-endpoints.md#published-prometheus-metric-families) for sign-in lockouts, rate limits, audit sink failures, and gRPC errors.
 
-## Disable or Roll Back Administrative Access
+## End the Trial
 
-Choose the narrowest step that restores the required access boundary:
+Stop the background server. Remove only the temporary directory that you created at the start. Close the development shell to restore the previous file creation mask.
 
-1. To disable unary gRPC while keeping `/admin/v1/*` and `/metrics` active, set `admin.grpc_enabled = false` (or remove the key) in configuration and restart `persica`.
-2. To revoke or rotate an administrative bearer token without dropping connections, replace `admin.token_verifier` with a newly generated mode-`0600` verifier file (`persica keygen --kind token --out <path>`) and send Unix `SIGHUP` (`kill -HUP <persica-pid>`). Confirm that `"reloaded administrative token verifier"` appears in logs and `admin_token_verifier_reloaded` appears in `/admin/v1/audit`.
-3. To disable `/admin/v1/*`, unary gRPC, and `/metrics` completely, remove the `[admin]` table from configuration and restart `persica`. Existing clients, principals, and audit records stored in PostgreSQL remain intact.
-4. To undo an unintended runtime client or principal creation, call `DELETE /admin/v1/clients/{client_id}` (or `persica.admin.v1.AdminService/DeleteClient`) or `DELETE /admin/v1/principals/{principal_id}` (or `persica.admin.v1.AdminService/DeletePrincipal`). That removal emits `admin_client_deleted` or `admin_principal_deleted` and updates discovery metadata immediately.
+```sh
+kill -TERM "$server_pid"
+wait "$server_pid"
+rm -r -- "${trial:?}"
+```
+
+On a persistent deployment, review [the administrative endpoints](../reference/http-endpoints.md#isolated-administrative-and-metrics-listener) before deleting a registration. A restart preserves stored changes. To rotate the administrative token, [replace the verifier](manage-keys-and-tls.md#provisioning-signing-keys-and-secrets) and update all consumers, including Prometheus. Removing the `[admin]` table and restarting disables HTTP administration, gRPC, and metrics.
