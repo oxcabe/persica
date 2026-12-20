@@ -211,7 +211,7 @@ The same defaults apply to `PUT /trusted-issuers/{id}`. Omitting `enabled` react
 
 ## Audit Records
 
-`GET /audit?event=admin_client_registered&limit=1` (`QueryAudit`) returns `200` with records in ascending sequence order.
+`GET /audit?event=admin_client_registered&limit=1` (`QueryAudit`) returns `200` with records in ascending sequence order. This example assumes that you [registered two clients](../how-to/operate-admin-api-and-metrics.md#register-clients-and-principals), starting with `catalog`. The response includes `next_cursor` only when another matching record exists.
 
 ```json
 {
