@@ -2,8 +2,9 @@
 //!
 //! # Security Invariant
 //!
-//! Appends all events from one [`AuditTrail`] inside a single database
-//! transaction, assigning monotonic `BIGINT` identity sequence numbers.
+//! Each transaction appends one [`AuditTrail`]. Writers hold a common lock
+//! until commit or rollback so readers can advance the sequence cursor
+//! without skipping a late commit.
 //! The `trg_audit_event_immutable` trigger in migration `0004` forbids any
 //! `UPDATE` or `DELETE` against `audit_event`. Every query is strictly bounded
 //! by `query.limit()`.
@@ -27,8 +28,13 @@ impl AuditSink for PostgresStore {
                 return Ok(());
             }
             let now_ms = recorded_at.as_millis();
+            // PostgreSQL allocates identities at INSERT time. Send the lock
+            // request with BEGIN so it precedes every INSERT in one round trip.
             let mut tx = pool
-                .begin()
+                .begin_with(
+                    "BEGIN; SELECT pg_advisory_xact_lock(\
+                        hashtext('persica.audit'), 'audit_event'::regclass::int)",
+                )
                 .await
                 .map_err(|_| Unavailable::new(CAPABILITY))?;
             for event in trail.events() {
