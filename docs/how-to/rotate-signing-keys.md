@@ -82,16 +82,15 @@ For a connected application, complete a new sign-in on each replica and validate
 
 ## Retire the Old Key
 
-Find the original key in the administrative response. Its `retire_at_ms` is a Unix timestamp in milliseconds. To see the earliest whole second in UTC, substitute the ID you recorded for `OLD_KEY_ID`.
+Find the original key in the administrative response. Its `retire_at_ms` is a Unix timestamp in milliseconds. To see the deadline in UTC, replace the example number with your value. The command rounds up to the next whole second.
 
 ```sh
-curl -q --config admin.curl https://localhost:8443/admin/v1/keys |
-  jq '.keys[] | select(.kid == "OLD_KEY_ID") | .retire_at_ms / 1000 | ceil | todateiso8601'
+jq -nr '1893456000123 / 1000 | ceil | todateiso8601'
 ```
 
-Wait until that time. A new test issuer with the short policy takes about a minute. An established issuer can have a much longer [retention window](../reference/state-and-reloads.md#signing-keys). An early request returns HTTP `409` with `retention_not_elapsed`.
+The example prints `2030-01-01T00:00:01Z`. Wait until the deadline for your key. A new test issuer with the short policy takes about a minute. An established issuer can have a much longer [retention window](../reference/state-and-reloads.md#signing-keys). An early request returns HTTP `409` with `retention_not_elapsed`.
 
-Replace `OLD_KEY_ID` with the original ID again.
+Replace `OLD_KEY_ID` with the original ID you recorded before staging.
 
 ```sh
 curl -q --config admin.curl --json '{"kid":"OLD_KEY_ID"}' \

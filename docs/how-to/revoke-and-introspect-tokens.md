@@ -30,7 +30,8 @@ From the private directory, check the access token from sign-in.
 
 ```sh
 jq -erj .access_token initial.json |
-  curl -q --config client.curl --data-urlencode token@- https://127.0.0.1:8080/oauth2/introspect
+  curl -q --config client.curl --data-urlencode token@- \
+    https://127.0.0.1:8080/oauth2/introspect
 ```
 
 Expect `"active":true`. Check the client, audience, scopes, and expiry for the operation. Only the client that received the token or a confidential caller authorized for a matching `introspect_audiences` entry can see active metadata. If the result is `{"active":false}`, deny access. Check the [introspection response rules](../reference/http-endpoints.md#token-introspection-endpoint) before diagnosing the cause.
@@ -57,14 +58,16 @@ Submit the replacement refresh token. You can also revoke the grant with its acc
 
 ```sh
 jq -erj .refresh_token replacement.json |
-  curl -q --config client.curl --include --data-urlencode token@- https://127.0.0.1:8080/oauth2/revoke
+  curl -q --config client.curl --include --data-urlencode token@- \
+    https://127.0.0.1:8080/oauth2/revoke
 ```
 
 [Revocation](https://www.rfc-editor.org/rfc/rfc7009.html#section-2.2) returns HTTP `200` even for an unknown token. Check the **same replacement access token** again.
 
 ```sh
 jq -erj .access_token replacement.json |
-  curl -q --config client.curl --data-urlencode token@- https://127.0.0.1:8080/oauth2/introspect
+  curl -q --config client.curl --data-urlencode token@- \
+    https://127.0.0.1:8080/oauth2/introspect
 ```
 
 Expect `{"active":false}`. The issuer also refuses further refreshes for this grant. Inspect the [audit records](operate-admin-api-and-metrics.md) for `refresh_token_rotated`, `token_revoked`, and `grant_revoked`. Delete the local copies of test tokens and secrets. Sign in again to obtain a new grant.

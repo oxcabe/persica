@@ -29,7 +29,8 @@ cd ~/persica-lab
 Initialize a cluster in `pgdata`. The [local trust setting](https://www.postgresql.org/docs/18/auth-trust.html) lets anyone who can reach the socket connect as any database role. Keep the socket inside the private directory.
 
 ```sh
-initdb -D pgdata --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject
+initdb -D pgdata --no-locale --encoding=UTF8 \
+  --auth-local=trust --auth-host=reject
 pwd
 ```
 
@@ -61,7 +62,8 @@ createdb -h "$PWD" -O persica_migrator persica
 Connect as the owner and check the database name.
 
 ```sh
-psql -X -h "$PWD" -U persica_migrator -d persica -c 'SELECT current_database(), current_user'
+psql -X -h "$PWD" -U persica_migrator -d persica \
+  -c 'SELECT current_database(), current_user'
 ```
 
 Expect `persica` and `persica_migrator`. Leave this terminal open and [run two replicas](../how-to/deploy-with-postgresql.md). You grant the application login access after the migration creates the tables.

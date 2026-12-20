@@ -85,7 +85,8 @@ Run this command once with fresh paths. The file `web.token` contains the secret
 ```sh
 umask 077
 set -o noclobber
-persica keygen --kind token --out issuer/secrets/web.sha256 | jq -er .token > web.token
+persica keygen --kind token --out issuer/secrets/web.sha256 |
+  jq -er .token > web.token
 ```
 
 Transfer `web.token` to the client through its secret store. Keep only the verifier, `web.sha256`, on the Persica host. See [Connect a Server-Side Web Application](connect-a-web-app.md#register-the-client).

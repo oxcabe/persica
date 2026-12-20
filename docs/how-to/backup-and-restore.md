@@ -14,9 +14,12 @@ In a private directory with fresh filenames, use your [administrative curl confi
 
 ```sh
 umask 077
-curl -q --config admin.curl https://localhost:8443/admin/v1/keys -o keys-before.json
-curl -q --config admin.curl https://localhost:8443/admin/v1/clients/catalog -o client-before.json
-curl -q -fsS --cacert ca-cert.pem https://localhost:8080/oauth2/jwks -o jwks-before.json
+curl -q --config admin.curl -o keys-before.json \
+  https://localhost:8443/admin/v1/keys
+curl -q --config admin.curl -o client-before.json \
+  https://localhost:8443/admin/v1/clients/catalog
+curl -q -fsS --cacert ca-cert.pem -o jwks-before.json \
+  https://localhost:8080/oauth2/jwks
 ```
 
 Check each response for the expected data. Stop both replicas. For the local processes, press `Ctrl+C` in each server terminal and wait for both to exit. Leave PostgreSQL running.
@@ -26,7 +29,8 @@ Check each response for the expected data. Stop both replicas. For the local pro
 Use the migration owner and a new filename. Protect the dump as sensitive data. It can contain password verifiers, factors, grants, and audit records. Use encrypted storage with restricted access.
 
 ```sh
-pg_dump -h "$PWD" -U persica_migrator --no-owner --no-privileges -f backup.sql persica
+pg_dump -h "$PWD" -U persica_migrator \
+  --no-owner --no-privileges -f backup.sql persica
 ```
 
 Check that [pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html) finished successfully. The dump omits object ownership commands and privileges. Preserve the role definitions separately when moving between clusters.
@@ -76,22 +80,26 @@ Wait for `listening` and `"store":"postgres"`. From the administration terminal,
 
 ```sh
 ./persica probe --url https://localhost:8080/readyz --ca-bundle ca-cert.pem
-curl -q --cacert ca-cert.pem https://localhost:8080/.well-known/openid-configuration
+curl -q --cacert ca-cert.pem \
+  https://localhost:8080/.well-known/openid-configuration
 ```
 
 Compare each response with the copy you saved. Each request must succeed and each `diff` must produce no output.
 
 ```sh
-curl -q -fsS --cacert ca-cert.pem https://localhost:8080/oauth2/jwks | diff -u jwks-before.json -
-curl -q --config admin.curl https://localhost:8443/admin/v1/keys | diff -u keys-before.json -
-curl -q --config admin.curl https://localhost:8443/admin/v1/clients/catalog | diff -u client-before.json -
+curl -q -fsS --cacert ca-cert.pem https://localhost:8080/oauth2/jwks |
+  diff -u jwks-before.json -
+curl -q --config admin.curl https://localhost:8443/admin/v1/keys |
+  diff -u keys-before.json -
+curl -q --config admin.curl https://localhost:8443/admin/v1/clients/catalog |
+  diff -u client-before.json -
 ```
 
 Check that both `openid` and `profile` survived the restart. For a real recovery, also verify a representative sign-in, factor enrollment, grant, and revocation. Keep traffic off the new database until you [account for changes after the snapshot](#decide-whether-to-cut-over).
 
 ## Undo the Test Registration Change
 
-Run this step only on the local copy. Replace `catalog` with its original registration and read it back.
+Run this step only on the local copy. Replace `catalog` with its original registration.
 
 ```sh
 curl -q --config admin.curl --request PUT \
@@ -102,6 +110,8 @@ curl -q --config admin.curl --request PUT \
     "audience": ["https://api.example.test"]
   }' https://localhost:8443/admin/v1/clients/catalog
 ```
+
+Read the registration from the restored database.
 
 ```sh
 curl -q --config admin.curl https://localhost:8443/admin/v1/clients/catalog

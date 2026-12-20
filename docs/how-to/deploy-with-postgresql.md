@@ -100,12 +100,10 @@ In the administration terminal, copy the configuration.
 cp issuer/persica.toml issuer/second.toml
 ```
 
-In `issuer/second.toml`, change only the two `listen` values.
+In `issuer/second.toml`, change only the two listening addresses.
 
-| Table | First replica | Second replica |
-| --- | --- | --- |
-| `[server]` | `127.0.0.1:8080` | `127.0.0.1:8081` |
-| `[admin]` | `127.0.0.1:8443` | `127.0.0.1:8444` |
+- Under `[server]`, set `listen = "127.0.0.1:8081"`.
+- Under `[admin]`, set `listen = "127.0.0.1:8444"`.
 
 Keep `server.issuer` at `https://localhost:8080` in both files. The two processes on this host share the same private files. On separate hosts, provision the [required files](../reference/state-and-reloads.md#files-to-preserve) on every replica.
 
@@ -121,7 +119,8 @@ Wait for `listening`. In the administration terminal, check the new process dire
 
 ```sh
 ./persica probe --url https://localhost:8081/readyz --ca-bundle ca-cert.pem
-curl -q --cacert ca-cert.pem https://localhost:8081/.well-known/openid-configuration
+curl -q --cacert ca-cert.pem \
+  https://localhost:8081/.well-known/openid-configuration
 ```
 
 The second replica must be ready and advertise the original issuer, `https://localhost:8080`. [Check both public key sets](rotate-signing-keys.md#check-each-replica) before routing traffic.
