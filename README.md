@@ -34,4 +34,4 @@ In the temporary Firefox window, select **Start the flow**. Sign in with the tes
 
 [Browse the documentation](docs/README.md) or [trace a request through the server](crates/persica-server/README.md). To embed the protocol in Rust, use [`carozo`](crates/carozo/README.md). For signing and verification, see [`carozo-crypto`](crates/carozo-crypto/README.md).
 
-See [what changed](CHANGELOG.md) and [how to contribute](CONTRIBUTING.md). Persica uses the [Apache License 2.0](LICENSE). See the [third-party notices](docs/assets/NOTICE.txt).
+See [what changed](CHANGELOG.md) and [how to contribute](CONTRIBUTING.md). Persica uses the [Apache License 2.0](LICENSE).

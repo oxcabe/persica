@@ -1,81 +1,74 @@
 # Architecture Decision Records
 
-This directory holds the durable architectural decisions that shape `persica` and `carozo`. Each record is concise, numbered sequentially, and permanent once accepted.
+An architecture decision record (ADR) explains a choice, the alternatives the team considered, and the tradeoffs it accepted. For how Persica works today, read the [system architecture](../architecture/architecture.md).
 
-Every record answers four questions: what constraint forced the decision, what was chosen, what alternatives were rejected and why, and what tradeoffs follow. A record that requires multiple pages to explain usually combines two separate decisions.
+## Existing Decisions
 
-## Record Rules
+All of these records are accepted. When a later decision changes part of an earlier one, follow the newer record for that topic. The rest of the original decision still applies.
 
-Follow these rules when creating or updating architecture decision records:
-
-- Write one durable decision per record in a file named `NNNN-short-title.md` with a sequential four-digit identifier that never repeats.
-- Treat accepted records as immutable. Never edit an accepted record to change past reasoning; instead, publish a new record that names the old identifier in its `Supersedes` field.
-- Write each record in the same change that implements the decision so the reasoning stays attached to the code.
-- Keep superseded records in the repository so future contributors can see why earlier alternatives lost.
+- [0001 Keep the protocol core free of I/O and limit dependencies](0001-enforce-pure-protocol-core-and-dependency-budget.md)
+- [0002 Split ports by authority and atomic operation](0002-split-driven-ports-for-least-authority-and-atomic-transitions.md)
+- [0003 Use PostgreSQL with explicit migrations and a loopback guard](0003-persist-state-in-postgresql-with-explicit-migrations-and-loopback-guard.md) (partially superseded by 0016 for readiness and audit ordering)
+- [0004 Implement TLS 1.3, hybrid key exchange, and HTTP/2 in Rust](0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md)
+- [0005 Manage TLS modes, live reloads, and certificate renewal](0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md)
+- [0006 Sign tokens and rotate signing keys](0006-sign-tokens-with-ecdsa-ed25519-and-ml-dsa-using-atomic-key-rotation.md) (partially superseded by 0017 for publication across replicas)
+- [0007 Separate JWT verification by purpose and rotate refresh tokens](0007-enforce-witness-typed-jwt-verification-refresh-rotation-and-isolated-external-rsa.md)
+- [0008 Bound password checks and protect sign-in and second factors](0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md) (partially superseded by 0015 for browser content security policy and passkey assets)
+- [0009 Require PKCE and support pushed requests, signed client assertions, and DPoP](0009-enforce-pkce-par-private-key-jwt-and-dpop-sender-binding.md)
+- [0010 Use a dedicated listener for mutual TLS](0010-terminate-mtls-on-dedicated-listener-with-exclusive-binding-and-live-reload.md)
+- [0011 Federate workload identities and limit token issuance](0011-federate-cloud-workloads-with-ssrf-pinned-jwks-and-post-auth-quotas.md)
+- [0012 Support client metadata, delegation, rich permissions, and stronger sign-in](0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md)
+- [0013 Provide headless administration, gRPC, and reconciliation](0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md)
+- [0014 Bound telemetry and run offline checks](0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md)
+- [0015 Serve static assets and identify clients at consent](0015-serve-static-ui-assets-conditional-passkeys-and-anti-phishing-consent.md)
+- [0016 Require a writable primary and order audit commits](0016-require-writable-postgresql-and-ordered-audit-commits.md) (partially superseded by 0017 for readiness caching)
+- [0017 Coordinate signing and discovery across replicas](0017-coordinate-signing-and-discovery-through-postgresql.md)
 
 ## When a Record Is Required
 
-Write a record only for a durable architectural decision in one of the following six categories:
+Write an ADR when a change makes a durable choice in one of six areas.
 
-- A dependency, a crate, or a version floor that constrains the rest of the workspace.
-- A boundary between the pure protocol core (`carozo` and `carozo-crypto`) and an IO adapter.
-- A storage, transport, or key-handling choice.
-- A protocol deviation or interpretation where a specification is ambiguous, contradictory, or overridden.
-- A security control and the operational tradeoff that the control introduces.
-- A capability that the project explicitly defers or re-scopes.
+1. A dependency, crate, or version floor that constrains the rest of the workspace.
+2. The boundary between the pure core and an I/O adapter.
+3. Storage, transport, or key handling.
+4. A protocol deviation or interpretation of an ambiguous or contradictory specification.
+5. A security control and its operational tradeoff.
+6. A capability the project explicitly defers or changes in scope.
 
-Do not write an architecture decision record for implementation details, struct field counts, uncontroversial RFC mandates, local helper renames, or code-review refactors. Record those details in code comments and commit messages instead.
+Use code comments or commit messages for implementation details, straightforward specification requirements, and refactors that preserve a decision.
+
+## Record Rules
+
+Name the file `NNNN-short-title.md` with the next four-digit number. Write one decision per record in the same change that implements it. Add a link to the [index](#existing-decisions) above.
+
+**Leave accepted records intact.** To replace all or part of a decision, name its number and the affected topic in the new record's `Supersedes` field. Update the index so readers can find the new rule from the old entry.
 
 ## Record Template
 
-Every architecture decision record uses the following structure:
+Replace the number, title, acceptance date, and affected crates. Keep the four section headings. For a replacement, use a value such as `0016 (readiness caching)` in place of `none`.
 
 ```markdown
-# 0016 Short Title in the Imperative
+# NNNN Describe the Decision With an Imperative Verb
 
-**Status:** accepted on 2026-12-19
+**Status:** accepted on YYYY-MM-DD
 **Supersedes:** none
 **Scope:** `carozo`, `persica-server`
 
 ## Decision Context
 
-State the technical constraint or tension that forced a decision.
+Explain the constraint that prompted the decision.
 
 ## Chosen Decision
 
-State what was chosen in clear, direct prose.
+State what the project does.
 
 ## Considered Alternatives
 
-List each alternative that was evaluated and the specific reason it lost.
+Explain which alternatives the project considered and why it rejected each one.
 
 ## Expected Consequences
 
-State what becomes easier, what becomes harder, and which options remain closed.
+Describe the benefits, costs, and constraints on future choices.
 ```
 
-## Existing Decisions
-
-The `cargo xtask docs` gate verifies sequential numbering, exact index bijection, valid `Supersedes` targets, Red Hat style rules, and strict four-section template conformance across every record in this directory. System-wide design context lives in [System Architecture](../architecture/architecture.md), [Ports and Adapters](../architecture/ports-and-adapters.md), and [Dependencies Reference](../reference/dependencies.md).
-
-The following table indexes every architecture decision record in numerical order.
-
-| ID | Decision | Status | Scope |
-| --- | --- | --- | --- |
-| [0001](0001-enforce-pure-protocol-core-and-dependency-budget.md) | Enforce pure protocol core and dependency budget | Accepted | `carozo`, `carozo-crypto`, `xtask` |
-| [0002](0002-split-driven-ports-for-least-authority-and-atomic-transitions.md) | Split driven ports for least authority and atomic transitions | Accepted | `carozo`, `persica-server`, `persica-testkit` |
-| [0003](0003-persist-state-in-postgresql-with-explicit-migrations-and-loopback-guard.md) | Persist state in PostgreSQL with explicit migrations and loopback guard | Accepted (partially superseded by 0016) | `persica-server` |
-| [0004](0004-implement-pure-rust-tls13-hybrid-pqc-and-http2-transport.md) | Implement pure-Rust TLS 1.3 hybrid PQC and HTTP/2 transport | Accepted | `persica-tls`, `persica-server` |
-| [0005](0005-support-closed-tls-modes-live-reload-and-pure-rust-acme.md) | Support closed TLS modes, live reload, and pure-Rust ACME | Accepted | `persica-server`, `persica-tls` |
-| [0006](0006-sign-tokens-with-ecdsa-ed25519-and-ml-dsa-using-atomic-key-rotation.md) | Sign tokens with ECDSA, Ed25519, and ML-DSA using atomic key rotation | Accepted | `carozo`, `carozo-crypto`, `persica-server` |
-| [0007](0007-enforce-witness-typed-jwt-verification-refresh-rotation-and-isolated-external-rsa.md) | Enforce witness-typed JWT verification, refresh rotation, and isolated external RSA | Accepted | `carozo`, `carozo-crypto` |
-| [0008](0008-harden-browser-signin-argon2id-pool-mfa-and-escaping-boundaries.md) | Harden browser sign-in, Argon2id pool, MFA, and escaping boundaries | Accepted (partially superseded by 0015) | `carozo`, `persica-server` |
-| [0009](0009-enforce-pkce-par-private-key-jwt-and-dpop-sender-binding.md) | Enforce PKCE, PAR, `private_key_jwt`, and DPoP sender binding | Accepted | `carozo`, `persica-server` |
-| [0010](0010-terminate-mtls-on-dedicated-listener-with-exclusive-binding-and-live-reload.md) | Terminate mTLS on dedicated listener with exclusive binding and live reload | Accepted | `persica-server`, `carozo` |
-| [0011](0011-federate-cloud-workloads-with-ssrf-pinned-jwks-and-post-auth-quotas.md) | Federate cloud workloads with SSRF-pinned JWKS and post-auth quotas | Accepted | `carozo`, `persica-server` |
-| [0012](0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md) | Isolate CIMD, ID-JAG, RAR, and atomic step-up for agentic clients | Accepted | `carozo`, `persica-server` |
-| [0013](0013-provide-headless-admin-surface-bounded-proto3-grpc-and-reconciler.md) | Provide headless admin surface, bounded Proto3 gRPC, and reconciler | Accepted | `persica-server` |
-| [0014](0014-export-bounded-zero-sdk-telemetry-and-run-offline-verification-gates.md) | Export bounded zero-SDK telemetry and run offline verification gates | Accepted | `persica-server`, `persica-testkit`, `xtask` |
-| [0015](0015-serve-static-ui-assets-conditional-passkeys-and-anti-phishing-consent.md) | Serve static UI assets, conditional passkeys, and anti-phishing consent | Accepted | `carozo`, `persica-server` |
-| [0016](0016-require-writable-postgresql-and-ordered-audit-commits.md) | Require writable PostgreSQL and ordered audit commits | Accepted | `persica-server`, `xtask` |
-| [0017](0017-coordinate-signing-and-discovery-through-postgresql.md) | Coordinate signing and discovery through PostgreSQL | Accepted | `persica-server` |
+Run `cargo xtask docs` to check numbering, index links, replacement references, structure, and style.

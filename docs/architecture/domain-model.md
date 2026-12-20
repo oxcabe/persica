@@ -2,9 +2,9 @@
 
 Two access tokens can both carry `"sub": "river"` and refer to different subjects. One can represent a person who signed in. The other can represent a service acting for itself. Before reading a profile or revoking a grant, check the **kind of subject** and the **kind of grant**.
 
-Use this guide to identify [who is acting](#ubiquitous-domain-vocabulary), [what must change together](#aggregates-lifecycles-and-invariants), and [how a decision records the result](#domain-security-events). [Ports and Adapters](ports-and-adapters.md) explains how to express those rules in Rust.
+Use this guide to identify [who is acting](#actors-and-permissions), [what must change together](#aggregates-lifecycles-and-invariants), and [how a decision records the result](#domain-security-events). [Ports and Adapters](ports-and-adapters.md) explains how to express those rules in Rust.
 
-## Ubiquitous Domain Vocabulary
+## Actors and Permissions
 
 Each server process serves one **issuer**, the public HTTPS identity of the deployment. Replicas can share that issuer. A **trusted issuer** is an external authority whose assertions Persica accepts under a specific policy.
 
@@ -22,7 +22,7 @@ A **grant** records the authority to issue tokens for a subject to a client. A d
 
 **Why does the grant matter?** A `VerifiedAccessToken` proves that the signature, token type, issuer, and expiry checks passed. [UserInfo](../../crates/carozo/src/userinfo.rs) also checks the stored record. It requires an active access token from an authorization code grant, a principal subject, and `openid`, among other checks. A matching `sub` string alone grants no profile access.
 
-### Extension and Security Vocabulary
+### Client Identity and Token Use
 
 When reviewing a token change, ask four questions.
 
@@ -33,7 +33,7 @@ When reviewing a token change, ask four questions.
 
 Client authentication and token binding answer separate questions. After a client proves possession of a certificate key, the TLS adapter supplies a [`PresentedClientCert`](../../crates/carozo/src/mtls.rs). Its thumbprint identifies the certificate for token binding. Its `CertTrust` records which authorities verified the chain, if any. This keeps [SPIFFE workload identities](../how-to/integrate-spire.md) separate from general certificate trust.
 
-In a delegated exchange, `ActorChain` preserves previous actors and adds the new actor at the outermost level. `DelegationPolicy` limits the permitted subject issuers, targets, and depth. An Identity Assertion Authorization Grant (ID-JAG) target further constrains the issuer, resources, and scopes for a cross-issuer authorization grant. See [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md).
+In a delegated exchange, `ActorChain` preserves previous actors and adds the new actor at the outermost level. `DelegationPolicy` limits the permitted subject issuers, targets, and depth. An Identity Assertion JWT Authorization Grant (ID-JAG) target further constrains the issuer, resources, and scopes for a cross-issuer authorization grant. See [ADR 0012](../adr/0012-isolate-cimd-id-jag-rar-and-atomic-step-up-for-agentic-clients.md).
 
 ### Closed Authentication Strength Mapping
 
@@ -51,7 +51,7 @@ A passkey assertion proves possession (`pop`) and reports user presence (`user`)
 
 Sessions, parked consent requests, and interactive grants carry the strength of the sign-in. Persica includes the pair in interactive access tokens and ID tokens. The [first-party token verifiers](../../crates/carozo/src/jwt/first_party.rs) accept both claims together or neither. When present, each method must occur once, in any order, and the pair must match a row. The [browser example](../../examples/browser-client/README.md) requires both.
 
-## Bounded Contexts and Context Map
+## Identity and Authorization
 
 **Identity** establishes who signed in, when, and how. It owns principals, credentials, enrolled factors, attempt windows, ceremony challenges, and browser sessions. A **session** lets the same principal return to the issuer and approve several requests. A **parked request** holds one short-lived authorization request awaiting sign-in or consent.
 
@@ -120,7 +120,7 @@ The pure ring can promote a verification-only key. The [PostgreSQL publication](
 
 **Competing publishers use compare-and-swap.** Suppose two replicas read key revision 7. The first writer locks the issuer row, verifies revision 7, and commits the new ring and revision 8 together. The second writer still expects 7 and receives `KeySyncError::Conflict`. It must reread the publication and reassess the change. See [ADR 0017](../adr/0017-coordinate-signing-and-discovery-through-postgresql.md) and [signing key rotation](../how-to/rotate-signing-keys.md).
 
-### Structures That Are Not Aggregates
+### Inputs to a Decision
 
 A timestamp, a parsed policy, or the selected `ActiveSigningKey` carries information into a decision. A request can hold a snapshot of these values while a later request sees a new publication. See [state and reloads](../reference/state-and-reloads.md) for what each replica reads.
 
@@ -135,7 +135,7 @@ Some read operations return data directly. For example, `list_principals` return
 
 Use [`AuditEvent`](../../crates/carozo/src/audit/event.rs) for typed facts and `AuditEventKind` for filtering. Keep submitted passwords, handles, and tokens out of events. [The audit trail contract](ports-and-adapters.md#the-audit-trail-contract) explains how the server records the trail and handles persistence failures.
 
-## Wire-to-Domain Representation Boundary
+## From Protocol Fields to Domain Types
 
 Convert an input when the domain needs a stronger guarantee or a different comparison rule.
 
@@ -147,7 +147,7 @@ Convert an input when the domain needs a stronger guarantee or a different compa
 
 Use bounded linear parsing for untrusted input. Escape HTML in the rendering adapter so a valid domain value stays valid in every other context.
 
-## Rejected Domain Modeling Patterns
+## Why a Generic Repository Falls Short
 
 A generic `Repository<T>` with separate reads and writes cannot express the single-use rule for refresh rotation. A caller-managed transaction would also require every caller to know which checks and writes belong together. Keep those guarantees in the operation contract.
 

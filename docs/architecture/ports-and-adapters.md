@@ -8,13 +8,13 @@ This division lets contributors change the worker pool, the sign-in policy, or t
 
 ## When a Port Exists
 
-A port must pass **at least one** of three tests.
+A port needs a current use case and must pass **at least one** of three tests.
 
 1. **The compiler must prevent a dependency.** `carozo` needs random bytes but cannot depend on an operating system entropy source. It defines `RandomSource` and accepts an implementation from the caller.
 2. **A second implementation ships.** Both `MemorySessions` and `PostgresStore` implement `Sessions`. Each must preserve the same admission rule under concurrent submissions.
 3. **The decision is reversible without touching callers.** `CredentialCheck` hides how the server schedules expensive comparisons. The use case can keep handling the same verdicts if scheduling changes.
 
-Require a current use case for each method. A possible future backend alone cannot justify a new trait. See [ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md) for the reasoning behind splitting capabilities.
+A possible future backend alone cannot justify a new trait. See [ADR 0002](../adr/0002-split-driven-ports-for-least-authority-and-atomic-transitions.md) for the reasoning behind splitting capabilities.
 
 ## Driving Ports and Driven Ports
 
@@ -33,7 +33,7 @@ flowchart TD
 
 The arrows show calls and return values for a busy checker. The handler gets a decision from the core. Only the server knows about worker permits and HTTP responses.
 
-### Implemented Driving Ports
+### What Each Operation Can Do
 
 The server [assembles shared adapters](../../crates/persica-server/src/composition.rs) and lends each use case a [capability context](../../crates/carozo/src/caps.rs). These `Copy` structs carry references and small values. Copying a context shares the same underlying adapters. The server samples time and passes `Timestamp` by value.
 
@@ -60,7 +60,7 @@ For example, `Sessions::admit` takes one `AdmissionRequest`. Splitting it into a
 
 A workflow that spans several ports has different guarantees. [Deleting a principal](domain-model.md#principal-deletion) and [suspending a client](domain-model.md#client-suspension) rely on ordered, repeatable cleanup. Sharing a physical store does not combine the calls into a transaction.
 
-### Erased Async Future Shape
+### Futures and Cancellation
 
 Every [driven trait](../../crates/carozo/src/port.rs) requires `Send + Sync`, and each method takes `&self`. The server can share a handle between tasks and call methods through `&dyn ClientLookup` or another trait object.
 
